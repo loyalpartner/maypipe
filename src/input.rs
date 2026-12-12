@@ -68,6 +68,7 @@ impl App {
             Event::SetPasteboard(content, version) => self.store_pasteboard(&content, version),
             Event::AppInfoLoaded => self.app_info_loaded(),
             Event::HostName(host) => self.host_name_known(host),
+            Event::Appearance(new) => self.change_appearance(new),
             Event::Tick => self.timer_fired(),
             Event::Quit => self.quit(),
         }

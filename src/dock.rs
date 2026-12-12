@@ -23,8 +23,9 @@ use crate::{
 const NAME_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Dock {
-    /// 到远端的 ssh 参数（选项加主机）；不是 ssh 模式时没有，用 app_id 和默认图标。
-    ssh: Option<Vec<OsString>>,
+    /// 到远端的 ssh 参数（选项加主机），经 WebSocket 连接时是网址。
+    /// 都不是时没有，用 app_id 和默认图标。
+    pub remote: Option<Vec<OsString>>,
     /// app_id → 图标。`None` 表示正在取。
     icons: HashMap<String, Option<Retained<NSImage>>>,
     shown: Option<String>,
@@ -34,14 +35,14 @@ pub struct Dock {
 type Loaded = (String, AppInfo);
 
 impl Dock {
-    pub fn new(ssh: Option<Vec<OsString>>) -> Self {
-        Self { ssh, icons: HashMap::new(), shown: None, loaded: channel() }
+    pub fn new(remote: Option<Vec<OsString>>) -> Self {
+        Self { remote, icons: HashMap::new(), shown: None, loaded: channel() }
     }
 
     /// 在后台取名称和图标，结果进 `loaded`，并用事件通知主线程。
     fn request(&mut self, app_id: &str) {
         self.icons.insert(app_id.to_owned(), None);
-        let (app_id, ssh, tx) = (app_id.to_owned(), self.ssh.clone(), self.loaded.0.clone());
+        let (app_id, ssh, tx) = (app_id.to_owned(), self.remote.clone(), self.loaded.0.clone());
         std::thread::spawn(move || {
             let info = ssh.map(|ssh| app_info::load(&ssh, &app_id)).unwrap_or_default();
             let _ = tx.send((app_id, info));

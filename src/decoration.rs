@@ -5,8 +5,6 @@
 //! 有 Mac 标题栏的窗口，边框分两半画：标题栏里画上半圈，内容视图里画其余部分。
 //! 不能用一个视图盖住整个窗口，系统发现窗口框里有不认识的视图，会把标题排到错误的位置。
 
-use std::ffi::OsString;
-
 use dispatch2::DispatchQueue;
 use objc2::{define_class, msg_send, rc::Retained, runtime::ProtocolObject, MainThreadOnly};
 use objc2_app_kit::{
@@ -19,10 +17,10 @@ use objc2_quartz_core::{CAAction, CAAutoresizingMask, CALayer, CATextLayer};
 
 use crate::{
     app_info,
-    config::{Border, Color, Config, Watermark},
+    config::{Appearance, Border, Color, Config, Watermark},
     state::App,
     ui::{self, Event},
-    window::{titlebar, Native},
+    window::{titlebar, Native, Role},
 };
 
 const FONT_SIZE: CGFloat = 13.0;
@@ -49,6 +47,7 @@ pub struct Decoration {
     border: Option<Retained<CALayer>>,
     /// 画在 Mac 标题栏里的另一半边框。
     titlebar_border: Option<Retained<CALayer>>,
+    titlebar: Option<Retained<NSView>>,
     watermark: Option<Label>,
 }
 
@@ -68,12 +67,13 @@ impl Decoration {
         native.layer.addSublayer(&content);
 
         let border = config.border.enabled.then(|| add_border(&content, &config.border));
-        let titlebar = border.as_ref().and_then(|_| titlebar_layer(&native.window));
-        let titlebar_border = titlebar.map(|titlebar| add_border(&titlebar, &config.border));
+        let titlebar = border.as_ref().and_then(|_| cover_titlebar(&native.window));
+        let titlebar_border =
+            titlebar.as_ref().and_then(|view| Some(add_border(&*view.layer()?, &config.border)));
         let watermark = config.watermark.enabled.then(|| Label::new(&content, &config.watermark));
-        let decoration = Self { content, border, titlebar_border, watermark };
+        let decoration = Self { content, border, titlebar_border, titlebar, watermark };
         decoration.set_scale(native.window.backingScaleFactor());
-        decoration.set_fullscreen(false);
+        decoration.set_fullscreen(native.window.styleMask().contains(NSWindowStyleMask::FullScreen));
         if let Some(host) = host {
             decoration.set_host(host);
         }
@@ -106,6 +106,15 @@ impl Decoration {
     }
 }
 
+impl Drop for Decoration {
+    fn drop(&mut self) {
+        self.content.removeFromSuperlayer();
+        if let Some(titlebar) = &self.titlebar {
+            titlebar.removeFromSuperview();
+        }
+    }
+}
+
 /// 系统没有公开窗口圆角的大小，这是对着截图量出来的。
 fn window_corner_radius() -> CGFloat {
     let new_design = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 26;
@@ -116,8 +125,8 @@ fn window_corner_radius() -> CGFloat {
     }
 }
 
-/// 在标题栏里加一个视图，返回它的图层。程序自绘标题栏时没有 Mac 标题栏，返回 `None`。
-fn titlebar_layer(window: &NSWindow) -> Option<Retained<CALayer>> {
+/// 在标题栏里加一个带图层的视图。程序自绘标题栏时没有 Mac 标题栏，返回 `None`。
+fn cover_titlebar(window: &NSWindow) -> Option<Retained<NSView>> {
     if window.styleMask().contains(NSWindowStyleMask::FullSizeContentView) {
         return None;
     }
@@ -134,7 +143,7 @@ fn titlebar_layer(window: &NSWindow) -> Option<Retained<CALayer>> {
     view.setLayer(Some(&layer));
     view.setWantsLayer(true);
     titlebar.addSubview(&view);
-    Some(layer)
+    Some(view.into_super())
 }
 
 /// `joined`：要和另一半边框拼接，相接的那一边不画，办法是多伸出去一截让上级裁掉。
@@ -213,15 +222,36 @@ fn disable_animations(layer: &CALayer) {
 }
 
 impl App {
-    /// 水印要用主机名，在后台去问；问不到就用 ssh 参数里的地址。不是 ssh 模式时没有水印。
-    pub fn request_host_name(&self, ssh: &[OsString]) {
-        let Some(destination) = ssh.last().filter(|_| self.config.watermark.enabled) else { return };
-        let address = host_part(&destination.to_string_lossy()).to_owned();
-        let ssh = ssh.to_vec();
+    /// 水印要用主机名，在后台去问；问不到就用连接时的地址。连的不是远端时没有水印。
+    pub fn request_host_name(&self) {
+        if !self.config.watermark.enabled || self.host_name.is_some() {
+            return;
+        }
+        let Some(ssh) = self.dock.remote.clone() else { return };
+        let Some(address) = ssh.last().map(|host| host_part(&host.to_string_lossy()).to_owned()) else {
+            return;
+        };
         std::thread::spawn(move || {
             let host = app_info::host_name(&ssh).unwrap_or(address);
             DispatchQueue::main().exec_async(|| ui::post(Event::HostName(host)));
         });
+    }
+
+    /// 网页上改了边框或水印，换掉所有窗口上现有的。
+    pub fn change_appearance(&mut self, new: Appearance) {
+        if !self.config.set_appearance(new) {
+            return;
+        }
+        for win in &mut self.windows {
+            if !matches!(win.role, Role::Toplevel(_)) {
+                continue;
+            }
+            if let Some(native) = &mut win.native {
+                native.decoration = None;
+                native.decoration = Decoration::new(native, &self.config, self.host_name.as_deref());
+            }
+        }
+        self.request_host_name();
     }
 
     pub fn host_name_known(&mut self, host: String) {
@@ -235,7 +265,7 @@ impl App {
 
 /// ssh 目标里的主机：`user@host` 或 `ssh://user@host:port`。
 fn host_part(destination: &str) -> &str {
-    let uri = destination.strip_prefix("ssh://");
+    let uri = destination.strip_prefix("ssh://").or_else(|| destination.strip_prefix("https://"));
     let host = uri.unwrap_or(destination);
     let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
     let without_port = uri.and_then(|_| host.rsplit_once(':'));

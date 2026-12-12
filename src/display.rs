@@ -10,7 +10,7 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
 };
@@ -22,7 +22,7 @@ use smithay::reexports::wayland_server::Display;
 use tempfile::TempDir;
 
 use crate::{
-    config::Config,
+    config::{Appearance, Config},
     dock::Dock,
     ibus,
     state::{App, ClientState},
@@ -35,6 +35,9 @@ pub const SUBCOMMAND: &str = "__display";
 
 /// 显示进程所在目录的前缀，用来确认自己是 [`spawn`] 建的副本。
 const DIR_PREFIX: &str = "display-";
+
+/// 窗口外观的文件名，在会话目录里；路径用同名的环境变量告诉显示进程。
+pub const APPEARANCE: &str = "MAYPIPE_APPEARANCE";
 
 /// 由主进程调用：启动一个显示进程，把客户端连接作为它的 stdin 交过去。
 ///
@@ -52,6 +55,7 @@ pub fn spawn(
     let child = Command::new(exe)
         .arg(SUBCOMMAND)
         .args(ssh.unwrap_or_default())
+        .env(APPEARANCE, session_dir.join(APPEARANCE))
         .stdin(OwnedFd::from(stream))
         .stdout(ibus.map_or_else(Stdio::null, |ibus| OwnedFd::from(ibus).into()))
         .spawn()?;
@@ -90,19 +94,24 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
 
     let mut display: Display<App> = Display::new()?;
     // 主进程启动时已检查过；之后才改坏的，不能让程序打不开。
-    let config = Config::load().unwrap_or_else(|err| {
+    let mut config = Config::load().unwrap_or_else(|err| {
         tracing::warn!("{err}");
         Config::default()
     });
-    let dock = Dock::new((!ssh.is_empty()).then(|| ssh.clone()));
+    let appearance = PathBuf::from(std::env::var_os(APPEARANCE).ok_or("缺少窗口外观的路径")?);
+    if let Some(new) = Appearance::load(&appearance) {
+        config.set_appearance(new);
+    }
+    let dock = Dock::new((!ssh.is_empty()).then_some(ssh));
     let mut app = App::new(&display.handle(), mtm, dock, config)?;
     app.text_inputs.ibus = connect_ibus()?;
-    app.request_host_name(&ssh);
+    app.request_host_name();
     display.handle().insert_client(stream, Arc::new(ClientState::default()))?;
 
     let fd = display.backend().poll_fd().as_raw_fd();
     ui::install(display, app);
     std::thread::spawn(exit_with_parent);
+    std::thread::spawn(move || watch_appearance(&appearance));
     // 程序第一次请求窗口时才启动 AppKit，那时才知道应用名称；没有窗口的连接始终不启动。
     while !ui::app_kit_started() {
         wait_readable(fd)?;
@@ -147,6 +156,30 @@ fn exit_with_parent() {
         {}
         // 主线程可能正忙，不运行 exit 的清理函数以免和它冲突；本进程也没有要清理的东西。
         libc::_exit(0)
+    }
+}
+
+/// 主进程换上新的外观文件时通知主线程。文件是改名换上的，所以盯着它所在的目录。
+fn watch_appearance(path: &Path) {
+    let Some(dir) = path.parent().and_then(|dir| fs::File::open(dir).ok()) else { return };
+    let mut event = libc::kevent {
+        ident: dir.as_raw_fd() as usize,
+        filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: libc::NOTE_WRITE,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let queue = unsafe { libc::kqueue() };
+    if unsafe { libc::kevent(queue, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        return;
+    }
+    loop {
+        // 开始监听之后先读一次，免得漏掉在那之前的改动。
+        if let Some(new) = Appearance::load(path) {
+            DispatchQueue::main().exec_async(move || ui::post(ui::Event::Appearance(new)));
+        }
+        unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
     }
 }
 

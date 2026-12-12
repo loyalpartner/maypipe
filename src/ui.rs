@@ -15,6 +15,7 @@ use smithay::reexports::wayland_server::Display;
 
 use crate::{
     clipboard::{Content, Version},
+    config::Appearance,
     ibus, ime,
     state::App,
     text_input::Composition,
@@ -43,6 +44,7 @@ pub enum Event {
     IbusInput(Option<ibus::Input>),
     AppInfoLoaded,
     HostName(String),
+    Appearance(Appearance),
     Tick,
     Quit,
 }

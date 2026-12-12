@@ -1,4 +1,4 @@
-//! 不经 ssh，用 WebSocket 连接远端的 maypiped（如懒猫微服上的应用）。
+//! 不经 ssh，用 WebSocket 连接远端。
 
 use std::{
     error::Error,
@@ -8,12 +8,15 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use tokio::{net::TcpStream, runtime::Runtime, time::timeout};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{self, client::IntoClientRequest, protocol::frame::coding::CloseCode, Message},
     MaybeTlsStream, WebSocketStream,
 };
+
+use crate::{app_info, config::Appearance};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 远端每 20 秒至少发一次 ping，这么久没动静就是断了。
@@ -62,13 +65,38 @@ impl Target {
         }))
     }
 
+    /// 远端的网址，不含令牌，交给显示进程用来标识是哪台机器。
+    pub fn address(&self) -> OsString {
+        let host = self.url.split('/').nth(2).unwrap_or_default();
+        format!("https://{host}").into()
+    }
+
     pub fn waypipe_args(&self, socket: &Path) -> Vec<OsString> {
         vec!["-c".into(), self.compress.clone().into(), "-s".into(), socket.into(), "client".into()]
     }
 }
 
+/// 远端发来的文本消息，是 JSON。
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Notice {
+    /// 程序的名称和图标，内容在紧接着的二进制消息里。
+    AppInfo { app_id: String },
+    /// 用户在网页上改的窗口外观。
+    Appearance(Appearance),
+}
+
+/// 转发到本机的哪里。
+pub struct Local {
+    pub waypipe: PathBuf,
+    pub ibus: PathBuf,
+    /// 窗口外观写到这个文件，显示进程盯着它。
+    pub appearance: PathBuf,
+}
+
 pub struct Connection {
     runtime: Runtime,
+    address: OsString,
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
 }
 
@@ -83,7 +111,7 @@ impl Connection {
         let connect =
             async { timeout(CONNECT_TIMEOUT, connect_async_with_config(request, None, true)).await };
         match runtime.block_on(connect) {
-            Ok(Ok((socket, _))) => Ok(Self { runtime, socket }),
+            Ok(Ok((socket, _))) => Ok(Self { runtime, address: target.address(), socket }),
             Ok(Err(tungstenite::Error::Http(response))) => {
                 let reason = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
                 Err(format!("远端拒绝连接（{}）{reason}", response.status()).into())
@@ -94,19 +122,36 @@ impl Connection {
     }
 
     /// 把远端的连接转给本机的 waypipe 和 IBus 服务，直到断开。远端程序正常退出时返回 `Ok`。
-    pub fn forward(self, waypipe: PathBuf, ibus: PathBuf) -> Result<(), String> {
-        let (sink, stream) = self.socket.split();
+    pub fn forward(self, local: Local) -> Result<(), String> {
+        let Self { runtime, address, socket } = self;
+        let (address, appearance) = (&address, &local.appearance);
+        let (sink, stream) = socket.split();
         let outgoing =
             sink.sink_map_err(|err| err.to_string()).with(|data| async { Ok(Message::Binary(data)) });
-        let incoming = futures_util::stream::unfold(Some(stream), |stream| async {
+        let incoming = futures_util::stream::unfold(Some(stream), |stream| async move {
             let mut stream = stream?;
+            let mut app_info_for: Option<String> = None;
             loop {
                 let error = match timeout(LOST, stream.next()).await {
-                    Ok(Some(Ok(Message::Binary(data)))) => return Some((Ok(data), Some(stream))),
+                    Ok(Some(Ok(Message::Binary(data)))) => match app_info_for.take() {
+                        Some(app_id) => {
+                            app_info::store(address, &app_id, &data);
+                            continue;
+                        }
+                        None => return Some((Ok(data), Some(stream))),
+                    },
                     Ok(Some(Ok(Message::Close(Some(close))))) if close.code == CloseCode::Normal => {
                         return None
                     }
                     Ok(Some(Ok(Message::Close(Some(close))))) => close.reason.to_string(),
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        match serde_json::from_str(&text) {
+                            Ok(Notice::AppInfo { app_id }) => app_info_for = Some(app_id),
+                            Ok(Notice::Appearance(new)) => new.save(appearance),
+                            Err(err) => tracing::warn!("不认识远端的消息: {err}"),
+                        }
+                        continue;
+                    }
                     Ok(Some(Ok(_))) => continue,
                     Ok(Some(Err(err))) => format!("连接断开: {err}"),
                     Ok(None) | Err(_) => "连接断开".into(),
@@ -114,10 +159,8 @@ impl Connection {
                 return Some((Err(error), None));
             }
         });
-        self.runtime.block_on(async {
-            tunnel::run(Box::pin(incoming), Box::pin(outgoing), tunnel::Local::Connect(vec![waypipe, ibus]))
-                .await
-        })
+        let sockets = tunnel::Local::Connect(vec![local.waypipe, local.ibus]);
+        runtime.block_on(async { tunnel::run(Box::pin(incoming), Box::pin(outgoing), sockets).await })
     }
 }
 
@@ -131,8 +174,8 @@ mod tests {
 
     #[test]
     fn web_address_is_recognised() {
-        let target = parse("-c zstd=6 https://abc@wx.box.heiyu.space/").unwrap().unwrap();
-        assert_eq!(target.url, "wss://wx.box.heiyu.space/connect");
+        let target = parse("-c zstd=6 https://abc@app.example.com/").unwrap().unwrap();
+        assert_eq!(target.url, "wss://app.example.com/connect");
         assert_eq!((target.token.as_str(), target.compress.as_str()), ("abc", "zstd=6"));
         assert_eq!(parse("http://abc@127.0.0.1:8080").unwrap().unwrap().url, "ws://127.0.0.1:8080/connect");
     }

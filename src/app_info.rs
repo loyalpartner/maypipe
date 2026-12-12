@@ -1,7 +1,7 @@
 //! 到远端查询：程序的名称和图标（来自它的 .desktop 文件），以及主机名。
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -45,6 +45,14 @@ pub fn load(ssh: &[OsString], app_id: &str) -> AppInfo {
     AppInfo::parse(&data)
 }
 
+/// 存下远端主动发来的信息，之后 [`load`] 直接用。
+pub fn store(address: &OsStr, app_id: &str, data: &[u8]) {
+    let Some(path) = cache_path(&[address.to_owned()], app_id) else { return };
+    if let Err(err) = save(&path, data) {
+        tracing::debug!("缓存 {app_id} 失败: {err}");
+    }
+}
+
 /// 问远端自己叫什么。会阻塞，在后台线程调用。
 ///
 /// 不缓存：同一个地址不同端口、不同时候都可能是另一台机器，标错比不标更糟。
@@ -65,8 +73,8 @@ fn read_fresh(path: &Path) -> Option<Vec<u8>> {
     (age < CACHE_LIFETIME).then(|| fs::read(path).ok())?
 }
 
-/// 先写临时文件再改名，别的 maypipe 进程不会读到写了一半的内容。
-fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// 先写临时文件再改名，别的进程不会读到写了一半的内容。
+pub fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().expect("缓存路径总有上级目录");
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -75,7 +83,11 @@ fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// app_id 由远端决定，不能让它指到别的目录去。
 fn cache_path(ssh: &[OsString], app_id: &str) -> Option<PathBuf> {
+    if app_id.is_empty() || app_id.starts_with('.') || app_id.contains('/') {
+        return None;
+    }
     let host = ssh.last()?.to_str()?.replace('/', "_");
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Caches/maypipe/apps").join(host).join(app_id))
@@ -84,6 +96,9 @@ fn cache_path(ssh: &[OsString], app_id: &str) -> Option<PathBuf> {
 /// 另开一条 ssh 连接执行脚本。需要输密码的主机直接放弃，不打扰用户。
 fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
     let (host, options) = ssh.split_last()?;
+    if host.to_string_lossy().starts_with("https://") {
+        return None; // 不是经 ssh 连的，见 web.rs
+    }
     let mut child = Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"])
         .args(options)

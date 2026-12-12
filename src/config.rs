@@ -1,8 +1,13 @@
 //! 用户配置：`$XDG_CONFIG_HOME/maypipe/config.toml`，默认在 `~/.config` 下。没有文件就全用默认值。
 
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
-use serde::{de::Error, Deserialize, Deserializer};
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::app_info;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -30,8 +35,30 @@ impl Display {
     }
 }
 
+/// 用 WebSocket 连接时，远端可以随时改的部分，优先于配置文件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Appearance {
+    border: Border,
+    watermark: Watermark,
+}
+
+impl Appearance {
+    /// 主进程写，显示进程用 [`Self::load`] 读。
+    pub fn save(&self, path: &Path) {
+        let data = serde_json::to_vec(self).expect("都是普通字段");
+        if let Err(err) = app_info::save(path, &data) {
+            tracing::warn!("保存窗口外观失败: {err}");
+        }
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+}
+
 /// 窗口四周的彩色边框，用来和本地窗口区分。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Border {
     pub enabled: bool,
@@ -41,7 +68,7 @@ pub struct Border {
 }
 
 /// 窗口右下角的远端主机名。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Watermark {
     pub enabled: bool,
@@ -84,6 +111,13 @@ const NAMED_COLORS: [(&str, u32); 8] = [
     ("pink", 0xff2d9b),
 ];
 
+impl Serialize for Color {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let [r, g, b] = self.0.map(|channel| (channel * 255.0).round() as u8);
+        serializer.collect_str(&format_args!("#{r:02x}{g:02x}{b:02x}"))
+    }
+}
+
 impl<'de> Deserialize<'de> for Color {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
@@ -119,6 +153,13 @@ fn in_range<'de, D: Deserializer<'de>>(deserializer: D, min: f64, max: f64) -> R
 }
 
 impl Config {
+    /// 返回是否有变化。
+    pub fn set_appearance(&mut self, new: Appearance) -> bool {
+        let changed = self.border != new.border || self.watermark != new.watermark;
+        (self.border, self.watermark) = (new.border, new.watermark);
+        changed
+    }
+
     pub fn load() -> Result<Self, String> {
         let Some(path) = path() else { return Ok(Self::default()) };
         let at = |err: &dyn std::fmt::Display| format!("配置文件 {}: {err}", path.display());
@@ -165,6 +206,18 @@ mod tests {
         let scales = |text| [1.0, 1.5, 2.0].map(|s| parse(text).unwrap().display.remote_scale(s));
         assert_eq!(scales(""), [1, 2, 2]);
         assert_eq!(scales("[display]\nlow_resolution = true"), [1, 1, 1]);
+    }
+
+    #[test]
+    fn appearance_from_the_web_page() {
+        let text = r##"{"border":{"enabled":true,"color":"#ff8a00","width":4},"watermark":{"enabled":false,"opacity":0.5}}"##;
+        let appearance: Appearance = serde_json::from_str(text).unwrap();
+        let copy = serde_json::from_str(&serde_json::to_string(&appearance).unwrap()).unwrap();
+        assert_eq!(appearance, copy);
+        let mut config = Config::default();
+        assert!(config.set_appearance(appearance));
+        assert!(!config.set_appearance(copy));
+        assert_eq!(config.border, Border { enabled: true, color: Color::rgb(0xff8a00), width: 4.0 });
     }
 
     #[test]

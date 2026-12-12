@@ -44,7 +44,7 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
 
 用法:
   maypipe [waypipe 选项] ssh [ssh 选项] user@host [程序 [参数...]]
-  maypipe [-c 压缩方式] https://令牌@主机   连接远端的 maypiped，不用 ssh
+  maypipe [-c 压缩方式] https://令牌@主机   不用 ssh，连接远端的服务端
 
 例子:
   maypipe ssh user@host                   # 进入远端 shell，在里面启动的图形程序都显示到 Mac
@@ -112,7 +112,10 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
         Some(target) => target.waypipe_args(&waypipe_socket),
         None => args::move_ssh_options_before_host(args),
     };
-    let ssh = args::ssh_destination(&args);
+    let remote = match &web {
+        Some(target) => Some(vec![target.address()]),
+        None => args::ssh_destination(&args),
+    };
     let connection = web.as_ref().map(web::Connection::open).transpose()?;
 
     let socket_path = dir.path().join("wayland-0");
@@ -144,19 +147,21 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
     }
 
     let session_dir = dir.path().to_owned();
-    std::thread::spawn(move || accept_clients(listener, &session_dir, ibus, ssh));
+    let appearance = session_dir.join(display::APPEARANCE);
+    std::thread::spawn(move || accept_clients(listener, &session_dir, ibus, remote));
 
     let (finished, outcome) = mpsc::channel();
     if let Some(connection) = connection {
+        let local = web::Local { waypipe: waypipe_socket, ibus: ibus_path, appearance };
         std::thread::spawn(move || {
             // 等 waypipe 准备好，否则远端的第一条连接会扑空。
             for _ in 0..100 {
-                if waypipe_socket.exists() {
+                if local.waypipe.exists() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = finished.send(connection.forward(waypipe_socket, ibus_path));
+            let _ = finished.send(connection.forward(local));
             forward_signal(libc::SIGTERM);
         });
     }

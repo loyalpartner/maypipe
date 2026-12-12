@@ -3,7 +3,7 @@
 //! 每条消息 = 4 字节小端连接号 + 数据；没有数据表示这条连接已关闭。
 //! 连接只由 [`Local::Accept`] 一端发起。连接号的最高字节是第几个 socket，其余是序号，从 1 递增、不重复使用。
 
-use std::{collections::HashMap, io, path::PathBuf, task::Poll};
+use std::{collections::HashMap, io, path::PathBuf, task::Poll, time::Duration};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -18,6 +18,7 @@ const CHUNK: usize = 64 * 1024;
 /// 队列满了就不再读，让压力传回发送方，而不是在内存里越积越多。
 const QUEUE: usize = 16;
 const SERIAL_BITS: u32 = 24;
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 pub enum Local {
     /// 这些 socket 上的新连接转给对端。
@@ -47,14 +48,10 @@ where
                     Some(message) => links.deliver(message?).await,
                     None => return Ok(()),
                 },
-                stream = accept(&links.local) => match stream {
-                    Ok((index, stream)) => {
-                        links.last_serial += 1;
-                        links.add((index as u32) << SERIAL_BITS | links.last_serial, stream);
-                    }
-                    // 多半是文件描述符用完了，稍后才会好转。
-                    Err(_) => tokio::task::yield_now().await,
-                },
+                (index, stream) = accept(&links.local) => {
+                    links.last_serial += 1;
+                    links.add((index as u32) << SERIAL_BITS | links.last_serial, stream);
+                }
                 Some(_) = links.tasks.join_next() => {}
             }
         }
@@ -66,17 +63,24 @@ where
 }
 
 /// 等任意一个 socket 来新连接，同时返回它是第几个。
-async fn accept(local: &Local) -> io::Result<(usize, UnixStream)> {
+async fn accept(local: &Local) -> (usize, UnixStream) {
     let Local::Accept(listeners) = local else { return std::future::pending().await };
-    std::future::poll_fn(|cx| {
-        for (index, listener) in listeners.iter().enumerate() {
-            if let Poll::Ready(accepted) = listener.poll_accept(cx) {
-                return Poll::Ready(accepted.map(|(stream, _)| (index, stream)));
+    loop {
+        let accepted: io::Result<_> = std::future::poll_fn(|cx| {
+            for (index, listener) in listeners.iter().enumerate() {
+                if let Poll::Ready(accepted) = listener.poll_accept(cx) {
+                    return Poll::Ready(accepted.map(|(stream, _)| (index, stream)));
+                }
             }
+            Poll::Pending
+        })
+        .await;
+        match accepted {
+            Ok(accepted) => return accepted,
+            // 多半是文件描述符用完了，等一会儿才会好转。
+            Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
         }
-        Poll::Pending
-    })
-    .await
+    }
 }
 
 struct Links {
@@ -154,8 +158,6 @@ fn message(id: u32, data: &[u8]) -> Bytes {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use futures_channel::mpsc as pipe;
 
     use super::*;

@@ -28,6 +28,8 @@ maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satell
 maypipe -c zstd=6 https://令牌@主机
 ```
 
+懒猫微服应用「远程微信 Wayland」就是这样做的，见 [lazy-wechat-wayland](https://github.com/microlazy-apps/lazy-wechat-wayland)。
+
 | 按键 | 作用 |
 |---|---|
 | Cmd+W | 请程序关闭当前窗口 |
@@ -95,6 +97,7 @@ keymap.rs     Mac 键码 → evdev 键码
 layout.rs     Mac 键盘布局 → XKB keymap
 clipboard.rs  文本和图片剪贴板
 cursor.rs     光标
+web.rs        不用 ssh，经 WebSocket 连接远端
 dock.rs       在 Dock 里的名称和图标
 app_info.rs   到远端查询程序名称、图标（带缓存）和主机名
 icon.rs       调整图标大小、加角标
