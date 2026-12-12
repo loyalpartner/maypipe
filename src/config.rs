@@ -7,8 +7,27 @@ use serde::{de::Error, Deserialize, Deserializer};
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub display: Display,
     pub border: Border,
     pub watermark: Watermark,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Display {
+    /// 让远端按普通屏幕画，不用 Retina：像素只有四分之一，网络慢时更流畅，文字没那么锐利。
+    pub low_resolution: bool,
+}
+
+impl Display {
+    /// 屏幕倍率为 `screen` 时，让远端程序按几倍画。
+    pub fn remote_scale(&self, screen: f64) -> i32 {
+        if self.low_resolution {
+            1
+        } else {
+            screen.ceil() as i32
+        }
+    }
 }
 
 /// 窗口四周的彩色边框，用来和本地窗口区分。
@@ -139,6 +158,13 @@ mod tests {
                 .unwrap();
         assert_eq!(config.border, Border { enabled: true, color: Color::rgb(0xff8000), width: 2.0 });
         assert_eq!(config.watermark, Watermark { enabled: true, ..Default::default() });
+    }
+
+    #[test]
+    fn low_resolution_ignores_retina() {
+        let scales = |text| [1.0, 1.5, 2.0].map(|s| parse(text).unwrap().display.remote_scale(s));
+        assert_eq!(scales(""), [1, 2, 2]);
+        assert_eq!(scales("[display]\nlow_resolution = true"), [1, 1, 1]);
     }
 
     #[test]

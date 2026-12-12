@@ -335,7 +335,7 @@ impl App {
         if let Some(decoration) = &native.decoration {
             decoration.set_scale(scale);
         }
-        let scale = scale.ceil() as i32;
+        let scale = self.config.display.remote_scale(scale);
         if self.output.current_scale().integer_scale() != scale {
             self.output.change_current_state(None, None, Some(Scale::Integer(scale)), None);
             for win in &self.windows {

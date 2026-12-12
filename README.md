@@ -37,11 +37,16 @@ Mac 顶部的「窗口」菜单可以最小化、最大化、全屏和关闭当�
 
 键盘布局自动跟随 Mac（Dvorak 等），可用 `XKB_DEFAULT_LAYOUT` 强制指定。排查问题时设置 `MAYPIPE_LOG=debug`。
 
+滚动卡顿通常是带宽不够：先试 `maypipe -c zstd=6 ssh ...`（默认 lz4 压得少），还不够再打开下面的 `low_resolution`。
+
 ## 配置
 
 `~/.config/maypipe/config.toml`（设了 `XDG_CONFIG_HOME` 则在它下面），可以没有。改动对之后启动的程序生效。
 
 ```toml
+[display]
+low_resolution = true   # 默认 false；Retina 屏上只传四分之一的像素，网络慢时更流畅，文字没那么锐利
+
 # 窗口四周的彩色边框，和本地窗口区分
 [border]
 enabled = true       # 默认 false

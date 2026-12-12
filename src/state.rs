@@ -121,8 +121,8 @@ impl App {
         // 这里不能用 NSScreen 和键盘布局接口：它们会提前以旧文件名登记本进程，见 `start_app_kit`。
         let screen = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or("没有可用的显示器")?;
         let screen = Some(&*screen);
-        let pixels = (CGDisplayMode::pixel_width(screen) as i32, CGDisplayMode::pixel_height(screen) as i32);
-        let scale = CGDisplayMode::pixel_width(screen) as f64 / CGDisplayMode::width(screen) as f64;
+        let points = (CGDisplayMode::width(screen) as i32, CGDisplayMode::height(screen) as i32);
+        let scale = config.display.remote_scale(CGDisplayMode::pixel_width(screen) as f64 / points.0 as f64);
         // 有的显示器报告 0，表示没有固定刷新率。
         let hz = Some(CGDisplayMode::refresh_rate(screen)).filter(|&hz| hz >= 30.0).unwrap_or(60.0);
 
@@ -135,12 +135,12 @@ impl App {
                 model: "maypipe".into(),
             },
         );
-        let mode = Mode { size: pixels.into(), refresh: (hz * 1000.0) as i32 };
+        let mode = Mode { size: (points.0 * scale, points.1 * scale).into(), refresh: (hz * 1000.0) as i32 };
         output.set_preferred(mode);
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
-            Some(Scale::Integer(scale.ceil() as i32)),
+            Some(Scale::Integer(scale)),
             Some((0, 0).into()),
         );
         output.create_global::<Self>(dh);
