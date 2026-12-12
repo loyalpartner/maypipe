@@ -1,0 +1,16 @@
+[package]
+name = "tunnel"
+version = "0.1.0"
+edition = "2021"
+description = "Carries several unix socket connections over one message stream"
+
+[dependencies]
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "macros"] }
+
+[dev-dependencies]
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-util = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["time"] }

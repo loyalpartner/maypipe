@@ -23,6 +23,7 @@ mod shm;
 mod state;
 mod text_input;
 mod ui;
+mod web;
 mod window;
 
 use std::{
@@ -31,7 +32,11 @@ use std::{
     os::unix::{net::UnixListener, process::ExitStatusExt},
     path::Path,
     process::{Command, ExitCode},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 const USAGE: &str = "\
@@ -39,6 +44,7 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
 
 用法:
   maypipe [waypipe 选项] ssh [ssh 选项] user@host [程序 [参数...]]
+  maypipe [-c 压缩方式] https://令牌@主机   连接远端的 maypiped，不用 ssh
 
 例子:
   maypipe ssh user@host                   # 进入远端 shell，在里面启动的图形程序都显示到 Mac
@@ -99,15 +105,22 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
     // 显示进程自己读配置；这里先读一遍，写错了能马上看到，不用等到窗口出现。
     config::Config::load()?;
 
-    let args = args::move_ssh_options_before_host(args);
-    let ssh = args::ssh_destination(&args);
-
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir()?;
+    let waypipe_socket = dir.path().join("waypipe");
+    let web = web::Target::parse(&args)?;
+    let args = match &web {
+        Some(target) => target.waypipe_args(&waypipe_socket),
+        None => args::move_ssh_options_before_host(args),
+    };
+    let ssh = args::ssh_destination(&args);
+    let connection = web.as_ref().map(web::Connection::open).transpose()?;
+
     let socket_path = dir.path().join("wayland-0");
     let listener = UnixListener::bind(&socket_path)?;
 
     let ibus_path = dir.path().join("ibus");
-    let ibus = args::runs_x11(&args).then(|| ibus::Server::start(&ibus_path)).transpose()?;
+    let ibus =
+        (web.is_some() || args::runs_x11(&args)).then(|| ibus::Server::start(&ibus_path)).transpose()?;
     let args = args::use_mac_input_method(args, ibus.is_some().then_some(&ibus_path));
 
     let waypipe = std::env::var_os("MAYPIPE_WAYPIPE").unwrap_or_else(|| "waypipe".into());
@@ -133,10 +146,29 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
     let session_dir = dir.path().to_owned();
     std::thread::spawn(move || accept_clients(listener, &session_dir, ibus, ssh));
 
+    let (finished, outcome) = mpsc::channel();
+    if let Some(connection) = connection {
+        std::thread::spawn(move || {
+            // 等 waypipe 准备好，否则远端的第一条连接会扑空。
+            for _ in 0..100 {
+                if waypipe_socket.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = finished.send(connection.forward(waypipe_socket, ibus_path));
+            forward_signal(libc::SIGTERM);
+        });
+    }
+
     let status = child.wait()?;
     CHILD.store(0, Ordering::Relaxed);
     // waypipe 退出后各条连接随之断开，显示进程会自己退出。
     drop(dir);
+    if let Ok(outcome) = outcome.try_recv() {
+        outcome?;
+        std::process::exit(0);
+    }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 

@@ -22,6 +22,12 @@ maypipe -c zstd ssh -p 2222 user@host firefox
 maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satellite
 ```
 
+不用 ssh 也可以，远端的服务端用 `crates/tunnel` 转发 waypipe 连接，Mac 上用网址连接：
+
+```bash
+maypipe -c zstd=6 https://令牌@主机
+```
+
 | 按键 | 作用 |
 |---|---|
 | Cmd+W | 请程序关闭当前窗口 |
