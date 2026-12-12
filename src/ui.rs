@@ -33,6 +33,7 @@ pub enum Event {
     LayoutChanged,
     FetchSelection(String),
     SetPasteboard(String),
+    IconLoaded { app_id: String, data: Vec<u8> },
     Tick,
     Quit,
 }
@@ -351,7 +352,7 @@ thread_local! {
 
 pub fn init_app(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
-    // 有窗口之前不在 Dock 里出现，见 `show_in_dock`。
+    // 有窗口之前不在 Dock 里出现，见 `App::update_dock`。
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let delegate: Retained<AppDelegate> =
         unsafe { msg_send![super(AppDelegate::alloc(mtm).set_ivars(())), init] };
@@ -390,15 +391,6 @@ fn add_menu(bar: &NSMenu, title: &str, items: &[(&str, Sel, &str)]) {
     let holder = NSMenuItem::new(mtm);
     holder.setSubmenu(Some(&menu));
     bar.addItem(&holder);
-}
-
-#[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效
-pub fn show_in_dock(mtm: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(mtm);
-    if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-        app.activateIgnoringOtherApps(true);
-    }
 }
 
 pub fn run_app(mtm: MainThreadMarker) {

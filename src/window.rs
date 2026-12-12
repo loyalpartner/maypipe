@@ -26,7 +26,7 @@ use smithay::{
 
 use crate::{
     state::App,
-    ui::{self, WaylandView, WindowDelegate},
+    ui::{WaylandView, WindowDelegate},
 };
 
 pub enum Role {
@@ -52,6 +52,10 @@ pub struct Win {
     pub ssd: bool,
     pub grabbed: bool,
     pub dirty: bool,
+    /// 等程序画好新尺寸后要切换到的窗口位置，见 [`App::maximize`]。
+    pub pending_frame: Option<NSRect>,
+    /// 最大化之前的位置；有值表示正处于程序发起的最大化。
+    pub restore_frame: Option<NSRect>,
 }
 
 impl Win {
@@ -66,6 +70,19 @@ impl Win {
         match &self.role {
             Role::Toplevel(t) => Some(t),
             Role::Popup(_) => None,
+        }
+    }
+
+    /// toplevel 的窗口样式。自绘标题栏的程序，内容区铺满整个窗口。
+    fn style(&self) -> NSWindowStyleMask {
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        if self.ssd {
+            style
+        } else {
+            style | NSWindowStyleMask::FullSizeContentView
         }
     }
 
@@ -96,6 +113,8 @@ impl App {
             ssd: false,
             grabbed: false,
             dirty: false,
+            pending_frame: None,
+            restore_frame: None,
         });
     }
 
@@ -109,6 +128,7 @@ impl App {
             self.key_window = None;
         }
         self.refresh_focus();
+        self.update_dock();
     }
 
     pub fn native_of(&self, surface: &WlSurface) -> Option<&Native> {
@@ -119,13 +139,11 @@ impl App {
         self.native_of(&popup.get_parent_surface()?)
     }
 
-    /// 提交后让 Mac 窗口跟上：首次有画面时建窗，之后同步尺寸与标题约束。
+    /// 提交后让 Mac 窗口跟上：首次有画面时建窗，之后同步尺寸。
     pub fn sync_window(&mut self, i: usize) {
         let surface = self.windows[i].surface().clone();
-        let (geo, min, max) = with_states(&surface, |states| {
-            let mut guard = states.cached_state.get::<SurfaceCachedState>();
-            let c = guard.current();
-            (c.geometry, c.min_size, c.max_size)
+        let geo = with_states(&surface, |states| {
+            states.cached_state.get::<SurfaceCachedState>().current().geometry
         });
         let geo = geo
             .filter(|g| g.size.w > 0 && g.size.h > 0)
@@ -136,34 +154,12 @@ impl App {
         self.windows[i].geo = geo;
         self.windows[i].dirty = true;
 
+        let is_toplevel = self.windows[i].toplevel().is_some();
         if self.windows[i].native.is_none() {
-            match self.windows[i].role {
-                Role::Toplevel(_) => self.map_toplevel(i),
-                Role::Popup(_) => self.map_popup(i),
-            }
-        }
-
-        let win = &self.windows[i];
-        if let (Role::Toplevel(toplevel), Some(native)) = (&win.role, &win.native) {
-            let content = native.view.bounds().size;
-            let differs = content.width as i32 != geo.size.w || content.height as i32 != geo.size.h;
-            let fullscreen = native.window.styleMask().contains(NSWindowStyleMask::FullScreen);
-            // 程序自己选了尺寸（如终端按字符取整）：没有未完成的缩放时，窗口跟随程序。
-            if differs && !fullscreen && !native.view.inLiveResize() && !configure_in_flight(&surface) {
-                toplevel.with_pending_state(|s| s.size = Some(geo.size));
-                resize_keeping_top_left(&native.window, geo.size);
-            }
-            // 协议里 0 表示不限制。
-            let bound = |v: i32, none: f64| if v > 0 { v as f64 } else { none };
-            native.window.setContentMinSize(NSSize::new(bound(min.w, 1.0), bound(min.h, 1.0)));
-            native.window.setContentMaxSize(NSSize::new(bound(max.w, 1e5), bound(max.h, 1e5)));
-        }
-        if let (Role::Popup(popup), Some(native)) = (&win.role, &win.native) {
-            if let Some(parent) = self.popup_parent(popup) {
-                let frame = popup_frame(parent, popup.with_pending_state(|s| s.geometry.loc), geo.size);
-                if native.window.frame() != frame {
-                    native.window.setFrame_display(frame, true);
-                }
+            if is_toplevel {
+                self.map_toplevel(i);
+            } else {
+                self.map_popup(i);
             }
         }
 
@@ -172,19 +168,76 @@ impl App {
             self.output.enter(s);
             send_surface_state(s, states, scale, Transform::Normal);
         });
+
+        if is_toplevel {
+            self.fit_toplevel(i);
+        } else {
+            self.fit_popup(i);
+        }
+    }
+
+    fn fit_toplevel(&mut self, i: usize) {
+        let win = &self.windows[i];
+        let (Role::Toplevel(toplevel), Some(native)) = (&win.role, &win.native) else { return };
+        let size = win.geo.size;
+
+        let (min, max) = with_states(win.surface(), |states| {
+            let mut guard = states.cached_state.get::<SurfaceCachedState>();
+            (guard.current().min_size, guard.current().max_size)
+        });
+        // 协议里 0 表示不限制。
+        let bound = |v: i32, none: f64| if v > 0 { v as f64 } else { none };
+        native.window.setContentMinSize(NSSize::new(bound(min.w, 1.0), bound(min.h, 1.0)));
+        native.window.setContentMaxSize(NSSize::new(bound(max.w, 1e5), bound(max.h, 1e5)));
+
+        // 等程序跟上最后一次 configure 再动窗口，否则会按它的旧尺寸来回跳。
+        let fullscreen = native.window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        if fullscreen || native.view.inLiveResize() || configure_in_flight(win.surface()) {
+            return;
+        }
+        let content = native.view.bounds().size;
+        let differs = content.width as i32 != size.w || content.height as i32 != size.h;
+        // 没有指定位置时，是程序自己选了尺寸（如终端按字符取整），窗口跟随它。
+        let frame =
+            win.pending_frame.or_else(|| differs.then(|| frame_keeping_top_left(&native.window, size)));
+        if let Some(frame) = frame {
+            toplevel.with_pending_state(|s| s.size = Some(size));
+            native.window.setFrame_display(frame, true);
+            self.windows[i].pending_frame = None;
+            self.draw(i, true); // 新画面和新边框同时上屏
+        }
+    }
+
+    fn fit_popup(&self, i: usize) {
+        let win = &self.windows[i];
+        let (Role::Popup(popup), Some(native)) = (&win.role, &win.native) else { return };
+        let Some(parent) = self.popup_parent(popup) else { return };
+        let frame = popup_frame(parent, popup.with_pending_state(|s| s.geometry.loc), win.geo.size);
+        if native.window.frame() != frame {
+            native.window.setFrame_display(frame, true);
+        }
+    }
+
+    /// 窗口出现之前：告诉程序屏幕能放下多大；它若一开始就要求最大化，直接给出尺寸。
+    pub fn set_initial_size(&mut self, i: usize) {
+        let Some(visible) = NSScreen::mainScreen(self.mtm).map(|s| s.visibleFrame()) else { return };
+        let win = &mut self.windows[i];
+        let content = NSWindow::contentRectForFrameRect_styleMask(visible, win.style(), self.mtm).size;
+        let content = (content.width as i32, content.height as i32).into();
+        let Role::Toplevel(toplevel) = &win.role else { return };
+        let maximized = toplevel.with_pending_state(|s| {
+            s.bounds = Some(content);
+            let maximized = s.states.contains(xdg_toplevel::State::Maximized);
+            s.size = maximized.then_some(content);
+            maximized
+        });
+        win.pending_frame = maximized.then_some(visible);
     }
 
     fn map_toplevel(&mut self, i: usize) {
         let win = &self.windows[i];
         let Role::Toplevel(toplevel) = &win.role else { return };
-        let mut style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable;
-        if !win.ssd {
-            style |= NSWindowStyleMask::FullSizeContentView;
-        }
-        let native = self.create_native(win.id, win.geo.size, style);
+        let native = self.create_native(win.id, win.geo.size, win.style());
         let window = &native.window;
         window.setTabbingMode(NSWindowTabbingMode::Disallowed);
         window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
@@ -204,10 +257,11 @@ impl App {
             }
             None => window.center(),
         }
-        ui::show_in_dock(self.mtm);
         window.makeFirstResponder(Some(&native.view));
-        window.makeKeyAndOrderFront(None);
+        let window = window.clone();
         self.windows[i].native = Some(native);
+        self.update_dock(); // 先成为 Dock 里的前台应用，窗口才能拿到焦点
+        window.makeKeyAndOrderFront(None);
     }
 
     fn map_popup(&mut self, i: usize) {
@@ -281,21 +335,38 @@ impl App {
         self.mark_dirty(id);
     }
 
-    pub fn zoom(&mut self, surface: &ToplevelSurface, on: bool) {
-        let native = self.native_of(surface.wl_surface());
-        if let Some(native) = native {
-            if native.window.isZoomed() != on {
-                native.window.zoom(None);
-            }
+    /// 最大化或还原。先只通知程序新尺寸，等它提交新画面后由 [`App::sync_window`] 一次切换过去；
+    /// 若先动窗口，在远端画好之前会露出一大片空白。
+    pub fn maximize(&mut self, surface: &ToplevelSurface, on: bool) {
+        let Some(i) = self.index_of(surface.wl_surface()) else { return };
+        let win = &mut self.windows[i];
+        if let Some(native) = &win.native {
+            win.pending_frame = if on {
+                // 已经被用户用绿色按钮放大时，当前位置不是该还原到的位置。
+                if win.restore_frame.is_none() && !native.window.isZoomed() {
+                    win.restore_frame = Some(native.window.frame());
+                }
+                native.window.screen().map(|s| s.visibleFrame())
+            } else {
+                win.restore_frame.take()
+            };
+            // 不知道该还原到哪里时尺寸留空，由程序自己决定。
+            let size = win.pending_frame.map(|f| native.window.contentRectForFrameRect(f).size);
+            surface.with_pending_state(|s| {
+                s.size = size.map(|size| (size.width as i32, size.height as i32).into());
+            });
         }
-        // 协议要求每个请求都得到一次 configure，即使什么都没变。
         surface.with_pending_state(|s| {
-            if on && native.is_some() {
+            if on {
                 s.states.set(xdg_toplevel::State::Maximized);
             } else {
                 s.states.unset(xdg_toplevel::State::Maximized);
             }
         });
+        if self.windows[i].native.is_none() {
+            self.set_initial_size(i);
+        }
+        // 协议要求每个请求都得到一次 configure，即使什么都没变。
         if surface.is_initial_configure_sent() {
             surface.send_configure();
         }
@@ -357,12 +428,12 @@ pub fn close_native(native: &Native) {
 }
 
 /// Mac 窗口原点在左下角，直接改高度会让标题栏跳动。
-fn resize_keeping_top_left(window: &NSWindow, size: Size<i32, Logical>) {
+fn frame_keeping_top_left(window: &NSWindow, size: Size<i32, Logical>) -> NSRect {
     let old = window.frame();
     let content = NSRect::new(NSPoint::ZERO, NSSize::new(size.w as f64, size.h as f64));
     let new = window.frameRectForContentRect(content).size;
     let top = old.origin.y + old.size.height;
-    window.setFrame_display(NSRect::new(NSPoint::new(old.origin.x, top - new.height), new), true);
+    NSRect::new(NSPoint::new(old.origin.x, top - new.height), new)
 }
 
 /// 程序自绘标题栏时，只借用系统窗口的边框、圆角和缩放。

@@ -8,22 +8,32 @@ const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 /// ssh 允许把选项写在主机后面（`ssh host -p 22`），waypipe 却会把它们当成远端命令，
 /// 结果不分配终端、进不了 shell。这里把它们挪到主机前面。
 pub fn move_ssh_options_before_host(mut args: Vec<OsString>) -> Vec<OsString> {
-    let is_mode = |i: &usize| args[*i] == "ssh" && (*i == 0 || args[*i - 1] != "--ssh-bin");
-    let Some(mode) = (0..args.len()).find(is_mode) else { return args };
-
-    let mut host = mode + 1;
-    while let Some(len) = option_len(&args, host) {
-        host += len;
+    if let Some((_, host)) = locate_host(&args) {
+        let end = skip_options(&args, host + 1);
+        args[host..end].rotate_left(1);
     }
-    if host >= args.len() {
-        return args;
-    }
-    let mut end = host + 1;
-    while let Some(len) = option_len(&args, end) {
-        end += len;
-    }
-    args[host..end].rotate_left(1);
     args
+}
+
+/// 取出 ssh 的选项和主机，用来另开一条到同一台机器的连接。参数须已整理过顺序。
+pub fn ssh_destination(args: &[OsString]) -> Option<Vec<OsString>> {
+    let (start, host) = locate_host(args)?;
+    Some(args[start..=host].to_vec())
+}
+
+/// 返回 ssh 参数的起点和主机的位置。
+fn locate_host(args: &[OsString]) -> Option<(usize, usize)> {
+    let is_mode = |i: &usize| args[*i] == "ssh" && (*i == 0 || args[*i - 1] != "--ssh-bin");
+    let start = (0..args.len()).find(is_mode)? + 1;
+    let host = skip_options(args, start);
+    (host < args.len()).then_some((start, host))
+}
+
+fn skip_options(args: &[OsString], mut at: usize) -> usize {
+    while let Some(len) = option_len(args, at) {
+        at += len;
+    }
+    at
 }
 
 /// `at` 处若是 ssh 选项，返回它连同值一共占几个参数。`--` 表示选项结束，不算选项。
@@ -68,6 +78,13 @@ mod tests {
         ] {
             assert_eq!(moved(line), line);
         }
+    }
+
+    #[test]
+    fn destination_is_options_plus_host() {
+        let args: Vec<_> = "-c zstd ssh -p 22 u@h foot -x".split(' ').map(OsString::from).collect();
+        assert_eq!(ssh_destination(&args).unwrap(), ["-p", "22", "u@h"]);
+        assert_eq!(ssh_destination(&["client".into()]), None);
     }
 
     #[test]

@@ -105,8 +105,8 @@ impl Renderer {
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(true);
         layer.setOpaque(false);
-        // 缩放途中旧画面保持左上角对齐，不拉伸。
-        layer.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityTopLeft });
+        // 缩放途中旧画面保持左上角对齐，不拉伸。视图是翻转的，所以图层的 bottom 才是视觉上的顶部。
+        layer.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityBottomLeft });
         layer
     }
 

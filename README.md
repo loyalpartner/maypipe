@@ -52,6 +52,8 @@ keymap.rs     Mac 键码 → evdev 键码
 layout.rs     Mac 键盘布局 → XKB keymap
 clipboard.rs  文本剪贴板
 cursor.rs     光标
+dock.rs       Dock 图标的显示与获取
+find_icon.sh  在远端查找程序图标的脚本
 ```
 
 协议状态和窗口都只在主线程访问；后台线程只负责等数据。AppKit 回调一律先入队，避免重入。

@@ -61,6 +61,7 @@ impl App {
             Event::AppResigned => self.dismiss_popups(None),
             Event::FetchSelection(mime) => self.fetch_selection(mime),
             Event::SetPasteboard(text) => self.store_pasteboard(&text),
+            Event::IconLoaded { app_id, data } => self.icon_loaded(app_id, &data),
             Event::Tick => self.timer_fired(),
             Event::Quit => self.quit(),
         }
@@ -82,15 +83,22 @@ impl App {
 
     fn resized(&mut self, id: u64) {
         let Some(i) = self.windows.iter().position(|w| w.id == id) else { return };
-        let win = &self.windows[i];
-        if let (Some(toplevel), Some(native)) = (win.toplevel(), &win.native) {
+        let win = &mut self.windows[i];
+        let live = win.native.as_ref().is_some_and(|n| n.view.inLiveResize());
+        if live {
+            // 用户手动拖了边框：不再算最大化，还没完成的切换也作废。
+            win.restore_frame = None;
+            win.pending_frame = None;
+        }
+        // 正在等程序画好另一个尺寸时，不能用当前尺寸盖掉它。
+        let waiting = win.pending_frame.is_some();
+        if let (Some(toplevel), Some(native), false) = (win.toplevel(), &win.native, waiting) {
             let size = native.view.bounds().size;
             let size = (size.width.round() as i32, size.height.round() as i32).into();
-            let live = native.view.inLiveResize();
-            let zoomed = !live && native.window.isZoomed();
+            let maximized = !live && (win.restore_frame.is_some() || native.window.isZoomed());
             toplevel.with_pending_state(|s| {
                 s.size = Some(size);
-                for (state, on) in [(XdgState::Resizing, live), (XdgState::Maximized, zoomed)] {
+                for (state, on) in [(XdgState::Resizing, live), (XdgState::Maximized, maximized)] {
                     if on {
                         s.states.set(state);
                     } else {
@@ -99,13 +107,9 @@ impl App {
                 }
             });
             toplevel.send_pending_configure();
-            if live {
-                // 缩放途中立刻按新尺寸重画旧画面，边框和内容保持贴合。
-                self.draw(i);
-                return;
-            }
         }
-        self.mark_dirty(id);
+        // 立刻按新尺寸重画旧画面，边框和内容才贴合；新画面到了再换。
+        self.draw(i, true);
     }
 
     fn focus(&mut self, id: u64, focused: bool) {
@@ -125,6 +129,7 @@ impl App {
             }
             self.key_window = Some(id);
             self.sync_caps_lock(NSEvent::modifierFlags_class());
+            self.update_dock();
             self.offer_pasteboard();
         } else {
             self.release_all_keys();

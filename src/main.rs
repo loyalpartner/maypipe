@@ -5,6 +5,7 @@
 mod args;
 mod clipboard;
 mod cursor;
+mod dock;
 mod input;
 mod keymap;
 mod layout;
@@ -24,6 +25,7 @@ use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 
+use dock::Dock;
 use state::App;
 
 const USAGE: &str = "\
@@ -89,6 +91,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<std::ffi::OsString>) -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
+    let args = args::move_ssh_options_before_host(args);
     let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
 
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir()?;
@@ -97,14 +100,14 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<std::convert::Infallible, Box<dy
 
     let mut display: Display<App> = Display::new()?;
     ui::init_app(mtm);
-    let app = App::new(&display.handle(), mtm)?;
+    let app = App::new(&display.handle(), mtm, Dock::new(args::ssh_destination(&args)))?;
 
     let fds = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()];
     ui::install(display, app, listener);
 
     let waypipe = std::env::var_os("MAYPIPE_WAYPIPE").unwrap_or_else(|| "waypipe".into());
     let mut child = Command::new(&waypipe)
-        .args(args::move_ssh_options_before_host(args))
+        .args(args)
         .env("WAYLAND_DISPLAY", &socket_path)
         .env_remove("WAYLAND_SOCKET")
         .spawn()

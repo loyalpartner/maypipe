@@ -47,6 +47,7 @@ use smithay::{
 };
 
 use crate::{
+    dock::Dock,
     layout::Layout,
     metal::{Frame, Renderer},
     ui::{self, Event},
@@ -84,6 +85,7 @@ pub struct App {
     pub cursor: CursorImageStatus,
     pub pasteboard_seen: isize,
     pub layout: Option<Layout>,
+    pub dock: Dock,
     pub quitting: bool,
     start: Instant,
     last_tick: Instant,
@@ -93,7 +95,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(dh: &DisplayHandle, mtm: MainThreadMarker) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(
+        dh: &DisplayHandle,
+        mtm: MainThreadMarker,
+        dock: Dock,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let screen = NSScreen::mainScreen(mtm).ok_or("没有可用的显示器")?;
         let scale = screen.backingScaleFactor();
         let size = screen.frame().size;
@@ -151,6 +157,7 @@ impl App {
             cursor: CursorImageStatus::default_named(),
             pasteboard_seen: -1,
             layout: None,
+            dock,
             quitting: false,
             start: now,
             last_tick: now,
@@ -218,7 +225,7 @@ impl App {
                 continue;
             }
             if self.windows[i].dirty {
-                self.draw(i);
+                self.draw(i, false);
             }
             send_frames_surface_tree(self.windows[i].surface(), &output, time, None, |_, _| {
                 Some(output.clone())
@@ -229,7 +236,8 @@ impl App {
         }
     }
 
-    pub fn draw(&mut self, i: usize) {
+    /// `with_resize`：窗口尺寸刚变，画面要和新边框在同一帧上屏。
+    pub fn draw(&mut self, i: usize, with_resize: bool) {
         let win = &mut self.windows[i];
         let Some(native) = &win.native else { return };
         let size = native.view.bounds().size;
@@ -237,7 +245,7 @@ impl App {
             origin: win.geo.loc,
             size: (size.width, size.height),
             scale: native.window.backingScaleFactor(),
-            with_transaction: native.view.inLiveResize(),
+            with_transaction: with_resize,
         };
         let surface = win.surface().clone();
         let done = self.renderer.render(&native.layer, &surface, &frame);
@@ -307,11 +315,9 @@ impl CompositorHandler for App {
 
         match &self.windows[i].role {
             Role::Toplevel(t) if !t.is_initial_configure_sent() => {
-                let bounds = NSScreen::mainScreen(self.mtm).map(|s| s.visibleFrame().size);
-                t.with_pending_state(|s| {
-                    s.bounds = bounds.map(|b| (b.width as i32, b.height as i32).into());
-                });
-                t.send_configure();
+                let toplevel = t.clone();
+                self.set_initial_size(i);
+                toplevel.send_configure();
                 return;
             }
             Role::Popup(p) if !p.is_initial_configure_sent() => {
@@ -331,6 +337,7 @@ impl CompositorHandler for App {
             }
         } else if let Some(native) = self.windows[i].native.take() {
             close_native(&native);
+            self.update_dock();
         }
     }
 
@@ -384,6 +391,10 @@ impl XdgShellHandler for App {
         }
     }
 
+    fn app_id_changed(&mut self, _surface: ToplevelSurface) {
+        self.update_dock();
+    }
+
     fn title_changed(&mut self, surface: ToplevelSurface) {
         if let Some(i) = self.index_of(surface.wl_surface()) {
             if let Some(native) = &self.windows[i].native {
@@ -402,11 +413,11 @@ impl XdgShellHandler for App {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        self.zoom(&surface, true);
+        self.maximize(&surface, true);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        self.zoom(&surface, false);
+        self.maximize(&surface, false);
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
