@@ -6,7 +6,7 @@
 
 ```bash
 brew install libxkbcommon J-x-Z/tap/waypipe-darwin
-cargo install --path .
+cargo install --path crates/maypipe
 ```
 
 远端需要安装 `waypipe`。
