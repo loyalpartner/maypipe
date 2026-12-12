@@ -19,7 +19,10 @@ use smithay::{
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
-        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        wayland_protocols::{
+            wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+            xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        },
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::{
@@ -51,6 +54,7 @@ use crate::{
     dock::Dock,
     layout::Layout,
     metal::{Frame, Renderer},
+    text_input::TextInputs,
     ui::{self, Event},
     window::{close_native, popup_frame, title_of, Role, Win},
 };
@@ -92,6 +96,7 @@ pub struct App {
     pub pasteboard_seen: isize,
     pub layout: Option<Layout>,
     pub dock: Dock,
+    pub text_inputs: TextInputs,
     pub quitting: bool,
     start: Instant,
     last_tick: Instant,
@@ -136,6 +141,7 @@ impl App {
         XdgDecorationState::new::<Self>(dh);
         ViewporterState::new::<Self>(dh);
         CursorShapeManagerState::new::<Self>(dh);
+        dh.create_global::<Self, ZwpTextInputManagerV3, _>(1, ());
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(dh, "seat0");
@@ -164,6 +170,7 @@ impl App {
             pasteboard_seen: -1,
             layout: None,
             dock,
+            text_inputs: TextInputs::default(),
             quitting: false,
             start: now,
             last_tick: now,
@@ -273,6 +280,8 @@ impl App {
         });
         let keyboard = self.keyboard();
         if keyboard.current_focus() != focus {
+            // 输入法焦点要先到：Chrome 一得到键盘焦点就上报光标位置，那时没有输入法焦点就丢掉，也不再补报。
+            self.focus_text_input(focus.as_ref());
             keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
         }
     }

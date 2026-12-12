@@ -1,4 +1,4 @@
-//! 整理命令行参数，弥补 waypipe 与 ssh 的一处差异。
+//! 整理交给 waypipe 的命令行参数。
 
 use std::ffi::OsString;
 
@@ -11,6 +11,19 @@ pub fn move_ssh_options_before_host(mut args: Vec<OsString>) -> Vec<OsString> {
     if let Some((_, host)) = locate_host(&args) {
         let end = skip_options(&args, host + 1);
         args[host..end].rotate_left(1);
+    }
+    args
+}
+
+/// 远端常设 `GTK_IM_MODULE=fcitx` 之类的变量，程序会因此去找远端的输入法，候选框出现在远端自己的屏幕上。
+/// 去掉它们，程序才会用 Wayland 协议接收 Mac 输入法的文字。
+pub fn use_wayland_input_method(mut args: Vec<OsString>) -> Vec<OsString> {
+    const REMOTE_BIN: &str = "env -u GTK_IM_MODULE -u QT_IM_MODULE -u QT_IM_MODULES waypipe";
+    let Some((start, _)) = locate_host(&args) else { return args };
+    // 用户自己指定了远端的 waypipe 时不改。
+    let custom = args[..start].iter().any(|a| a.to_string_lossy().starts_with("--remote-bin"));
+    if !custom {
+        args.splice(0..0, ["--remote-bin".into(), REMOTE_BIN.into()]);
     }
     args
 }
@@ -85,6 +98,19 @@ mod tests {
         let args: Vec<_> = "-c zstd ssh -p 22 u@h foot -x".split(' ').map(OsString::from).collect();
         assert_eq!(ssh_destination(&args).unwrap(), ["-p", "22", "u@h"]);
         assert_eq!(ssh_destination(&["client".into()]), None);
+    }
+
+    #[test]
+    fn remote_input_method_variables_are_dropped_only_for_ssh() {
+        let added = |line: &str| {
+            let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+            use_wayland_input_method(args.clone()).len() - args.len()
+        };
+        assert_eq!(added("-c zstd ssh u@h foot"), 2);
+        assert_eq!(added("--remote-bin /opt/waypipe ssh u@h"), 0);
+        assert_eq!(added("--remote-bin=/opt/waypipe ssh u@h"), 0);
+        assert_eq!(added("ssh u@h tool --remote-bin x"), 2);
+        assert_eq!(added("client"), 0);
     }
 
     #[test]

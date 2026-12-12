@@ -31,18 +31,20 @@ maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satell
 
 一条连接里可以同时开多个程序，每个程序在 Dock 和 Cmd+Tab 里都有自己的名称和图标，图标右下角的粉色小「m」表示它来自远端。第一次启动某个程序要先取名称和图标，会慢一两秒，之后缓存 30 天。
 
+直接用 Mac 的输入法打中文，远端不需要装。为此会在启动远端程序时去掉 `GTK_IM_MODULE`、`QT_IM_MODULE(S)`；用 `--remote-bin` 自行指定了远端 waypipe 时不处理。
+
 键盘布局自动跟随 Mac（Dvorak 等），可用 `XKB_DEFAULT_LAYOUT` 强制指定。排查问题时设置 `MAYPIPE_LOG=debug`。
 
 ## 限制
 
-- 不支持中文输入法。
+- 输入法要求程序支持 Wayland 的 text-input-v3，通过 Xwayland 运行的 X11 程序不支持。
 - 画面走共享内存，不适合视频和 3D。
 - 剪贴板只支持文本。
 
 ## 代码结构
 
 ```
-args.rs       整理 ssh 参数顺序
+args.rs       整理交给 waypipe 的参数
 main.rs       主进程：监听连接、启动 waypipe、信号、退出清理
 display.rs    显示进程：每个远端程序一个，连接断开就退出
 state.rs      Smithay 协议回调、画面节奏、键盘焦点
@@ -51,6 +53,8 @@ metal.rs      纹理增量上传与合成
 shm.rs        共享内存的边界检查与拷贝
 ui.rs         AppKit 视图、窗口代理、菜单；只产生事件
 input.rs      事件 → Wayland 输入
+ime.rs        按键先过 Mac 输入法，决定发文字还是发按键
+text_input.rs text-input-v3 协议
 keymap.rs     Mac 键码 → evdev 键码
 layout.rs     Mac 键盘布局 → XKB keymap
 clipboard.rs  文本剪贴板

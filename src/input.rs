@@ -35,6 +35,7 @@ impl App {
             }
             Event::Scroll { dx, dy, precise, ended } => self.scroll(dx, dy, precise, ended),
             Event::Key { code, pressed, cmd } => self.mac_key(code, pressed, cmd),
+            Event::Compose(composition) => self.compose(&composition),
             Event::Flags { code, flags } => self.flags(code, flags),
             Event::Focus { win, focused } => self.focus(win, focused),
             Event::Resized { win } => self.resized(win),
@@ -215,8 +216,9 @@ impl App {
 
     fn key(&mut self, evdev: u32, pressed: bool) {
         let keyboard = self.keyboard();
-        let code = (evdev + 8).into(); // XKB 键码 = evdev + 8
-                                       // 重复按下或没按过就松开的，都不发。
+        // XKB 键码 = evdev + 8
+        let code = (evdev + 8).into();
+        // 重复按下或没按过就松开的，都不发。
         if keyboard.pressed_keys().contains(&code) == pressed {
             return;
         }

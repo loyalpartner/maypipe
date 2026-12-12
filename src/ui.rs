@@ -13,7 +13,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use smithay::reexports::wayland_server::Display;
 
-use crate::state::App;
+use crate::{ime, state::App, text_input::Composition};
 
 #[derive(Debug)]
 pub enum Event {
@@ -33,6 +33,7 @@ pub enum Event {
     LayoutChanged,
     FetchSelection(String),
     SetPasteboard(String),
+    Compose(Composition),
     AppInfoLoaded,
     Tick,
     Quit,
@@ -165,7 +166,7 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, e: &NSEvent) {
             // 长按重复由远端程序自己产生。
-            if !e.isARepeat() {
+            if !ime::key_down(self, e) && !e.isARepeat() {
                 self.key(e, true);
             }
         }
@@ -174,6 +175,12 @@ define_class!(
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, e: &NSEvent) {
+            // 有的输入法用单按 Shift 切换中英文。
+            if ime::is_active() {
+                if let Some(context) = self.inputContext() {
+                    context.handleEvent(e);
+                }
+            }
             post(Event::Flags { code: e.keyCode(), flags: e.modifierFlags() });
         }
 
@@ -191,7 +198,64 @@ define_class!(
             });
         }
     }
+
+    /// 输入法的回调，含义见 `ime`。我们没有远端的正文，和正文有关的查询一律答“没有”。
+    unsafe impl NSTextInputClient for WaylandView {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, text: &AnyObject, _replace: NSRange) {
+            ime::insert(plain_text(text), self.has_key_focus())
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, text: &AnyObject, selected: NSRange, _replace: NSRange) {
+            ime::set_marked(plain_text(text), selected, self.has_key_focus())
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) { ime::unmark() }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command(&self, _selector: Sel) { ime::command() }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool { ime::marked_len().is_some() }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            ime::marked_len().map_or(NSRange::new(NSNotFound as usize, 0), |len| NSRange::new(0, len))
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange { NSRange::new(ime::marked_len().unwrap_or(0), 0) }
+
+        #[unsafe(method(validAttributesForMarkedText))]
+        fn valid_attributes(&self) -> *mut NSArray<NSAttributedStringKey> {
+            Retained::autorelease_return(NSArray::new())
+        }
+
+        #[unsafe(method(attributedSubstringForProposedRange:actualRange:))]
+        fn substring(&self, _range: NSRange, _actual: NSRangePointer) -> *mut NSAttributedString {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _point: NSPoint) -> usize { NSNotFound as usize }
+
+        /// 候选框的位置，屏幕坐标。
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
+            ime::cursor_on_screen()
+        }
+    }
 );
+
+/// 输入法给的可能是 NSString，也可能是带样式的 NSAttributedString。
+fn plain_text(text: &AnyObject) -> String {
+    if let Some(text) = text.downcast_ref::<NSAttributedString>() {
+        return text.string().to_string();
+    }
+    text.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_default()
+}
 
 impl WaylandView {
     pub fn new(mtm: MainThreadMarker, win: u64, frame: NSRect) -> Retained<Self> {
@@ -215,6 +279,10 @@ impl WaylandView {
         this
     }
 
+    fn has_key_focus(&self) -> bool {
+        self.window().is_some_and(|window| window.isKeyWindow())
+    }
+
     fn position(&self, e: &NSEvent) -> NSPoint {
         self.convertPoint_fromView(e.locationInWindow(), None)
     }
@@ -227,6 +295,9 @@ impl WaylandView {
     fn button(&self, e: &NSEvent, pressed: bool) {
         // evdev: BTN_LEFT=0x110, RIGHT=0x111, MIDDLE=0x112, SIDE=0x113 ...
         let Ok(n) = u32::try_from(e.buttonNumber()) else { return };
+        if pressed {
+            ime::finish_before_click(self.mtm());
+        }
         let p = self.position(e);
         post(Event::Button { win: self.ivars().win, x: p.x, y: p.y, button: 0x110 + n.min(15), pressed });
     }

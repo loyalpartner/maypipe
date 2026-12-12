@@ -10,12 +10,14 @@ mod cursor;
 mod display;
 mod dock;
 mod icon;
+mod ime;
 mod input;
 mod keymap;
 mod layout;
 mod metal;
 mod shm;
 mod state;
+mod text_input;
 mod ui;
 mod window;
 
@@ -90,6 +92,7 @@ fn main() -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
     let args = args::move_ssh_options_before_host(args);
     let ssh = args::ssh_destination(&args);
+    let args = args::use_wayland_input_method(args);
 
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir()?;
     let socket_path = dir.path().join("wayland-0");
