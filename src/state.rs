@@ -6,7 +6,7 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSEvent;
 use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSPoint, NSString};
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     delegate_compositor, delegate_cursor_shape, delegate_output, delegate_seat, delegate_shm,
@@ -31,7 +31,7 @@ use smithay::{
             Client, DisplayHandle, Resource,
         },
     },
-    utils::{Serial, Transform, SERIAL_COUNTER},
+    utils::{Logical, Point, Serial, Transform, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -93,6 +93,8 @@ pub struct App {
     /// 当前拿着键盘焦点的 Mac 窗口。
     pub key_window: Option<u64>,
     pub pointer_window: Option<u64>,
+    /// 远端以为还按着的鼠标键。
+    pub pressed_buttons: Vec<u32>,
     pub cursor: CursorImageStatus,
     pub pasteboard_seen: isize,
     pub layout: Option<Layout>,
@@ -171,6 +173,7 @@ impl App {
             next_id: 1,
             key_window: None,
             pointer_window: None,
+            pressed_buttons: Vec::new(),
             cursor: CursorImageStatus::default_named(),
             pasteboard_seen: -1,
             layout: None,
@@ -424,10 +427,24 @@ impl XdgShellHandler for App {
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
         let Some(i) = self.index_of(surface.wl_surface()) else { return };
-        // 系统接管拖动后不会再给 mouseUp，这里先把按键状态收尾。
         self.cancel_pointer();
         if let (Some(native), Some(event)) = (&self.windows[i].native, ui::last_mouse_down()) {
             native.window.performWindowDragWithEvent(&event);
+        }
+    }
+
+    fn show_window_menu(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: WlSeat,
+        _serial: Serial,
+        at: Point<i32, Logical>,
+    ) {
+        self.cancel_pointer();
+        let Some(win) = self.index_of(surface.wl_surface()).map(|i| &self.windows[i]) else { return };
+        if let Some(native) = &win.native {
+            let at = at - win.geo.loc; // 协议给的是 surface 坐标，视图从 geometry 的左上角开始
+            ui::pop_up_window_menu(&native.view, NSPoint::new(at.x as f64, at.y as f64));
         }
     }
 

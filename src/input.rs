@@ -16,8 +16,6 @@ use smithay::{
 
 use crate::{keymap::*, layout::Layout, state::App, ui::Event, window::app_id_of};
 
-const BTN_LEFT: u32 = 0x110;
-
 impl App {
     pub fn handle_event(&mut self, event: Event) {
         match event {
@@ -44,6 +42,7 @@ impl App {
                     t.send_close();
                 }
             }
+            Event::ToggleMaximize { win } => self.toggle_maximize(win),
             Event::Occlusion { win } => self.mark_dirty(win),
             Event::Scale { win } => self.scale_changed(win),
             Event::Fullscreen { win, on } => {
@@ -176,6 +175,18 @@ impl App {
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
+        let was_pressed = self.pressed_buttons.contains(&button);
+        if pressed {
+            // 按下之后窗口就关掉的话，收不到松开事件，这里补上，否则远端会以为一直按着。
+            if was_pressed {
+                self.button(button, false);
+            }
+            self.pressed_buttons.push(button);
+        } else if was_pressed {
+            self.pressed_buttons.retain(|b| *b != button);
+        } else {
+            return;
+        }
         let pointer = self.pointer();
         let event = ButtonEvent {
             serial: SERIAL_COUNTER.next_serial(),
@@ -187,6 +198,7 @@ impl App {
         pointer.frame(self);
     }
 
+    /// 系统接管了鼠标，之后收不到松开事件，这里替它收尾。
     pub fn cancel_pointer(&mut self) {
         let pointer = self.pointer();
         let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now_ms());
@@ -194,7 +206,9 @@ impl App {
         pointer.unset_grab(self, serial, time);
         pointer.motion(self, None, &MotionEvent { location, serial, time });
         pointer.frame(self);
-        self.button(BTN_LEFT, false);
+        for button in self.pressed_buttons.clone() {
+            self.button(button, false);
+        }
     }
 
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool, ended: bool) {

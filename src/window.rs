@@ -384,6 +384,17 @@ impl App {
         }
     }
 
+    pub fn toggle_maximize(&mut self, id: u64) {
+        let Some(win) = self.win(id) else { return };
+        let (Some(toplevel), Some(native)) = (win.toplevel().cloned(), &win.native) else { return };
+        if win.restore_frame.is_none() && native.window.isZoomed() {
+            native.window.zoom(None); // 是用户用绿色按钮放大的，原来的位置只有系统知道
+        } else {
+            let on = win.restore_frame.is_none();
+            self.maximize(&toplevel, on);
+        }
+    }
+
     pub fn fullscreen(&mut self, surface: &ToplevelSurface, on: bool) {
         let native = self.native_of(surface.wl_surface());
         if let Some(native) = native {

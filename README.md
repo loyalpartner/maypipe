@@ -29,6 +29,8 @@ maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satell
 | Cmd+C / V | 转成 Ctrl+C / V，终端里是 Ctrl+Shift+C / V |
 | Cmd+A / X / Z | 转成 Ctrl+A / X / Z（终端里不转换） |
 
+Mac 顶部的「窗口」菜单可以最小化、最大化、全屏和关闭当前窗口；自绘标题栏的程序（如 GTK），在标题栏上点右键也会弹出它。
+
 一条连接里可以同时开多个程序，每个程序在 Dock 和 Cmd+Tab 里都有自己的名称和图标，图标右下角的粉色小「m」表示它来自远端。第一次启动某个程序要先取名称和图标，会慢一两秒，之后缓存 30 天。
 
 直接用 Mac 的输入法打中文，远端不需要装。为此会在启动远端程序时去掉 `GTK_IM_MODULE`、`QT_IM_MODULE(S)`；用 `--remote-bin` 自行指定了远端 waypipe 时不处理。

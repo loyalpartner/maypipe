@@ -33,6 +33,7 @@ pub enum Event {
     LayoutChanged,
     FetchSelection(String),
     SetPasteboard(String),
+    ToggleMaximize { win: u64 },
     Compose(Composition),
     AppInfoLoaded,
     HostName(String),
@@ -189,6 +190,31 @@ define_class!(
         #[unsafe(method(closeRemoteWindow:))]
         fn close_remote_window(&self, _sender: Option<&AnyObject>) {
             post(Event::Close { win: self.ivars().win });
+        }
+
+        /// 不用系统的 zoom:，远端程序自己发起的最大化它还原不了。
+        #[unsafe(method(maximizeRemoteWindow:))]
+        fn maximize_remote_window(&self, _sender: Option<&AnyObject>) {
+            post(Event::ToggleMaximize { win: self.ivars().win });
+        }
+
+        /// 菜单项直接用 toggleFullScreen: 的话，标题会被系统改成英文。
+        #[unsafe(method(fullscreenRemoteWindow:))]
+        fn fullscreen_remote_window(&self, sender: Option<&AnyObject>) {
+            if let Some(window) = self.window() {
+                window.toggleFullScreen(sender);
+            }
+        }
+
+        /// 见 [`pop_up_window_menu`]。
+        #[unsafe(method(popUpWindowMenu:))]
+        fn pop_up_menu(&self, at: &NSValue) {
+            // 菜单的动作发给有键盘焦点的窗口，而右键点击不会让窗口得到焦点。
+            if let Some(window) = self.window() {
+                window.makeKeyAndOrderFront(None);
+            }
+            let at = at.get_point().unwrap_or(NSPoint::ZERO);
+            new_window_menu(self.mtm()).popUpMenuPositioningItem_atLocation_inView(None, at, Some(self));
         }
 
         #[unsafe(method(cursorUpdate:))]
@@ -435,14 +461,32 @@ pub fn init_app(mtm: MainThreadMarker) {
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
 
     let bar = NSMenu::new(mtm);
-    add_menu(&bar, "maypipe", &[("隐藏", sel!(hide:), "h"), ("退出", sel!(terminate:), "q")]);
-    add_menu(&bar, "窗口", &[("最小化", sel!(miniaturize:), "m"), ("关闭", sel!(closeRemoteWindow:), "w")]);
+    add_menu(&bar, new_menu(mtm, "maypipe", &[("隐藏", sel!(hide:), "h"), ("退出", sel!(terminate:), "q")]));
+    add_menu(&bar, new_window_menu(mtm));
     app.setMainMenu(Some(&bar));
 }
 
+fn new_window_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let items = [
+        ("最小化", sel!(miniaturize:), "m"),
+        ("最大化 / 还原", sel!(maximizeRemoteWindow:), ""),
+        ("进入 / 退出全屏", sel!(fullscreenRemoteWindow:), ""),
+        ("关闭", sel!(closeRemoteWindow:), "w"),
+    ];
+    new_menu(mtm, "窗口", &items)
+}
+
+/// 在窗口里弹出和菜单栏一样的窗口菜单，`at` 是视图坐标。
+///
+/// 菜单关闭之前不会返回，所以由事件循环稍后触发，不能在处理协议时直接弹；
+/// 也不能放进主队列，那样菜单开着时队列里的画面更新都会卡住。
+pub fn pop_up_window_menu(view: &WaylandView, at: NSPoint) {
+    let at = NSValue::new(at);
+    unsafe { view.performSelector_withObject_afterDelay(sel!(popUpWindowMenu:), Some(&at), 0.0) };
+}
+
 /// `items`：标题、动作、Cmd 快捷键。
-fn add_menu(bar: &NSMenu, title: &str, items: &[(&str, Sel, &str)]) {
-    let mtm = bar.mtm();
+fn new_menu(mtm: MainThreadMarker, title: &str, items: &[(&str, Sel, &str)]) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
     for (label, action, key) in items {
         let item = unsafe {
@@ -455,7 +499,11 @@ fn add_menu(bar: &NSMenu, title: &str, items: &[(&str, Sel, &str)]) {
         };
         menu.addItem(&item);
     }
-    let holder = NSMenuItem::new(mtm);
+    menu
+}
+
+fn add_menu(bar: &NSMenu, menu: Retained<NSMenu>) {
+    let holder = NSMenuItem::new(bar.mtm());
     holder.setSubmenu(Some(&menu));
     bar.addItem(&holder);
 }
