@@ -62,6 +62,9 @@ pub fn spawn(
     Ok((child, dir))
 }
 
+/// 托盘图标被点击时发给显示进程。
+const COME_FORWARD: libc::c_int = libc::SIGUSR1;
+
 /// 设置应用名称，须在 AppKit 启动之前调用。
 pub fn set_app_name(name: &str) {
     let name: String = name.chars().filter(|c| !c.is_control() && *c != '/').take(60).collect();
@@ -111,6 +114,7 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     let fd = display.backend().poll_fd().as_raw_fd();
     ui::install(display, app);
     std::thread::spawn(exit_with_parent);
+    come_forward_on_signal();
     std::thread::spawn(move || watch_appearance(&appearance));
     // 程序第一次请求窗口时才启动 AppKit，那时才知道应用名称；没有窗口的连接始终不启动。
     while !ui::app_kit_started() {
@@ -134,8 +138,33 @@ fn connect_ibus() -> io::Result<Option<UnixStream>> {
     Ok(Some(stream))
 }
 
+/// 让显示进程 `pid` 的窗口到最前面。系统不允许后台进程激活别的程序，只能请它自己来。
+pub fn bring_forward(pid: libc::pid_t) {
+    unsafe { libc::kill(pid, COME_FORWARD) };
+}
+
+fn come_forward_on_signal() {
+    // 默认会终止进程，要先忽略；kqueue 仍能收到。
+    unsafe { libc::signal(COME_FORWARD, libc::SIG_IGN) };
+    std::thread::spawn(|| {
+        let mut event = libc::kevent {
+            ident: COME_FORWARD as usize,
+            filter: libc::EVFILT_SIGNAL,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let queue = unsafe { libc::kqueue() };
+        while unsafe { libc::kevent(queue, &event, 1, &mut event, 1, std::ptr::null()) } == 1 {
+            event.flags = libc::EV_ADD;
+            DispatchQueue::main().exec_async(|| ui::activate(MainThreadMarker::new().expect("在主队列上")));
+        }
+    });
+}
+
 /// 主进程退出时跟着退出。不能只靠连接断开：waypipe 被终止后，它启动的 ssh 可能还连着。
-fn exit_with_parent() {
+pub fn exit_with_parent() {
     let parent = std::os::unix::process::parent_id();
     if parent == 1 {
         unsafe { libc::_exit(0) } // 还没开始监听，主进程就已经不在了

@@ -410,6 +410,12 @@ impl WindowDelegate {
 
 // ---- 应用 ----
 
+/// 把本程序带到最前面。
+pub fn activate(mtm: MainThreadMarker) {
+    #[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效，在后台时则完全无效
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -430,8 +436,7 @@ define_class!(
         /// 主循环开始之前请求激活会被忽略，窗口就拿不到焦点。
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
-            #[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效
-            NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+            activate(self.mtm());
         }
 
         /// Cmd+Q：不直接退出，先请远端程序关闭窗口；它断开连接后进程自然结束。

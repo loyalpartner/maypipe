@@ -219,7 +219,7 @@ impl InputContext {
             // 先清掉拼写内容，否则有的程序会把两者都留下。
             self.send_preedit(&path, "", 0)?;
             let body = (ibus_text(commit, false),);
-            self.client.signal(SERVICE, &path, INPUT_CONTEXT, "CommitText", &body)?;
+            self.client.signal(Some(SERVICE), &path, INPUT_CONTEXT, "CommitText", &body)?;
         }
         if commit.is_empty() || !preedit.is_empty() {
             self.send_preedit(&path, preedit, cursor.1)?;
@@ -234,10 +234,10 @@ impl InputContext {
         if self.preedit_mode {
             // 0：失去焦点时丢弃没拼完的内容，Mac 这边也是丢弃。
             let body = (text, cursor, visible, 0u32);
-            self.client.signal(SERVICE, path, INPUT_CONTEXT, "UpdatePreeditTextWithMode", &body)
+            self.client.signal(Some(SERVICE), path, INPUT_CONTEXT, "UpdatePreeditTextWithMode", &body)
         } else {
             let body = (text, cursor, visible);
-            self.client.signal(SERVICE, path, INPUT_CONTEXT, "UpdatePreeditText", &body)
+            self.client.signal(Some(SERVICE), path, INPUT_CONTEXT, "UpdatePreeditText", &body)
         }
     }
 }

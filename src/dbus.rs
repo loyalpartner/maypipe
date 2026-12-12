@@ -1,4 +1,4 @@
-//! D-Bus 消息的收发，只实现 IBus 客户端用得到的部分。
+//! D-Bus 消息的收发，只实现输入法和托盘用得到的部分。
 
 use std::{
     io::{self, BufRead, Read, Write},
@@ -15,12 +15,12 @@ use zvariant::{
 pub type AnyError = Box<dyn std::error::Error + Send + Sync>;
 
 pub const METHOD_CALL: u8 = 1;
-const METHOD_RETURN: u8 = 2;
+pub const METHOD_RETURN: u8 = 2;
 pub const ERROR: u8 = 3;
 pub const SIGNAL: u8 = 4;
 const NO_REPLY_EXPECTED: u8 = 1;
-/// 输入法的消息只有几百字节。
-const MAX_MESSAGE: usize = 1 << 20;
+/// 最大的是托盘图标，几种大小合在一起可能有几百 KB。
+const MAX_MESSAGE: usize = 8 << 20;
 
 // 消息头各字段的编号
 const PATH: u8 = 1;
@@ -39,9 +39,12 @@ pub struct Message {
     pub kind: u8,
     flags: u8,
     serial: u32,
+    /// 回答的是哪一次调用
+    pub reply_to: u32,
     pub path: String,
     pub member: String,
-    destination: String,
+    pub sender: String,
+    pub destination: String,
     endian: Endian,
     body: Vec<u8>,
 }
@@ -72,6 +75,22 @@ pub fn authenticate(reader: &mut impl BufRead, client: &Client) -> Result<(), An
         };
         client.stream().0.write_all(answer.as_bytes())?;
     }
+}
+
+/// 作为客户端连上总线。对面是 `systemd-stdio-bridge`，身份已由 ssh 确认，匿名即可。
+pub fn connect(reader: &mut impl BufRead, client: &Client) -> Result<(), AnyError> {
+    client.stream().0.write_all(b"\0AUTH ANONYMOUS 6d617970697065\r\n")?;
+    let mut line = String::new();
+    // 远端的 shell 启动文件可能先打印别的内容。
+    while !line.starts_with("OK ") {
+        line.clear();
+        if reader.by_ref().take(4096).read_line(&mut line)? == 0 || line.starts_with("REJECTED") {
+            return Err("没有总线或被拒绝".into());
+        }
+    }
+    client.stream().0.write_all(b"BEGIN\r\n")?;
+    client.call(&BUS, "Hello", &())?;
+    Ok(())
 }
 
 /// 连接断开时返回 `None`。
@@ -111,8 +130,13 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, AnyError>
             _ => String::new(),
         })
     };
-    let (path, member, destination) = (text(PATH), text(MEMBER), text(DESTINATION));
-    Ok(Some(Message { kind, flags, serial, path, member, destination, endian, body }))
+    let (path, member, sender, destination) = (text(PATH), text(MEMBER), text(SENDER), text(DESTINATION));
+    let reply_to = fields.iter().find_map(|(code, value)| match value {
+        Value::U32(serial) if *code == REPLY_SERIAL => Some(*serial),
+        _ => None,
+    });
+    let reply_to = reply_to.unwrap_or_default();
+    Ok(Some(Message { kind, flags, serial, reply_to, path, member, sender, destination, endian, body }))
 }
 
 fn encode<B: Serialize + DynamicType>(
@@ -141,6 +165,20 @@ fn encode<B: Serialize + DynamicType>(
     Ok(message)
 }
 
+/// 调用的对象。
+pub struct Target<'a> {
+    pub service: &'a str,
+    pub path: &'a str,
+    pub interface: &'a str,
+}
+
+/// 总线自己。
+pub const BUS: Target = Target {
+    service: "org.freedesktop.DBus",
+    path: "/org/freedesktop/DBus",
+    interface: "org.freedesktop.DBus",
+};
+
 /// 一条连接的写入端和上一条消息的序号。
 pub struct Client(Mutex<(UnixStream, u32)>);
 
@@ -158,11 +196,28 @@ impl Client {
         kind: u8,
         fields: Vec<(u8, Value)>,
         body: &B,
-    ) -> Result<(), AnyError> {
+    ) -> Result<u32, AnyError> {
         let mut guard = self.stream();
         let (stream, serial) = &mut *guard;
         *serial += 1;
-        Ok(stream.write_all(&encode(kind, *serial, fields, body)?)?)
+        stream.write_all(&encode(kind, *serial, fields, body)?)?;
+        Ok(*serial)
+    }
+
+    /// 返回这次调用的序号，回答里的 `reply_to` 与它相同。
+    pub fn call<B: Serialize + DynamicType>(
+        &self,
+        target: &Target,
+        member: &str,
+        body: &B,
+    ) -> Result<u32, AnyError> {
+        let fields = vec![
+            (PATH, Value::ObjectPath(ObjectPath::try_from(target.path)?)),
+            (INTERFACE, target.interface.into()),
+            (MEMBER, member.into()),
+            (DESTINATION, target.service.into()),
+        ];
+        self.send(METHOD_CALL, fields, body)
     }
 
     fn answer<'a, B: Serialize + DynamicType>(
@@ -176,8 +231,14 @@ impl Client {
             return Ok(());
         }
         fields.push((REPLY_SERIAL, call.serial.into()));
-        fields.push((SENDER, call.destination.as_str().into()));
-        self.send(kind, fields, body)
+        if call.sender.is_empty() {
+            // 程序直接连到这里，中间没有总线
+            fields.push((SENDER, call.destination.as_str().into()));
+        } else {
+            fields.push((DESTINATION, call.sender.as_str().into()));
+        }
+        self.send(kind, fields, body)?;
+        Ok(())
     }
 
     pub fn reply<B: Serialize + DynamicType>(&self, call: &Message, body: &B) -> Result<(), AnyError> {
@@ -192,19 +253,20 @@ impl Client {
 
     pub fn signal<B: Serialize + DynamicType>(
         &self,
-        sender: &str,
+        sender: Option<&str>,
         path: &ObjectPath,
         interface: &str,
         member: &str,
         body: &B,
     ) -> Result<(), AnyError> {
-        let fields = vec![
+        let mut fields = vec![
             (PATH, Value::ObjectPath(path.clone())),
             (INTERFACE, interface.into()),
             (MEMBER, member.into()),
-            (SENDER, sender.into()),
         ];
-        self.send(SIGNAL, fields, body)
+        fields.extend(sender.map(|sender| (SENDER, sender.into())));
+        self.send(SIGNAL, fields, body)?;
+        Ok(())
     }
 }
 

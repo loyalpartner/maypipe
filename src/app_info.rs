@@ -93,17 +93,9 @@ fn cache_path(ssh: &[OsString], app_id: &str) -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Caches/maypipe/apps").join(host).join(app_id))
 }
 
-/// 另开一条 ssh 连接执行脚本。需要输密码的主机直接放弃，不打扰用户。
+/// 另开一条 ssh 连接执行脚本。
 fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
-    let (host, options) = ssh.split_last()?;
-    if host.to_string_lossy().starts_with("https://") {
-        return None; // 不是经 ssh 连的，见 web.rs
-    }
-    let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"])
-        .args(options)
-        .arg("-T") // 放在用户选项之后，盖过可能有的 -t；分配了终端会弄坏二进制输出
-        .arg(host)
+    let mut child = ssh_command(ssh)?
         .args(["sh", "-s", "--", arg])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -112,6 +104,21 @@ fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
         .ok()?;
     child.stdin.take()?.write_all(script.as_bytes()).ok()?;
     Some(child.wait_with_output().ok()?.stdout)
+}
+
+/// 另开一条 ssh 连接，后面接着加要执行的命令。需要输密码的主机会直接失败，不打扰用户。
+pub fn ssh_command(ssh: &[OsString]) -> Option<Command> {
+    let (host, options) = ssh.split_last()?;
+    if host.to_string_lossy().starts_with("https://") {
+        return None; // 不是经 ssh 连的，见 web.rs
+    }
+    let mut command = Command::new("ssh");
+    command
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"])
+        .args(options)
+        .arg("-T") // 放在用户选项之后，盖过可能有的 -t；分配了终端会弄坏二进制输出
+        .arg(host);
+    Some(command)
 }
 
 #[cfg(test)]
