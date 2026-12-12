@@ -22,7 +22,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 远端每 20 秒至少发一次 ping，这么久没动静就是断了。
 const LOST: Duration = Duration::from_secs(60);
 
-const USAGE: &str = "用法: maypipe [-c 压缩方式] https://令牌@主机";
+const USAGE: &str = "用法: maypipe [--tray] [-c 压缩方式] https://令牌@主机";
 
 #[derive(Debug, PartialEq)]
 pub struct Target {
@@ -90,6 +90,8 @@ enum Notice {
 pub struct Local {
     pub waypipe: PathBuf,
     pub ibus: PathBuf,
+    /// 不用托盘时没有
+    pub tray: Option<PathBuf>,
     /// 窗口外观写到这个文件，显示进程盯着它。
     pub appearance: PathBuf,
 }
@@ -121,7 +123,7 @@ impl Connection {
         }
     }
 
-    /// 把远端的连接转给本机的 waypipe 和 IBus 服务，直到断开。远端程序正常退出时返回 `Ok`。
+    /// 把远端的连接转给本机的 waypipe、IBus 服务和托盘，直到断开。远端程序正常退出时返回 `Ok`。
     pub fn forward(self, local: Local) -> Result<(), String> {
         let Self { runtime, address, socket } = self;
         let (address, appearance) = (&address, &local.appearance);
@@ -159,7 +161,9 @@ impl Connection {
                 return Some((Err(error), None));
             }
         });
-        let sockets = tunnel::Local::Connect(vec![local.waypipe, local.ibus]);
+        // 顺序与远端约定好，不能变。缺了后面的，远端对应的连接会直接关闭。
+        let sockets = [local.waypipe, local.ibus].into_iter().chain(local.tray).collect();
+        let sockets = tunnel::Local::Connect(sockets);
         runtime.block_on(async { tunnel::run(Box::pin(incoming), Box::pin(outgoing), sockets).await })
     }
 }

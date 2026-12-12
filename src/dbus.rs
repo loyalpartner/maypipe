@@ -77,9 +77,13 @@ pub fn authenticate(reader: &mut impl BufRead, client: &Client) -> Result<(), An
     }
 }
 
-/// 作为客户端连上总线。对面是 `systemd-stdio-bridge`，身份已由 ssh 确认，匿名即可。
+/// 请求认证。对面是 `systemd-stdio-bridge`，身份已由 ssh 确认，匿名即可。
+pub fn request_login(mut stream: &UnixStream) -> io::Result<()> {
+    stream.write_all(b"\0AUTH ANONYMOUS 6d617970697065\r\n")
+}
+
+/// 等总线同意认证，然后作为客户端连上它。
 pub fn connect(reader: &mut impl BufRead, client: &Client) -> Result<(), AnyError> {
-    client.stream().0.write_all(b"\0AUTH ANONYMOUS 6d617970697065\r\n")?;
     let mut line = String::new();
     // 远端的 shell 启动文件可能先打印别的内容。
     while !line.starts_with("OK ") {

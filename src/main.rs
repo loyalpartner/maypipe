@@ -47,7 +47,7 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
 
 用法:
   maypipe [--tray] [waypipe 选项] ssh [ssh 选项] user@host [程序 [参数...]]
-  maypipe [-c 压缩方式] https://令牌@主机   不用 ssh，连接远端的服务端
+  maypipe [--tray] [-c 压缩方式] https://令牌@主机   不用 ssh，连接远端的服务端
 
 例子:
   maypipe ssh user@host                   # 进入远端 shell，在里面启动的图形程序都显示到 Mac
@@ -127,8 +127,11 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         args = args::move_ssh_options_before_host(args);
     }
     let ssh = args::ssh_destination(&args);
-    if (tray || daemon) && ssh.is_none() {
-        return Err("-d 和 --tray 只能用于 ssh 方式".into());
+    if daemon && ssh.is_none() {
+        return Err("-d 只能用于 ssh 方式".into());
+    }
+    if tray && ssh.is_none() && web.is_none() {
+        return Err("--tray 只能用于 ssh 方式或网址".into());
     }
     if let Some(ssh) = ssh.as_ref().filter(|_| daemon) {
         shared::start(ssh).map_err(|err| err as Box<dyn std::error::Error>)?;
@@ -186,8 +189,8 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         unsafe { libc::signal(sig, handler) };
     }
 
-    if let Some(ssh) = remote.as_ref().filter(|_| tray && shared.is_none()) {
-        if let Err(err) = tray::spawn(dir.path(), ssh) {
+    if let Some(ssh) = ssh.filter(|_| tray && shared.is_none()) {
+        if let Err(err) = tray::spawn(dir.path(), &ssh, None) {
             tracing::error!("启动托盘进程失败: {err}");
         }
     }
@@ -198,7 +201,18 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
 
     let (finished, outcome) = mpsc::channel();
     if let Some(connection) = connection {
-        let local = web::Local { waypipe: waypipe_socket, ibus: ibus_path, appearance };
+        let tray_path = dir.path().join("tray");
+        if tray {
+            let listener = UnixListener::bind(&tray_path)?;
+            let session_dir = dir.path().to_owned();
+            std::thread::spawn(move || tray::accept_buses(listener, &session_dir));
+        }
+        let local = web::Local {
+            waypipe: waypipe_socket,
+            ibus: ibus_path,
+            tray: tray.then_some(tray_path),
+            appearance,
+        };
         std::thread::spawn(move || {
             // 等 waypipe 准备好，否则远端的第一条连接会扑空。
             for _ in 0..100 {

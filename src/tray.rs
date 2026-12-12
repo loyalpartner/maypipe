@@ -4,14 +4,19 @@
 //! （多路复用时是共用的后台进程，见 `shared.rs`），经 ssh 连上远端的总线来当管理者；
 //! 已经有别人在当时，就只从它那里读取。
 //!
-//! 远端自己的桌面用的是同一条总线，所以只显示由本次连接启动的程序，靠环境变量 `MAYPIPE_SESSION` 辨认。
+//! 不经 ssh 时，远端的服务端把程序专用的总线转发过来，上面都是自己的程序，也没有脚本可问。
+//!
+//! 经 ssh 时，远端自己的桌面用的是同一条总线，所以只显示由本次连接启动的程序，靠环境变量 `MAYPIPE_SESSION` 辨认。
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     ffi::OsString,
     io::{self, BufRead, BufReader, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
@@ -130,7 +135,8 @@ impl Item {
 
 struct Tray {
     bus: Client,
-    script: UnixStream,
+    /// 运行着 `remote_tray.sh`，不经 ssh 时没有
+    script: Option<UnixStream>,
     session: String,
     /// 有图标要显示了，通知主线程启动 AppKit
     shown: Sender<()>,
@@ -147,14 +153,28 @@ struct Tray {
 }
 
 /// 启动托盘进程。没有程序使用托盘时，它只是在后台等着。
-pub fn spawn(session_dir: &Path, ssh: &[OsString]) -> io::Result<Child> {
+/// 不经 ssh 时 `ssh` 为空，`bus` 是接到总线的 socket。
+pub fn spawn(session_dir: &Path, ssh: &[OsString], bus: Option<UnixStream>) -> io::Result<Child> {
     Command::new(std::env::current_exe()?)
         .arg(SUBCOMMAND)
         .arg(session_dir)
         .args(ssh)
-        .stdin(Stdio::null())
+        .stdin(bus.map_or_else(Stdio::null, |bus| OwnedFd::from(bus).into()))
         .stdout(Stdio::null())
         .spawn()
+}
+
+/// 不经 ssh 时，远端每转发来一条总线连接，就启动一个托盘进程。
+///
+/// 远端的服务端只向总线请求认证，总线的回答和之后的消息都原样转发。
+/// 必须由远端先发数据：隧道收到第一段数据才会建立连接。
+pub fn accept_buses(listener: UnixListener, session_dir: &Path) {
+    for stream in listener.incoming() {
+        match stream.and_then(|stream| spawn(session_dir, &[], Some(stream))) {
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(err) => tracing::error!("启动托盘进程失败: {err}"),
+        }
+    }
 }
 
 /// 托盘进程的入口。
@@ -201,7 +221,14 @@ pub fn run_shared(session_dir: PathBuf, address: &str, ssh: &[OsString]) -> Resu
 }
 
 fn start_bus(ssh: &[OsString], events: Sender<Event>) -> Result<Client, AnyError> {
-    let stream = start_ssh(ssh, "systemd-stdio-bridge --user")?;
+    let stream = if ssh.is_empty() {
+        // 由远端的服务端请求认证，见 `accept_buses`。
+        UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?)
+    } else {
+        let stream = start_ssh(ssh, "systemd-stdio-bridge --user")?;
+        dbus::request_login(&stream)?;
+        stream
+    };
     let bus = Client::new(stream.try_clone()?);
     let mut reader = BufReader::new(stream);
     dbus::connect(&mut reader, &bus)?;
@@ -252,10 +279,11 @@ impl Tray {
     ) -> Result<Self, AnyError> {
         let session = session_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let bus = start_bus(ssh, events.clone())?;
-        Ok(Self::new(bus, start_script(ssh, events.clone())?, session, shown))
+        let script = (!ssh.is_empty()).then(|| start_script(ssh, events.clone())).transpose()?;
+        Ok(Self::new(bus, script, session, shown))
     }
 
-    fn new(bus: Client, script: UnixStream, session: String, shown: Sender<()>) -> Self {
+    fn new(bus: Client, script: Option<UnixStream>, session: String, shown: Sender<()>) -> Self {
         Self {
             bus,
             script,
@@ -317,7 +345,15 @@ impl Tray {
     }
 
     fn ask(&mut self, line: &str, request: Request) -> Result<(), AnyError> {
-        self.script.write_all(line.as_bytes())?;
+        let Some(script) = &mut self.script else {
+            // 总线上都是自己的程序，图标文件则无从去找。
+            let answer = match request {
+                Request::Session(_) => self.session.clone(),
+                Request::Icon(_) => String::new(),
+            };
+            return self.resolve(request, answer);
+        };
+        script.write_all(line.as_bytes())?;
         self.requests.push_back(request);
         Ok(())
     }
@@ -498,18 +534,21 @@ impl Tray {
     }
 
     fn answered(&mut self, line: String) -> Result<(), AnyError> {
-        match self.requests.pop_front() {
-            Some(Request::Session(Question::HasTray(call))) => self.describe(&call, !line.is_empty()),
-            Some(Request::Session(Question::ShowItem(key))) if line == self.session => self.load(key),
-            Some(Request::Session(Question::ShowItem(key))) => {
+        self.requests.pop_front().map_or(Ok(()), |request| self.resolve(request, line))
+    }
+
+    fn resolve(&mut self, request: Request, answer: String) -> Result<(), AnyError> {
+        match request {
+            Request::Session(Question::HasTray(call)) => self.describe(&call, !answer.is_empty()),
+            Request::Session(Question::ShowItem(key)) if answer == self.session => self.load(key),
+            Request::Session(Question::ShowItem(key)) => {
                 self.items.remove(&key);
                 Ok(())
             }
-            Some(Request::Icon(key)) => {
-                self.show(&key, (!line.is_empty()).then_some(Icon::File(line)));
+            Request::Icon(key) => {
+                self.show(&key, (!answer.is_empty()).then_some(Icon::File(answer)));
                 self.finish_loading(key)
             }
-            None => Ok(()),
         }
     }
 
@@ -814,7 +853,7 @@ mod tests {
         let (script, answers) = UnixStream::pair().unwrap();
         answers.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let mut asked = BufReader::new(answers).lines();
-        let mut tray = Tray::new(Client::new(bus), script, "x".into(), mpsc::channel().0);
+        let mut tray = Tray::new(Client::new(bus), Some(script), "x".into(), mpsc::channel().0);
         let key = ":1.5/StatusNotifierItem".to_owned();
         tray.items.insert(key.clone(), Item::new(":1.5".into()));
 
@@ -833,6 +872,20 @@ mod tests {
                 tray.items.get_mut(&key).unwrap().loading = false;
             }
         }
+    }
+
+    #[test]
+    fn without_ssh_every_program_is_ours() {
+        let (bus, _remote) = UnixStream::pair().unwrap();
+        let mut tray = Tray::new(Client::new(bus), None, "x".into(), mpsc::channel().0);
+        let key = ":1.5/StatusNotifierItem".to_owned();
+        tray.items.insert(key.clone(), Item::new(":1.5".into()));
+        tray.ask("session 7\n", Request::Session(Question::ShowItem(key.clone()))).unwrap();
+        assert!(matches!(tray.calls.values().next(), Some(Call::Properties(_))));
+
+        // 只给图标名称的程序也能显示完，不会一直等着。
+        tray.loaded(key.clone(), properties(vec![("IconName", "firefox".into())])).unwrap();
+        assert!(!tray.items[&key].loading && tray.requests.is_empty());
     }
 
     #[test]
