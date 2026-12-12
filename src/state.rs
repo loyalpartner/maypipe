@@ -97,6 +97,8 @@ pub struct App {
     pub pressed_buttons: Vec<u32>,
     pub cursor: CursorImageStatus,
     pub pasteboard_seen: isize,
+    /// 远端程序第几次复制
+    pub remote_copies: u32,
     pub layout: Option<Layout>,
     pub dock: Dock,
     pub config: Config,
@@ -176,6 +178,7 @@ impl App {
             pressed_buttons: Vec::new(),
             cursor: CursorImageStatus::default_named(),
             pasteboard_seen: -1,
+            remote_copies: 0,
             layout: None,
             dock,
             config,

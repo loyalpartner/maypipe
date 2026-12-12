@@ -65,7 +65,7 @@ opacity = 0.6        # 0 到 1，默认 0.6
 
 - 输入法要求程序支持 Wayland 的 text-input-v3；X11 程序要有 IBus 模块，只支持 XIM 的（如 xterm）不行。
 - 画面走共享内存，不适合视频和 3D。
-- 剪贴板只支持文本。
+- 剪贴板支持文本和图片，不支持文件和带格式的文本。
 
 ## 代码结构
 
@@ -87,7 +87,7 @@ ime.rs        按键先过 Mac 输入法，决定发文字还是发按键
 text_input.rs text-input-v3 协议
 keymap.rs     Mac 键码 → evdev 键码
 layout.rs     Mac 键盘布局 → XKB keymap
-clipboard.rs  文本剪贴板
+clipboard.rs  文本和图片剪贴板
 cursor.rs     光标
 dock.rs       在 Dock 里的名称和图标
 app_info.rs   到远端查询程序名称、图标（带缓存）和主机名

@@ -65,7 +65,7 @@ impl App {
             Event::LayoutChanged => self.follow_mac_layout(),
             Event::AppResigned => self.dismiss_popups(None),
             Event::FetchSelection(mime) => self.fetch_selection(mime),
-            Event::SetPasteboard(text) => self.store_pasteboard(&text),
+            Event::SetPasteboard(content, version) => self.store_pasteboard(&content, version),
             Event::AppInfoLoaded => self.app_info_loaded(),
             Event::HostName(host) => self.host_name_known(host),
             Event::Tick => self.timer_fired(),
@@ -183,6 +183,7 @@ impl App {
                 self.button(button, false);
             }
             self.pressed_buttons.push(button);
+            self.offer_pasteboard(); // 可能是要用菜单粘贴
         } else if was_pressed {
             self.pressed_buttons.retain(|b| *b != button);
         } else {
@@ -313,6 +314,9 @@ impl App {
         }
         let Some(mask) = modifier_device_mask(code) else { return };
         let pressed = flags.0 & mask != 0;
+        if pressed {
+            self.offer_pasteboard(); // 可能是要粘贴；截图之类不切换窗口也会改变剪贴板
+        }
         if !pressed && (evdev == LEFTMETA || evdev == RIGHTMETA) {
             // 按住 Cmd 时系统不发其他键的松开事件，这里补上，否则远端会一直重复。
             self.release_non_modifiers();
