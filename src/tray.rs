@@ -1,7 +1,8 @@
 //! 把远端程序的托盘图标放进 Mac 菜单栏。
 //!
-//! Linux 程序在会话总线上找「托盘管理者」（StatusNotifierWatcher）登记图标。每次连接都有一个单独的进程，
-//! 经 ssh 连上远端的总线来当管理者；已经有别人在当时，就只从它那里读取。
+//! Linux 程序在会话总线上找「托盘管理者」（StatusNotifierWatcher）登记图标。每次连接都有一个单独的进程
+//! （多路复用时是共用的后台进程，见 `shared.rs`），经 ssh 连上远端的总线来当管理者；
+//! 已经有别人在当时，就只从它那里读取。
 //!
 //! 远端自己的桌面用的是同一条总线，所以只显示由本次连接启动的程序，靠环境变量 `MAYPIPE_SESSION` 辨认。
 
@@ -22,7 +23,7 @@ use zvariant::{ObjectPath, OwnedValue, Value};
 use crate::{
     app_info, args,
     dbus::{self, AnyError, Client, Message, Target, BUS},
-    display, tray_ui,
+    display, shared, tray_ui,
 };
 
 /// 主进程以此为第一个参数启动托盘进程，后面是会话目录和 ssh 参数。
@@ -160,29 +161,42 @@ pub fn spawn(session_dir: &Path, ssh: &[OsString]) -> io::Result<Child> {
 pub fn run(args: Vec<OsString>) -> Result<Infallible, AnyError> {
     let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
     let [session_dir, ssh @ ..] = &args[..] else { return Err("缺少会话目录".into()) };
-    let session_dir = PathBuf::from(session_dir);
-    let session = session_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     std::thread::spawn(display::exit_with_parent);
 
     let (events, inbox) = mpsc::channel();
-    let script = start_script(ssh, events.clone())?;
-    let bus = match start_bus(ssh, events.clone()) {
-        Ok(bus) => bus,
+    let (shown, first_item) = mpsc::channel();
+    let tray = match Tray::connect(Path::new(session_dir), ssh, &events, shown) {
+        Ok(tray) => tray,
         Err(err) => {
             // 没有 systemd、没有会话总线或要输密码的主机，不显示托盘就是了。
-            tracing::debug!("连不上远端的会话总线，不显示托盘图标: {err}");
+            tracing::error!("连不上远端的会话总线，不显示托盘图标: {err}");
             std::process::exit(0);
         }
     };
-    let (shown, first_item) = mpsc::channel();
     std::thread::spawn(move || {
-        if let Err(err) = Tray::new(bus, script, session, shown).run(&inbox) {
-            tracing::debug!("托盘停止工作: {err}");
-        }
+        tray.run(&inbox);
         std::process::exit(0);
     });
     // 有图标要显示了才启动 AppKit。
     let _ = first_item.recv();
+    tray_ui::run(mtm, events, session_dir.into())
+}
+
+/// 多路复用时由后台进程负责托盘，另外一直显示一个 maypipe 自己的图标。
+pub fn run_shared(session_dir: PathBuf, address: &str, ssh: &[OsString]) -> Result<Infallible, AnyError> {
+    let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
+    let (events, inbox) = mpsc::channel();
+    let (dir, ssh, sender) = (session_dir.clone(), ssh.to_vec(), events.clone());
+    std::thread::spawn(move || {
+        match Tray::connect(&dir, &ssh, &sender, mpsc::channel().0) {
+            Ok(tray) => tray.run(&inbox),
+            Err(err) => tracing::debug!("连不上远端的会话总线，不显示程序的托盘图标: {err}"),
+        }
+        // 没有托盘也能共用连接。
+        shared::wait_until_disconnected();
+        std::process::exit(0);
+    });
+    tray_ui::show_connection(address);
     tray_ui::run(mtm, events, session_dir)
 }
 
@@ -230,6 +244,17 @@ fn start_ssh(ssh: &[OsString], command: &str) -> io::Result<UnixStream> {
 }
 
 impl Tray {
+    fn connect(
+        session_dir: &Path,
+        ssh: &[OsString],
+        events: &Sender<Event>,
+        shown: Sender<()>,
+    ) -> Result<Self, AnyError> {
+        let session = session_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let bus = start_bus(ssh, events.clone())?;
+        Ok(Self::new(bus, start_script(ssh, events.clone())?, session, shown))
+    }
+
     fn new(bus: Client, script: UnixStream, session: String, shown: Sender<()>) -> Self {
         Self {
             bus,
@@ -246,16 +271,12 @@ impl Tray {
         }
     }
 
-    fn run(mut self, inbox: &Receiver<Event>) -> Result<(), AnyError> {
-        for rule in [
-            format!("type='signal',interface='{ITEM}'"),
-            format!("type='signal',interface='{}'", WATCHER.interface),
-            format!("type='signal',sender='{}',member='NameOwnerChanged'", BUS.service),
-        ] {
-            self.bus.call(&BUS, "AddMatch", &(rule,))?;
+    /// 处理各种事件，直到连接断开。
+    fn run(mut self, inbox: &Receiver<Event>) {
+        if let Err(err) = self.watch() {
+            tracing::debug!("当不了托盘管理者: {err}");
+            return;
         }
-        self.call(&BUS, "RequestName", &(WATCHER.service, ALLOW_REPLACEMENT), Call::RequestName)?;
-
         for event in inbox {
             // 一条消息处理不了，不影响其他图标；连接断了会另外收到通知。
             let result = match event {
@@ -263,13 +284,24 @@ impl Tray {
                 Event::Answer(line) => self.answered(line),
                 Event::Click { key, wants_menu } => self.click(key, wants_menu),
                 Event::Pick { key, id } => self.pick(&key, id),
-                Event::Disconnected => return Ok(()),
+                Event::Disconnected => break,
             };
             if let Err(err) = result {
                 tracing::debug!("托盘消息处理失败: {err}");
             }
         }
-        Ok(())
+        self.items.keys().for_each(|key| tray_ui::remove(key.clone()));
+    }
+
+    fn watch(&mut self) -> Result<(), AnyError> {
+        for rule in [
+            format!("type='signal',interface='{ITEM}'"),
+            format!("type='signal',interface='{}'", WATCHER.interface),
+            format!("type='signal',sender='{}',member='NameOwnerChanged'", BUS.service),
+        ] {
+            self.bus.call(&BUS, "AddMatch", &(rule,))?;
+        }
+        self.call(&BUS, "RequestName", &(WATCHER.service, ALLOW_REPLACEMENT), Call::RequestName)
     }
 
     fn call<B: serde::Serialize + zvariant::DynamicType>(

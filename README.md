@@ -13,7 +13,7 @@ cargo install --path .
 
 ## 使用
 
-除 `--tray` 外，参数和 `waypipe` 一致。另外支持把 ssh 选项写在主机后面（`maypipe ssh user@host -p 2222`），原版 waypipe 这样写进不了 shell。
+除 `--tray` 和 `-d` 外，参数和 `waypipe` 一致（waypipe 的 `-d` 要写成 `--debug`）。另外支持把 ssh 选项写在主机后面（`maypipe ssh user@host -p 2222`），原版 waypipe 这样写进不了 shell。
 
 ```bash
 maypipe ssh user@host                # 进入远端 shell，在里面启动的图形程序都显示到 Mac
@@ -21,6 +21,8 @@ maypipe ssh user@host foot           # 直接启动一个程序
 maypipe -c zstd ssh -p 2222 user@host firefox
 maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satellite
 maypipe --tray ssh user@host wechat  # 把程序的托盘图标放到 Mac 菜单栏
+maypipe -d ssh user@host             # 多路复用：在后台保持连接和托盘，之后的命令自动共用
+maypipe -d ssh user@host wechat      # 同上，并在后台启动程序，不占着终端
 ```
 
 不用 ssh 也可以，远端的服务端用 `crates/tunnel` 转发 waypipe 连接，Mac 上用网址连接：
@@ -47,6 +49,8 @@ Mac 顶部的「窗口」菜单可以最小化、最大化、全屏和关闭当�
 加了 `--xwls` 时，X11 程序也能用 Mac 输入法：GTK 程序需要远端装有 `ibus` 软件包，Qt 程序不用另装。只用到其中的客户端模块，不用启动 ibus，也不影响远端正在用的输入法。
 
 加了 `--tray` 时，程序的托盘图标（如微信）会出现在 Mac 顶部菜单栏右侧：点击打开窗口，右键或按住 Control 点击打开程序自己的菜单。只显示从这次连接启动的程序。有了托盘，有些程序关闭窗口后会留在托盘里，要从菜单退出或按 Cmd+Q。需要远端有 systemd，并且 ssh 不用输密码。
+
+经常开同一台机器上的程序时，先运行一次 `maypipe -d ssh user@host`（也可写成 `--daemon`）。之后照常写 `maypipe ssh user@host foot`，会自动共用这条连接；想让程序也在后台运行，就继续加 `-d`，这时看不到程序打印的内容，启动不了就去掉 `-d` 再试。共用的好处：启动更快，要输密码的主机只输一次，托盘也默认开启。共用期间菜单栏一直有一个 maypipe 图标，从它的菜单可以断开，断开时用这条连接的程序会一起关闭。一条连接同时只能开几个程序（ssh 服务器的 `MaxSessions`，默认 10，托盘占 2 个），超过的会自动另开连接。
 
 键盘布局自动跟随 Mac（Dvorak 等），可用 `XKB_DEFAULT_LAYOUT` 强制指定。排查问题时设置 `MAYPIPE_LOG=debug`。
 
@@ -112,6 +116,7 @@ app_info.rs   到远端查询程序名称、图标（带缓存）和主机名
 icon.rs       调整图标大小、加角标
 badge.svg     角标：长成「m」的小怪兽
 find_app.sh   在远端查找程序名称和图标的脚本
+shared.rs     多路复用：后台保持共用的 ssh 连接
 remote_tray.sh 在远端回答托盘程序从哪里启动、图标文件是什么
 ```
 

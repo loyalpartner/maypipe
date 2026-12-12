@@ -22,12 +22,14 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSObject, NSPoint, NSSize, NSString};
 
 use crate::{
-    display, icon,
+    display, icon, shared,
     tray::{Event, Icon, Key, MenuEntry},
 };
 
 /// 菜单栏图标的高度。
 const HEIGHT: f64 = 18.0;
+/// maypipe 自己的图标。程序的图标都带有对象路径，不会和它重名。
+const CONNECTION: &str = "maypipe";
 
 struct Context {
     events: Sender<Event>,
@@ -63,6 +65,9 @@ define_class!(
 
         #[unsafe(method(pick:))]
         fn pick(&self, sender: &NSMenuItem) {
+            if self.ivars() == CONNECTION {
+                shared::disconnect(); // 这个菜单只有一项可选
+            }
             send(Event::Pick { key: self.ivars().clone(), id: sender.tag() as i32 });
         }
     }
@@ -96,6 +101,27 @@ pub fn show(key: Key, title: String, icon: Option<Icon>) {
                 button.setToolTip(Some(&NSString::from_str(&title)));
             }
         });
+    });
+}
+
+/// 多路复用时一直显示的图标，提醒程序在共用一条连接。
+pub fn show_connection(address: &str) {
+    let title = format!("maypipe 多路复用：{address}");
+    let entry = |label: Option<&str>, enabled| MenuEntry {
+        id: 0,
+        label: label.map(str::to_owned),
+        enabled,
+        checked: false,
+        children: Vec::new(),
+    };
+    let entries =
+        [entry(Some(&title), false), entry(None, false), entry(Some("断开连接并关闭所有程序"), true)];
+    on_main(move |mtm| {
+        let key = CONNECTION.to_owned();
+        let (item, clicks) = new_item(mtm, &key);
+        item.setMenu(Some(&build_menu(mtm, &entries, &clicks)));
+        ITEMS.with_borrow_mut(|items| items.insert(key.clone(), (item, clicks)));
+        show(key, title, None);
     });
 }
 

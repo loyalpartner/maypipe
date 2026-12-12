@@ -19,6 +19,7 @@ mod input;
 mod keymap;
 mod layout;
 mod metal;
+mod shared;
 mod shm;
 mod state;
 mod text_input;
@@ -54,8 +55,11 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
   maypipe -c zstd ssh -p 2222 user@host firefox
   maypipe --xwls ssh user@host xterm      # X11 程序，远端需要 xwayland-satellite
   maypipe --tray ssh user@host wechat     # 把程序的托盘图标放到 Mac 菜单栏
+  maypipe -d ssh user@host                # 多路复用：在后台保持连接和托盘，之后的命令自动共用
+  maypipe -d ssh user@host wechat         # 同上，并在后台启动程序，不占着终端
 
-除 --tray 外，参数含义与 waypipe 相同，完整选项见 `waypipe --help`。
+除 --tray 和 -d（--daemon）外，参数含义与 waypipe 相同，完整选项见 `waypipe --help`。
+waypipe 的 -d 请写成 --debug。
 
 配置文件 ~/.config/maypipe/config.toml 可以给窗口加边框和主机名水印，见 README。
 
@@ -97,7 +101,9 @@ fn main() -> ExitCode {
     let result = if args[0] == display::SUBCOMMAND {
         display::run(args[1..].to_vec())
     } else if args[0] == tray::SUBCOMMAND {
-        tray::run(args[1..].to_vec()).map_err(|err| err as Box<dyn std::error::Error>)
+        tray::run(args[1..].to_vec()).map_err(|err| err as _)
+    } else if args[0] == shared::SUBCOMMAND {
+        shared::run(args[1..].to_vec()).map_err(|err| err as _)
     } else {
         run(args)
     };
@@ -114,21 +120,38 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     // 显示进程自己读配置；这里先读一遍，写错了能马上看到，不用等到窗口出现。
     config::Config::load()?;
 
-    let dir = tempfile::Builder::new().prefix("maypipe-").tempdir()?;
-    let waypipe_socket = dir.path().join("waypipe");
-    let tray = args::take_tray_option(&mut args);
+    let daemon = args::take_option(&mut args, &["-d", "--daemon"]);
+    let tray = args::take_option(&mut args, &["--tray"]);
     let web = web::Target::parse(&args)?;
-    let args = match &web {
-        Some(target) => target.waypipe_args(&waypipe_socket),
-        None => args::move_ssh_options_before_host(args),
-    };
+    if web.is_none() {
+        args = args::move_ssh_options_before_host(args);
+    }
+    let ssh = args::ssh_destination(&args);
+    if (tray || daemon) && ssh.is_none() {
+        return Err("-d 和 --tray 只能用于 ssh 方式".into());
+    }
+    if let Some(ssh) = ssh.as_ref().filter(|_| daemon) {
+        shared::start(ssh).map_err(|err| err as Box<dyn std::error::Error>)?;
+        if args::has_program(&args) {
+            shared::launch(&args)?;
+        }
+        std::process::exit(0);
+    }
+    let shared = ssh.as_deref().and_then(shared::find);
+    if let Some(shared) = &shared {
+        args::add_ssh_options(&mut args, shared::ssh_options(shared));
+    }
+
+    let parent = shared.clone().unwrap_or_else(std::env::temp_dir);
+    let dir = tempfile::Builder::new().prefix("maypipe-").tempdir_in(parent)?;
+    let waypipe_socket = dir.path().join("waypipe");
     let remote = match &web {
-        Some(target) => Some(vec![target.address()]),
+        Some(target) => {
+            args = target.waypipe_args(&waypipe_socket);
+            Some(vec![target.address()])
+        }
         None => args::ssh_destination(&args),
     };
-    if tray && (web.is_some() || remote.is_none()) {
-        return Err("--tray 只能用于 ssh 方式".into());
-    }
     let connection = web.as_ref().map(web::Connection::open).transpose()?;
 
     let socket_path = dir.path().join("wayland-0");
@@ -137,9 +160,11 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     let ibus_path = dir.path().join("ibus");
     let ibus =
         (web.is_some() || args::runs_x11(&args)).then(|| ibus::Server::start(&ibus_path)).transpose()?;
-    // 随机的目录名也用来标明是哪次连接。
-    let session = dir.path().file_name().unwrap_or_default().to_string_lossy();
-    let args = args::set_remote_environment(args, &session, ibus.is_some().then_some(&ibus_path), tray);
+    // 共用连接时，托盘由后台进程负责。
+    let tray_dir = shared.as_deref().or(tray.then_some(dir.path()));
+    let tray_session = tray_dir.and_then(Path::file_name).map(|name| name.to_string_lossy());
+    let args =
+        args::set_remote_environment(args, ibus.is_some().then_some(&ibus_path), tray_session.as_deref());
 
     let waypipe = std::env::var_os("MAYPIPE_WAYPIPE").unwrap_or_else(|| "waypipe".into());
     let mut child = Command::new(&waypipe)
@@ -161,7 +186,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         unsafe { libc::signal(sig, handler) };
     }
 
-    if let Some(ssh) = remote.as_ref().filter(|_| tray) {
+    if let Some(ssh) = remote.as_ref().filter(|_| tray && shared.is_none()) {
         if let Err(err) = tray::spawn(dir.path(), ssh) {
             tracing::error!("启动托盘进程失败: {err}");
         }

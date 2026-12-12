@@ -15,14 +15,21 @@ pub fn move_ssh_options_before_host(mut args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
-/// 取出 `--tray`。它是 maypipe 自己的选项，waypipe 不认识；写在主机后面的属于远端程序。
-pub fn take_tray_option(args: &mut Vec<OsString>) -> bool {
+/// 取出 maypipe 自己的选项，返回有没有写。写在主机后面的属于远端程序，不算。
+pub fn take_option(args: &mut Vec<OsString>, names: &[&str]) -> bool {
     let end = locate_host(args).map_or(args.len(), |(start, _)| start);
-    let found = args[..end].iter().position(|arg| arg == "--tray");
+    let found = args[..end].iter().position(|arg| names.iter().any(|name| arg == name));
     found.map(|at| args.remove(at)).is_some()
 }
 
-/// 让远端程序用 Mac 的输入法；开了托盘时还标明它属于哪次连接（托盘用，见 `tray.rs`）。
+/// 给所有 ssh 连接加上选项。
+pub fn add_ssh_options(args: &mut Vec<OsString>, options: [OsString; 4]) {
+    if let Some((start, _)) = locate_host(args) {
+        args.splice(start..start, options);
+    }
+}
+
+/// 让远端程序用 Mac 的输入法。`tray` 是托盘的会话名称，用来标明程序归它管，见 `tray.rs`。
 ///
 /// 远端常设 `GTK_IM_MODULE=fcitx` 之类的变量，程序会因此去找远端的输入法，候选框出现在远端自己的屏幕上。
 /// 去掉它们，程序才会用 Wayland 协议接收 Mac 输入法的文字。
@@ -30,9 +37,8 @@ pub fn take_tray_option(args: &mut Vec<OsString>) -> bool {
 /// `ibus` 是本地 IBus 服务的 socket：X11 程序没有上述协议，改用 IBus，经 ssh 转发到这里，见 `ibus.rs`。
 pub fn set_remote_environment(
     mut args: Vec<OsString>,
-    session: &str,
     ibus: Option<&Path>,
-    tray: bool,
+    tray: Option<&str>,
 ) -> Vec<OsString> {
     let Some((start, _)) = locate_host(&args) else { return args };
     // 用户自己指定了远端的 waypipe 时不改。
@@ -41,13 +47,15 @@ pub fn set_remote_environment(
     }
     let mut waypipe = "waypipe".to_owned();
     if let Some(local) = ibus {
+        // 本地目录名是随机的，借来让远端的也不重名。
+        let session = local.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
         let remote = format!("/tmp/{session}-ibus");
         args.splice(start..start, ["-R".into(), format!("{remote}:{}", local.display()).into()]);
         waypipe = format!("{} {remote}", inline_script(include_str!("remote_ibus.sh")));
     } else {
         waypipe.insert_str(0, "env -u GTK_IM_MODULE -u QT_IM_MODULE -u QT_IM_MODULES ");
     }
-    if tray {
+    if let Some(session) = tray {
         waypipe.insert_str(0, &format!("env MAYPIPE_SESSION={session} "));
     }
     args.splice(0..0, ["--remote-bin".into(), waypipe.into()]);
@@ -63,6 +71,11 @@ pub fn inline_script(script: &str) -> String {
 /// 是否要运行 X11 程序。
 pub fn runs_x11(args: &[OsString]) -> bool {
     locate_host(args).is_some_and(|(start, _)| args[..start].iter().any(|a| a == "--xwls"))
+}
+
+/// 主机后面有没有写要运行的程序。参数须已整理过顺序。
+pub fn has_program(args: &[OsString]) -> bool {
+    locate_host(args).is_some_and(|(_, host)| args[host + 1..].iter().any(|arg| arg != "--"))
 }
 
 /// 取出 ssh 的选项和主机，用来另开一条到同一台机器的连接。参数须已整理过顺序。
@@ -139,7 +152,7 @@ mod tests {
             ("--tray https://x@h", true, "https://x@h"),
         ] {
             let mut args: Vec<_> = line.split(' ').map(OsString::from).collect();
-            assert_eq!(take_tray_option(&mut args), taken, "{line}");
+            assert_eq!(take_option(&mut args, &["--tray"]), taken, "{line}");
             assert_eq!(args.join(" ".as_ref()), rest);
         }
     }
@@ -148,16 +161,18 @@ mod tests {
     fn only_programs_with_a_tray_are_marked() {
         let remote_bin = |tray| {
             let args = ["ssh", "u@h", "foot"].map(OsString::from).to_vec();
-            set_remote_environment(args, "maypipe-ab", None, tray)[1].to_string_lossy().into_owned()
+            set_remote_environment(args, None, tray)[1].to_string_lossy().into_owned()
         };
-        assert!(remote_bin(true).starts_with("env MAYPIPE_SESSION=maypipe-ab env -u"));
-        assert!(!remote_bin(false).contains("MAYPIPE_SESSION"));
+        assert!(remote_bin(Some("maypipe-ab")).starts_with("env MAYPIPE_SESSION=maypipe-ab env -u"));
+        assert!(!remote_bin(None).contains("MAYPIPE_SESSION"));
     }
 
     #[test]
     fn destination_is_options_plus_host() {
         let args: Vec<_> = "-c zstd ssh -p 22 u@h foot -x".split(' ').map(OsString::from).collect();
         assert_eq!(ssh_destination(&args).unwrap(), ["-p", "22", "u@h"]);
+        assert!(has_program(&args));
+        assert!(!has_program(&args[..6]));
         assert_eq!(ssh_destination(&["client".into()]), None);
     }
 
@@ -165,7 +180,7 @@ mod tests {
     fn remote_input_method_variables_are_dropped_only_for_ssh() {
         let added = |line: &str| {
             let args: Vec<_> = line.split(' ').map(OsString::from).collect();
-            set_remote_environment(args.clone(), "x", None, false).len() - args.len()
+            set_remote_environment(args.clone(), None, None).len() - args.len()
         };
         assert_eq!(added("-c zstd ssh u@h foot"), 2);
         assert_eq!(added("--remote-bin /opt/waypipe ssh u@h"), 0);
@@ -179,7 +194,7 @@ mod tests {
         let args: Vec<_> = "--xwls ssh -p 22 u@h xterm --xwls".split(' ').map(OsString::from).collect();
         assert!(runs_x11(&args));
         assert!(!runs_x11(&args[1..]));
-        let args = set_remote_environment(args, "maypipe-ab", Some(Path::new("/var/maypipe-ab/ibus")), false);
+        let args = set_remote_environment(args, Some(Path::new("/var/maypipe-ab/ibus")), None);
         assert!(args[1].to_str().unwrap().ends_with("' /tmp/maypipe-ab-ibus"));
         assert_eq!(args[3..7], ["ssh", "-R", "/tmp/maypipe-ab-ibus:/var/maypipe-ab/ibus", "-p"]);
     }
