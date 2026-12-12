@@ -56,6 +56,10 @@ impl App {
                         }
                     });
                 }
+                let native = self.win(win).and_then(|w| w.native.as_ref());
+                if let Some(decoration) = native.and_then(|n| n.decoration.as_ref()) {
+                    decoration.set_fullscreen(on);
+                }
                 self.resized(win);
             }
             Event::LayoutChanged => self.follow_mac_layout(),
@@ -63,6 +67,7 @@ impl App {
             Event::FetchSelection(mime) => self.fetch_selection(mime),
             Event::SetPasteboard(text) => self.store_pasteboard(&text),
             Event::AppInfoLoaded => self.app_info_loaded(),
+            Event::HostName(host) => self.host_name_known(host),
             Event::Tick => self.timer_fired(),
             Event::Quit => self.quit(),
         }

@@ -6,7 +6,9 @@
 mod app_info;
 mod args;
 mod clipboard;
+mod config;
 mod cursor;
+mod decoration;
 mod display;
 mod dock;
 mod icon;
@@ -43,6 +45,8 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
   maypipe --xwls ssh user@host xterm      # X11 程序，远端需要 xwayland-satellite
 
 参数含义与 waypipe 相同，完整选项见 `waypipe --help`。
+
+配置文件 ~/.config/maypipe/config.toml 可以给窗口加边框和主机名水印，见 README。
 
 环境变量:
   MAYPIPE_WAYPIPE      waypipe 可执行文件（默认在 PATH 里找 waypipe）
@@ -90,6 +94,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
+    // 显示进程自己读配置；这里先读一遍，写错了能马上看到，不用等到窗口出现。
+    config::Config::load()?;
+
     let args = args::move_ssh_options_before_host(args);
     let ssh = args::ssh_destination(&args);
     let args = args::use_wayland_input_method(args);

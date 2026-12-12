@@ -22,6 +22,7 @@ use smithay::reexports::wayland_server::Display;
 use tempfile::TempDir;
 
 use crate::{
+    config::Config,
     dock::Dock,
     state::{App, ClientState},
     ui,
@@ -85,8 +86,14 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     stream.set_nonblocking(true)?;
 
     let mut display: Display<App> = Display::new()?;
-    let dock = Dock::new((!ssh.is_empty()).then_some(ssh));
-    let app = App::new(&display.handle(), mtm, dock)?;
+    // 主进程启动时已检查过；之后才改坏的，不能让程序打不开。
+    let config = Config::load().unwrap_or_else(|err| {
+        tracing::warn!("{err}");
+        Config::default()
+    });
+    let dock = Dock::new((!ssh.is_empty()).then(|| ssh.clone()));
+    let app = App::new(&display.handle(), mtm, dock, config)?;
+    app.request_host_name(&ssh);
     display.handle().insert_client(stream, Arc::new(ClientState::default()))?;
 
     let fd = display.backend().poll_fd().as_raw_fd();

@@ -35,6 +35,7 @@ pub enum Event {
     SetPasteboard(String),
     Compose(Composition),
     AppInfoLoaded,
+    HostName(String),
     Tick,
     Quit,
 }

@@ -35,6 +35,23 @@ maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satell
 
 键盘布局自动跟随 Mac（Dvorak 等），可用 `XKB_DEFAULT_LAYOUT` 强制指定。排查问题时设置 `MAYPIPE_LOG=debug`。
 
+## 配置
+
+`~/.config/maypipe/config.toml`（设了 `XDG_CONFIG_HOME` 则在它下面），可以没有。改动对之后启动的程序生效。
+
+```toml
+# 窗口四周的彩色边框，和本地窗口区分
+[border]
+enabled = true       # 默认 false
+color = "orange"     # red、orange、yellow、green、cyan、blue、purple、pink（默认）或 "#rrggbb"
+width = 3            # 1 到 20，默认 3；盖在窗口最外圈的内容上，不改变窗口大小
+
+# 窗口右下角显示远端主机名；查不到时显示 ssh 里写的地址
+[watermark]
+enabled = true       # 默认 false
+opacity = 0.6        # 0 到 1，默认 0.6
+```
+
 ## 限制
 
 - 输入法要求程序支持 Wayland 的 text-input-v3，通过 Xwayland 运行的 X11 程序不支持。
@@ -49,6 +66,8 @@ main.rs       主进程：监听连接、启动 waypipe、信号、退出清理
 display.rs    显示进程：每个远端程序一个，连接断开就退出
 state.rs      Smithay 协议回调、画面节奏、键盘焦点
 window.rs     surface 与 NSWindow 的对应、尺寸同步、弹窗定位
+config.rs     读取配置文件
+decoration.rs 窗口边框和主机名水印
 metal.rs      纹理增量上传与合成
 shm.rs        共享内存的边界检查与拷贝
 ui.rs         AppKit 视图、窗口代理、菜单；只产生事件
@@ -60,7 +79,7 @@ layout.rs     Mac 键盘布局 → XKB keymap
 clipboard.rs  文本剪贴板
 cursor.rs     光标
 dock.rs       在 Dock 里的名称和图标
-app_info.rs   从远端取程序名称和图标，带缓存
+app_info.rs   到远端查询程序名称、图标（带缓存）和主机名
 icon.rs       调整图标大小、加角标
 badge.svg     角标：长成「m」的小怪兽
 find_app.sh   在远端查找程序名称和图标的脚本

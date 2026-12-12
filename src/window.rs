@@ -25,6 +25,7 @@ use smithay::{
 };
 
 use crate::{
+    decoration::Decoration,
     state::App,
     ui::{self, WaylandView, WindowDelegate},
 };
@@ -39,6 +40,7 @@ pub struct Native {
     pub window: Retained<NSWindow>,
     pub view: Retained<WaylandView>,
     pub layer: Retained<CAMetalLayer>,
+    pub decoration: Option<Decoration>,
     _delegate: Retained<WindowDelegate>,
 }
 
@@ -239,14 +241,17 @@ impl App {
     fn map_toplevel(&mut self, i: usize) {
         let win = &self.windows[i];
         let Role::Toplevel(toplevel) = &win.role else { return };
-        let native = self.create_native(win.id, win.geo.size, win.style());
+        let mut native = self.create_native(win.id, win.geo.size, win.style());
         let window = &native.window;
         window.setTabbingMode(NSWindowTabbingMode::Disallowed);
         window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
         window.setTitle(&NSString::from_str(&title_of(win.surface())));
-        if !win.ssd {
+        if win.ssd {
+            fill_titlebar(window);
+        } else {
             hide_titlebar(window);
         }
+        let decoration = Decoration::new(&native, &self.config, self.host_name.as_deref());
 
         let parent = toplevel.parent().and_then(|p| self.native_of(&p));
         match parent {
@@ -261,6 +266,7 @@ impl App {
         }
         window.makeFirstResponder(Some(&native.view));
         let window = window.clone();
+        native.decoration = decoration;
         self.windows[i].native = Some(native);
         self.update_dock();
         window.makeKeyAndOrderFront(None);
@@ -303,7 +309,7 @@ impl App {
 
         let delegate = WindowDelegate::new(self.mtm, id);
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        Native { window, view, layer, _delegate: delegate }
+        Native { window, view, layer, decoration: None, _delegate: delegate }
     }
 
     /// 弹出菜单贴着屏幕边缘时，按客户端允许的方式翻转或平移，保证不出屏。
@@ -325,7 +331,11 @@ impl App {
 
     pub fn scale_changed(&mut self, id: u64) {
         let Some(native) = self.win(id).and_then(|w| w.native.as_ref()) else { return };
-        let scale = native.window.backingScaleFactor().ceil() as i32;
+        let scale = native.window.backingScaleFactor();
+        if let Some(decoration) = &native.decoration {
+            decoration.set_scale(scale);
+        }
+        let scale = scale.ceil() as i32;
         if self.output.current_scale().integer_scale() != scale {
             self.output.change_current_state(None, None, Some(Scale::Integer(scale)), None);
             for win in &self.windows {
@@ -438,17 +448,30 @@ fn frame_keeping_top_left(window: &NSWindow, size: Size<i32, Logical>) -> NSRect
     NSRect::new(NSPoint::new(old.origin.x, top - new.height), new)
 }
 
+/// 标题栏的视图，标题和按钮都在里面。
+pub fn titlebar(window: &NSWindow) -> Option<Retained<NSView>> {
+    unsafe { window.standardWindowButton(NSWindowButton::CloseButton)?.superview() }
+}
+
+/// 窗口底色是透明的，标题栏会跟着变透明，给它补上系统的标准底色。
+fn fill_titlebar(window: &NSWindow) {
+    let Some(titlebar) = titlebar(window) else { return };
+    let background =
+        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(window.mtm()), titlebar.bounds());
+    background.setMaterial(NSVisualEffectMaterial::Titlebar);
+    background.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    titlebar.addSubview_positioned_relativeTo(&background, NSWindowOrderingMode::Below, None);
+}
+
 /// 程序自绘标题栏时，只借用系统窗口的边框、圆角和缩放。
 fn hide_titlebar(window: &NSWindow) {
     window.setTitlebarAppearsTransparent(true);
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     // 拖动由程序发起（xdg_toplevel.move），否则会和它标题栏里的按钮抢点击。
     window.setMovable(false);
-    let container = window
-        .standardWindowButton(NSWindowButton::CloseButton)
-        .and_then(|b| unsafe { b.superview() })
-        .and_then(|v| unsafe { v.superview() });
-    if let Some(container) = container {
+    if let Some(container) = titlebar(window).and_then(|v| unsafe { v.superview() }) {
         container.setHidden(true);
     }
 }

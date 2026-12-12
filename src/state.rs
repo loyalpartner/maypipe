@@ -51,6 +51,7 @@ use smithay::{
 };
 
 use crate::{
+    config::Config,
     dock::Dock,
     layout::Layout,
     metal::{Frame, Renderer},
@@ -96,6 +97,9 @@ pub struct App {
     pub pasteboard_seen: isize,
     pub layout: Option<Layout>,
     pub dock: Dock,
+    pub config: Config,
+    /// 远端主机名，问到之后才有。
+    pub host_name: Option<String>,
     pub text_inputs: TextInputs,
     pub quitting: bool,
     start: Instant,
@@ -110,6 +114,7 @@ impl App {
         dh: &DisplayHandle,
         mtm: MainThreadMarker,
         dock: Dock,
+        config: Config,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // 这里不能用 NSScreen 和键盘布局接口：它们会提前以旧文件名登记本进程，见 `start_app_kit`。
         let screen = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or("没有可用的显示器")?;
@@ -170,6 +175,8 @@ impl App {
             pasteboard_seen: -1,
             layout: None,
             dock,
+            config,
+            host_name: None,
             text_inputs: TextInputs::default(),
             quitting: false,
             start: now,
