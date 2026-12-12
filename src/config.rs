@@ -13,6 +13,7 @@ use crate::app_info;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub display: Display,
+    pub scroll: Scroll,
     pub border: Border,
     pub watermark: Watermark,
 }
@@ -57,6 +58,14 @@ impl Appearance {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scroll {
+    /// 触控板滚动的倍数，1 为默认速度。
+    #[serde(deserialize_with = "scroll_speed")]
+    pub trackpad_speed: f64,
+}
+
 /// 窗口四周的彩色边框，用来和本地窗口区分。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -79,6 +88,12 @@ pub struct Watermark {
 /// 红、绿、蓝，0 到 1。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color(pub [f64; 3]);
+
+impl Default for Scroll {
+    fn default() -> Self {
+        Self { trackpad_speed: 1.0 }
+    }
+}
 
 impl Default for Border {
     fn default() -> Self {
@@ -133,6 +148,10 @@ impl<'de> Deserialize<'de> for Color {
                 D::Error::custom(format!("不认识颜色 \"{text}\"，可以写 \"#rrggbb\" 或 {names}"))
             })
     }
+}
+
+fn scroll_speed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    in_range(deserializer, 0.1, 10.0)
 }
 
 fn border_width<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
@@ -233,6 +252,7 @@ mod tests {
             "[border]\ncolor = \"reddish\"",
             "[border]\ncolor = \"#+12345\"",
             "[border]\nwidth = 0",
+            "[scroll]\ntrackpad_speed = 0",
             "[watermark]\nopacity = 1.5",
         ] {
             assert!(parse(text).is_err(), "{text}");

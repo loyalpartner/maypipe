@@ -57,6 +57,9 @@ Mac 顶部的「窗口」菜单可以最小化、最大化、全屏和关闭当�
 [display]
 low_resolution = true   # 默认 false；Retina 屏上只传四分之一的像素，网络慢时更流畅，文字没那么锐利
 
+[scroll]
+trackpad_speed = 1   # 0.1 到 10，默认 1；触控板滚动的倍数，觉得快就调小
+
 # 窗口四周的彩色边框，和本地窗口区分
 [border]
 enabled = true       # 默认 false

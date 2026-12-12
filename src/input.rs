@@ -217,11 +217,12 @@ impl App {
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool, ended: bool) {
         let pointer = self.pointer();
         let source = if precise { AxisSource::Finger } else { AxisSource::Wheel };
+        let speed = self.trackpad_speed();
         let mut frame = AxisFrame::new(self.now_ms()).source(source);
         for (axis, delta) in [(Axis::Horizontal, -dx), (Axis::Vertical, -dy)] {
             if delta != 0.0 {
                 if precise {
-                    frame = frame.value(axis, delta);
+                    frame = frame.value(axis, delta * speed);
                 } else {
                     // 普通滚轮：一格约等于 15 个逻辑像素、120 个高精度单位。
                     frame = frame.value(axis, delta * 15.0).v120(axis, (delta * 120.0).round() as i32);
@@ -232,6 +233,13 @@ impl App {
         }
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+
+    /// 触控板滑一个点，发给远端多少单位。
+    fn trackpad_speed(&self) -> f64 {
+        // 终端大多按原样滚动；其他程序大多把 10 个单位当成滚轮一格，会走 50 到 120 个点，要缩小。
+        let base = if self.in_terminal(self.pointer_window) { 1.0 } else { 0.2 };
+        base * self.config.scroll.trackpad_speed
     }
 
     // ---- 键盘 ----
@@ -284,8 +292,7 @@ impl App {
 
     /// Cmd+C/V 等按 Mac 习惯转成 Ctrl；终端里 Ctrl+C 是中断，改用 Ctrl+Shift。
     fn cmd_shortcut(&mut self, c: char) -> bool {
-        let terminal =
-            self.key_window.and_then(|id| self.win(id)).is_some_and(|w| is_terminal(&app_id_of(w.surface())));
+        let terminal = self.in_terminal(self.key_window);
         let allowed = if terminal { "cv" } else { "acvxz" };
         if !allowed.contains(c) {
             return false;
@@ -342,6 +349,10 @@ impl App {
                 self.key(evdev, false);
             }
         }
+    }
+
+    fn in_terminal(&self, window: Option<u64>) -> bool {
+        window.and_then(|id| self.win(id)).is_some_and(|w| is_terminal(&app_id_of(w.surface())))
     }
 
     fn release_all_keys(&mut self) {
