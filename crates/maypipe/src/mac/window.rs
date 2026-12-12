@@ -25,9 +25,11 @@ use smithay::{
 };
 
 use crate::{
-    decoration::Decoration,
-    state::App,
-    ui::{self, WaylandView, WindowDelegate},
+    mac::{
+        decoration::Decoration,
+        ui::{self, WaylandView, WindowDelegate},
+    },
+    wayland::state::App,
 };
 
 pub enum Role {

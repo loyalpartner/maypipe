@@ -21,7 +21,10 @@ use smithay::{
     utils::{Logical, Rectangle},
 };
 
-use crate::{ibus, ime, state::App};
+use crate::{
+    input::{ibus, ime},
+    wayland::state::App,
+};
 
 /// 输入法一次操作的结果。
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]

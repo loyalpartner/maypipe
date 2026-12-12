@@ -18,7 +18,7 @@ use smithay::{
     wayland::compositor::{with_surface_tree_upward, SurfaceData, TraversalAction},
 };
 
-use crate::shm::{with_pixels, Pixels, Rect};
+use crate::wayland::shm::{with_pixels, Pixels, Rect};
 
 const SHADER: &str = r#"
 #include <metal_stdlib>

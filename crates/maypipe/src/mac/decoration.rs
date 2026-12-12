@@ -16,11 +16,13 @@ use objc2_foundation::{NSDictionary, NSNull, NSPoint, NSProcessInfo, NSString};
 use objc2_quartz_core::{CAAction, CAAutoresizingMask, CALayer, CATextLayer};
 
 use crate::{
-    app_info,
     config::{Appearance, Border, Color, Config, Watermark},
-    state::App,
-    ui::{self, Event},
-    window::{titlebar, Native, Role},
+    mac::{
+        ui::{self, Event},
+        window::{titlebar, Native, Role},
+    },
+    remote::app_info,
+    wayland::state::App,
 };
 
 const FONT_SIZE: CGFloat = 13.0;

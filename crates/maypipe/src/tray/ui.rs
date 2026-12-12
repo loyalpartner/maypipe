@@ -22,7 +22,9 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSObject, NSPoint, NSSize, NSString};
 
 use crate::{
-    display, icon, shared,
+    display,
+    mac::icon,
+    remote::shared,
     tray::{Event, Icon, Key, MenuEntry},
 };
 

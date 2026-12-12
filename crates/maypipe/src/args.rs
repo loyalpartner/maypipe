@@ -29,7 +29,7 @@ pub fn add_ssh_options(args: &mut Vec<OsString>, options: [OsString; 4]) {
     }
 }
 
-/// 让远端程序用 Mac 的输入法。`tray` 是托盘的会话名称，用来标明程序归它管，见 `tray.rs`。
+/// 让远端程序用 Mac 的输入法。`tray` 是托盘的会话名称，用来标明程序归它管，见 `tray/mod.rs`。
 ///
 /// 远端常设 `GTK_IM_MODULE=fcitx` 之类的变量，程序会因此去找远端的输入法，候选框出现在远端自己的屏幕上。
 /// 去掉它们，程序才会用 Wayland 协议接收 Mac 输入法的文字。
@@ -51,7 +51,7 @@ pub fn set_remote_environment(
         let session = local.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
         let remote = format!("/tmp/{session}-ibus");
         args.splice(start..start, ["-R".into(), format!("{remote}:{}", local.display()).into()]);
-        waypipe = format!("{} {remote}", inline_script(include_str!("remote_ibus.sh")));
+        waypipe = format!("{} {remote}", inline_script(include_str!("input/remote_ibus.sh")));
     } else {
         waypipe.insert_str(0, "env -u GTK_IM_MODULE -u QT_IM_MODULE -u QT_IM_MODULES ");
     }
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn remote_script_can_be_quoted() {
-        assert!(!include_str!("remote_ibus.sh").contains('\''));
+        assert!(!include_str!("input/remote_ibus.sh").contains('\''));
     }
 
     #[test]

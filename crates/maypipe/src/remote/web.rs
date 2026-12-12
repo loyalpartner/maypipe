@@ -16,7 +16,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-use crate::{app_info, config::Appearance};
+use crate::{config::Appearance, remote::app_info};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 远端每 20 秒至少发一次 ping，这么久没动静就是断了。

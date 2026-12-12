@@ -12,11 +12,14 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSImage};
 
 use crate::{
-    app_info::{self, AppInfo},
-    display, icon,
-    state::App,
-    ui::{self, Event},
-    window::{app_id_of, Win},
+    display,
+    mac::{
+        icon,
+        ui::{self, Event},
+        window::{app_id_of, Win},
+    },
+    remote::app_info::{self, AppInfo},
+    wayland::state::App,
 };
 
 /// 第一次启动某个程序时，最多等这么久去取它的名称；之后有缓存，不用等。

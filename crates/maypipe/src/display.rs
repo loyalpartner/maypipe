@@ -23,10 +23,9 @@ use tempfile::TempDir;
 
 use crate::{
     config::{Appearance, Config},
-    dock::Dock,
-    ibus,
-    state::{App, ClientState},
-    ui,
+    input::ibus,
+    mac::{dock::Dock, ui},
+    wayland::state::{App, ClientState},
 };
 
 /// 内部子命令，只由 [`spawn`] 使用。stdin 是客户端的连接，stdout 是到 IBus 服务的连接

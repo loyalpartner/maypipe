@@ -4,7 +4,7 @@ use std::{collections::HashMap, ffi::c_void, fmt::Write};
 
 use objc2_core_foundation::{CFData, CFRetained, CFString, CFType};
 
-use crate::keymap::to_evdev;
+use crate::input::keymap::to_evdev;
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {

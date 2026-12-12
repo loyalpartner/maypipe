@@ -8,6 +8,8 @@
 //!
 //! 经 ssh 时，远端自己的桌面用的是同一条总线，所以只显示由本次连接启动的程序，靠环境变量 `MAYPIPE_SESSION` 辨认。
 
+mod ui;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
@@ -26,9 +28,10 @@ use objc2::MainThreadMarker;
 use zvariant::{ObjectPath, OwnedValue, Value};
 
 use crate::{
-    app_info, args,
+    args,
     dbus::{self, AnyError, Client, Message, Target, BUS},
-    display, shared, tray_ui,
+    display,
+    remote::{app_info, shared},
 };
 
 /// 主进程以此为第一个参数启动托盘进程，后面是会话目录和 ssh 参数。
@@ -199,7 +202,7 @@ pub fn run(args: Vec<OsString>) -> Result<Infallible, AnyError> {
     });
     // 有图标要显示了才启动 AppKit。
     let _ = first_item.recv();
-    tray_ui::run(mtm, events, session_dir.into())
+    ui::run(mtm, events, session_dir.into())
 }
 
 /// 多路复用时由后台进程负责托盘，另外一直显示一个 maypipe 自己的图标。
@@ -216,8 +219,8 @@ pub fn run_shared(session_dir: PathBuf, address: &str, ssh: &[OsString]) -> Resu
         shared::wait_until_disconnected();
         std::process::exit(0);
     });
-    tray_ui::show_connection(address);
-    tray_ui::run(mtm, events, session_dir)
+    ui::show_connection(address);
+    ui::run(mtm, events, session_dir)
 }
 
 fn start_bus(ssh: &[OsString], events: Sender<Event>) -> Result<Client, AnyError> {
@@ -318,7 +321,7 @@ impl Tray {
                 tracing::debug!("托盘消息处理失败: {err}");
             }
         }
-        self.items.keys().for_each(|key| tray_ui::remove(key.clone()));
+        self.items.keys().for_each(|key| ui::remove(key.clone()));
     }
 
     fn watch(&mut self) -> Result<(), AnyError> {
@@ -514,7 +517,7 @@ impl Tray {
             Call::Activate(key) if failed => self.open_menu(key),
             Call::Activate(key) => {
                 let names = self.items.get(&key).map(|item| item.names.clone()).unwrap_or_default();
-                tray_ui::bring_program_to_front(names);
+                ui::bring_program_to_front(names);
                 Ok(())
             }
             Call::PrepareMenu(key) => {
@@ -527,7 +530,7 @@ impl Tray {
             Call::Menu(key) => {
                 type Node = (i32, Properties, Vec<OwnedValue>);
                 let (_, (_, _, children)) = reply.body::<(u32, Node)>()?;
-                tray_ui::show_menu(key, children.iter().filter_map(|child| menu_entry(child)).collect());
+                ui::show_menu(key, children.iter().filter_map(|child| menu_entry(child)).collect());
                 Ok(())
             }
         }
@@ -588,7 +591,7 @@ impl Tray {
 
         let status = text(&properties, "Status");
         if status == "Passive" {
-            tray_ui::remove(key.clone());
+            ui::remove(key.clone());
             return self.finish_loading(key);
         }
         let kinds: &[&str] = if status == "NeedsAttention" { &["Attention", ""] } else { &[""] };
@@ -617,14 +620,14 @@ impl Tray {
 
     fn show(&self, key: &Key, icon: Option<Icon>) {
         if let Some(item) = self.items.get(key) {
-            tray_ui::show(key.clone(), item.name(), icon);
+            ui::show(key.clone(), item.name(), icon);
             let _ = self.shown.send(());
         }
     }
 
     fn remove_item(&mut self, key: &Key) {
         if self.items.remove(key).is_some() {
-            tray_ui::remove(key.clone());
+            ui::remove(key.clone());
         }
     }
 

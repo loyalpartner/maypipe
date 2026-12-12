@@ -14,11 +14,13 @@ use objc2_foundation::*;
 use smithay::reexports::wayland_server::Display;
 
 use crate::{
-    clipboard::{Content, Version},
     config::Appearance,
-    ibus, ime,
-    state::App,
-    text_input::Composition,
+    input::{
+        clipboard::{Content, Version},
+        ibus, ime,
+        text_input::Composition,
+    },
+    wayland::state::App,
 };
 
 #[derive(Debug)]

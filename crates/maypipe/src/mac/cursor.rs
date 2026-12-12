@@ -15,7 +15,10 @@ use smithay::{
     wayland::compositor::with_states,
 };
 
-use crate::{shm::with_pixels, state::App, ui};
+use crate::{
+    mac::ui,
+    wayland::{shm::with_pixels, state::App},
+};
 
 impl App {
     pub fn apply_cursor(&mut self) {

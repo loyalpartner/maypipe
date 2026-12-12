@@ -52,12 +52,13 @@ use smithay::{
 
 use crate::{
     config::Config,
-    dock::Dock,
-    layout::Layout,
-    metal::{Frame, Renderer},
-    text_input::TextInputs,
-    ui::{self, Event},
-    window::{close_native, popup_frame, title_of, Role, Win},
+    input::{layout::Layout, text_input::TextInputs},
+    mac::{
+        dock::Dock,
+        metal::{Frame, Renderer},
+        ui::{self, Event},
+        window::{close_native, popup_frame, title_of, Role, Win},
+    },
 };
 
 #[derive(Default)]

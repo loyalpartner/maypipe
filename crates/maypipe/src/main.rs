@@ -3,31 +3,15 @@
 //! 主进程监听 Wayland 连接并启动 waypipe，waypipe 退出就跟着退出；
 //! 每来一个远端程序，就交给一个单独的显示进程（见 [`display`]）。
 
-mod app_info;
 mod args;
-mod clipboard;
 mod config;
-mod cursor;
 mod dbus;
-mod decoration;
 mod display;
-mod dock;
-mod ibus;
-mod icon;
-mod ime;
 mod input;
-mod keymap;
-mod layout;
-mod metal;
-mod shared;
-mod shm;
-mod state;
-mod text_input;
+mod mac;
+mod remote;
 mod tray;
-mod tray_ui;
-mod ui;
-mod web;
-mod window;
+mod wayland;
 
 use std::{
     convert::Infallible,
@@ -41,6 +25,9 @@ use std::{
     },
     time::Duration,
 };
+
+use input::ibus;
+use remote::{shared, web};
 
 const USAGE: &str = "\
 maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口

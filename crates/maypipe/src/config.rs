@@ -7,7 +7,7 @@ use std::{
 
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::app_info;
+use crate::remote::app_info;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -88,36 +88,48 @@ opacity = 0.6        # 0 到 1，默认 0.6
 
 ## 代码结构
 
+- `crates/maypipe`：Mac 上的程序
+- `crates/tunnel`：用一条 WebSocket 转发多条 socket 连接，不用 ssh 时使用
+
+`crates/maypipe/src` 里，脚本和图标放在用到它们的代码旁边：
+
 ```
-args.rs       整理交给 waypipe 的参数
-main.rs       主进程：监听连接、启动 waypipe、信号、退出清理
-ibus.rs       冒充远端的 IBus 输入法，供 X11 程序输入
-dbus.rs       IBus 和托盘用的 D-Bus 消息收发
-display.rs    显示进程：每个远端程序一个，连接断开就退出
-state.rs      Smithay 协议回调、画面节奏、键盘焦点
-window.rs     surface 与 NSWindow 的对应、尺寸同步、弹窗定位
-config.rs     读取配置文件
-decoration.rs 窗口边框和主机名水印
-metal.rs      纹理增量上传与合成
-shm.rs        共享内存的边界检查与拷贝
-ui.rs         AppKit 视图、窗口代理、菜单；只产生事件
-input.rs      事件 → Wayland 输入
-ime.rs        按键先过 Mac 输入法，决定发文字还是发按键
-text_input.rs text-input-v3 协议
-keymap.rs     Mac 键码 → evdev 键码
-layout.rs     Mac 键盘布局 → XKB keymap
-clipboard.rs  文本和图片剪贴板
-cursor.rs     光标
-web.rs        不用 ssh，经 WebSocket 连接远端
-dock.rs       在 Dock 里的名称和图标
-tray.rs       托盘进程：在远端总线上接收托盘图标
-tray_ui.rs    菜单栏上的图标和菜单
-app_info.rs   到远端查询程序名称、图标（带缓存）和主机名
-icon.rs       调整图标大小、加角标
-badge.svg     角标：长成「m」的小怪兽
-find_app.sh   在远端查找程序名称和图标的脚本
-shared.rs     多路复用：后台保持共用的 ssh 连接
-remote_tray.sh 在远端回答托盘程序从哪里启动、图标文件是什么
+main.rs          主进程：监听连接、启动 waypipe、信号、退出清理
+display.rs       显示进程：每个远端程序一个，连接断开就退出
+args.rs          整理交给 waypipe 的参数
+config.rs        读取配置文件
+dbus.rs          IBus 和托盘用的 D-Bus 消息收发
+
+remote/          连接远端
+  web.rs         不用 ssh，经 WebSocket 连接远端
+  shared.rs      多路复用：后台保持共用的 ssh 连接
+  app_info.rs    到远端查询程序名称、图标（带缓存）和主机名
+
+wayland/         Wayland 服务端
+  state.rs       Smithay 协议回调、画面节奏、键盘焦点
+  shm.rs         共享内存的边界检查与拷贝
+
+mac/             窗口、绘制和 Dock
+  ui.rs          AppKit 视图、窗口代理、菜单；只产生事件
+  window.rs      surface 与 NSWindow 的对应、尺寸同步、弹窗定位
+  metal.rs       纹理增量上传与合成
+  decoration.rs  窗口边框和主机名水印
+  dock.rs        在 Dock 里的名称和图标
+  icon.rs        调整图标大小、加角标
+  cursor.rs      光标
+
+input/           输入和剪贴板
+  mod.rs         事件 → Wayland 输入
+  ime.rs         按键先过 Mac 输入法，决定发文字还是发按键
+  text_input.rs  text-input-v3 协议
+  ibus.rs        冒充远端的 IBus 输入法，供 X11 程序输入
+  keymap.rs      Mac 键码 → evdev 键码
+  layout.rs      Mac 键盘布局 → XKB keymap
+  clipboard.rs   文本和图片剪贴板
+
+tray/            托盘
+  mod.rs         托盘进程：在远端总线上接收托盘图标
+  ui.rs          菜单栏上的图标和菜单
 ```
 
 显示进程里，协议状态和窗口都只在主线程访问；后台线程只负责等数据。AppKit 回调一律先入队，避免重入。

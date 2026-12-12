@@ -1,5 +1,12 @@
 //! 把 Mac 的输入和窗口事件转成 Wayland 事件。
 
+pub mod clipboard;
+pub mod ibus;
+pub mod ime;
+pub mod keymap;
+pub mod layout;
+pub mod text_input;
+
 use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
@@ -14,7 +21,11 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
-use crate::{keymap::*, layout::Layout, state::App, ui::Event, window::app_id_of};
+use crate::{
+    input::{keymap::*, layout::Layout},
+    mac::{ui::Event, window::app_id_of},
+    wayland::state::App,
+};
 
 impl App {
     pub fn handle_event(&mut self, event: Event) {

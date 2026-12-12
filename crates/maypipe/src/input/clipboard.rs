@@ -28,8 +28,8 @@ use smithay::{
 };
 
 use crate::{
-    state::App,
-    ui::{self, Event},
+    mac::ui::{self, Event},
+    wayland::state::App,
 };
 
 /// 按优先顺序排列。

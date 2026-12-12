@@ -10,8 +10,8 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputContext};
 use objc2_foundation::{NSArray, NSRange, NSRect};
 
 use crate::{
-    text_input::Composition,
-    ui::{self, Event, WaylandView},
+    input::text_input::Composition,
+    mac::ui::{self, Event, WaylandView},
 };
 
 /// 正在接收文字的输入框。

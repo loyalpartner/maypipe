@@ -20,7 +20,7 @@ use zvariant::{ObjectPath, OwnedValue, Value};
 
 use crate::{
     dbus::{authenticate, read_message, AnyError, Client, Message, METHOD_CALL},
-    text_input::Composition,
+    input::text_input::Composition,
 };
 
 /// 程序正在接收文字的输入框。
