@@ -240,20 +240,26 @@ impl App {
         self.last_tick = Instant::now();
         let time = self.start.elapsed();
         let output = self.output.clone();
-        for i in 0..self.windows.len() {
-            // 看不见的窗口不画也不催下一帧，远端会自己停下来，省流量。
-            if self.windows[i].native.is_some() && !self.windows[i].visible() {
-                continue;
-            }
-            if self.windows[i].dirty {
-                self.draw(i, false);
-            }
+        // 先催下一帧再画：画一帧要好几毫秒，让远端在这段时间里就开始准备，滚动更快。
+        // 看不见的窗口不画也不催，远端会自己停下来，省流量。
+        let shown: Vec<usize> = (0..self.windows.len())
+            .filter(|&i| self.windows[i].native.is_none() || self.windows[i].visible())
+            .collect();
+        for &i in &shown {
             send_frames_surface_tree(self.windows[i].surface(), &output, time, None, |_, _| {
                 Some(output.clone())
             });
         }
         if let CursorImageStatus::Surface(s) = &self.cursor {
             send_frames_surface_tree(s, &output, time, None, |_, _| Some(output.clone()));
+        }
+        if let Err(err) = self.dh.flush_clients() {
+            tracing::warn!("发送画面回执失败: {err}");
+        }
+        for i in shown {
+            if self.windows[i].dirty {
+                self.draw(i, false);
+            }
         }
     }
 
