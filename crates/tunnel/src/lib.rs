@@ -1,30 +1,36 @@
 //! 用一条消息流（WebSocket）转发多条 unix socket 连接。
 //!
-//! 每条消息 = 4 字节小端连接号 + 数据；没有数据表示这条连接已关闭。
-//! 连接只由 [`Local::Accept`] 一端发起。连接号的最高字节是第几个 socket，其余是序号，从 1 递增、不重复使用。
+//! 消息首尾相接就是 yamux 的字节流，每条连接是其中一条流，各自控制流量：
+//! 一条没人读只会停下它自己，不会拖住别的连接。
+//! 连接只由 [`Local::Accept`] 一端发起，流的第一个字节是第几个 socket。
 
-use std::{collections::HashMap, io, path::PathBuf, task::Poll, time::Duration};
+use std::{future::poll_fn, io, path::PathBuf, sync::Arc, task::Poll, time::Duration};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{
+        copy_buf, duplex, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    },
     net::{UnixListener, UnixStream},
-    sync::mpsc,
     task::JoinSet,
 };
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use yamux::{Config, Connection, Mode};
+
+/// 转发方式，发起连接时告诉对端。两端不同就无法转发。
+pub const PROTOCOL: &str = "yamux";
 
 const CHUNK: usize = 64 * 1024;
-/// 队列满了就不再读，让压力传回发送方，而不是在内存里越积越多。
-const QUEUE: usize = 16;
-const SERIAL_BITS: u32 = 24;
+/// 满了就先不接新连接。超过 yamux 的上限（512）会断开整条消息流。
+const MAX_LINKS: usize = 200;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 pub enum Local {
     /// 这些 socket 上的新连接转给对端。
     Accept(Vec<UnixListener>),
     /// 对端每来一条新连接，就连一次相同位置的 socket。
-    Connect(Vec<PathBuf>),
+    Connect(Arc<[PathBuf]>),
 }
 
 /// 一直转发到消息流结束或出错。返回时所有连接都会关闭。
@@ -32,41 +38,89 @@ pub async fn run<R, W, E>(mut incoming: R, mut outgoing: W, local: Local) -> Res
 where
     R: Stream<Item = Result<Bytes, E>> + Unpin,
     W: Sink<Bytes, Error = E> + Unpin,
+    E: From<String>,
 {
-    let (to_peer, mut queue) = mpsc::channel(QUEUE);
+    let (bytes, messages) = duplex(CHUNK);
+    let (mut to_peer, mut from_peer) = split(messages);
     let send = async {
-        while let Some(message) = queue.recv().await {
-            outgoing.send(message).await?;
-        }
-        Ok(())
-    };
-    let receive = async {
-        let mut links = Links { local, to_peer, open: HashMap::new(), last_serial: 0, tasks: JoinSet::new() };
+        let mut buffer = BytesMut::new();
         loop {
-            tokio::select! {
-                message = incoming.next() => match message {
-                    Some(message) => links.deliver(message?).await,
-                    None => return Ok(()),
-                },
-                (index, stream) = accept(&links.local) => {
-                    links.last_serial += 1;
-                    links.add((index as u32) << SERIAL_BITS | links.last_serial, stream);
-                }
-                Some(_) = links.tasks.join_next() => {}
+            buffer.reserve(CHUNK);
+            match to_peer.read_buf(&mut buffer).await {
+                Ok(1..) => outgoing.send(buffer.split().freeze()).await?,
+                _ => return Ok(()),
             }
         }
+    };
+    let receive = async {
+        while let Some(message) = incoming.next().await {
+            if from_peer.write_all(&message?).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
     };
     tokio::select! {
         result = send => result,
         result = receive => result,
+        result = forward(bytes.compat(), local) => result.map_err(|err| format!("转发出错，两端版本可能不一致: {err}").into()),
     }
+}
+
+async fn forward(bytes: Compat<DuplexStream>, local: Local) -> yamux::Result<()> {
+    let mode = match local {
+        Local::Accept(_) => Mode::Client,
+        Local::Connect(_) => Mode::Server,
+    };
+    let mut connection = Connection::new(bytes, Config::default(), mode);
+    let mut links = JoinSet::new();
+    loop {
+        tokio::select! {
+            stream = poll_fn(|cx| connection.poll_next_inbound(cx)) => match (stream, &local) {
+                (Some(stream), Local::Connect(paths)) => drop(links.spawn(connect(stream?, paths.clone()))),
+                (Some(stream), Local::Accept(_)) => drop(stream?),
+                (None, _) => return Ok(()),
+            },
+            (index, socket) = accept(&local), if links.len() < MAX_LINKS => {
+                let stream = poll_fn(|cx| connection.poll_new_outbound(cx)).await?;
+                links.spawn(open(stream, index as u8, socket));
+            }
+            Some(_) = links.join_next() => {}
+        }
+    }
+}
+
+async fn open(stream: yamux::Stream, index: u8, socket: UnixStream) -> io::Result<()> {
+    let mut stream = stream.compat();
+    stream.write_u8(index).await?;
+    copy(stream, socket).await
+}
+
+async fn connect(stream: yamux::Stream, paths: Arc<[PathBuf]>) -> io::Result<()> {
+    let mut stream = stream.compat();
+    let index = stream.read_u8().await?;
+    let path = paths.get(usize::from(index)).ok_or(io::ErrorKind::NotFound)?;
+    copy(stream, UnixStream::connect(path).await?).await
+}
+
+/// 两个方向各自转发到结束：一边写不进去时，另一边可能还有最后的数据要送到。
+async fn copy(stream: Compat<yamux::Stream>, socket: UnixStream) -> io::Result<()> {
+    let (from_peer, to_peer) = split(stream);
+    let (from_local, to_local) = socket.into_split();
+    let (received, sent) = tokio::join!(pump(from_peer, to_local), pump(from_local, to_peer));
+    received.and(sent)
+}
+
+async fn pump(reader: impl AsyncRead + Unpin, mut writer: impl AsyncWrite + Unpin) -> io::Result<()> {
+    copy_buf(&mut BufReader::with_capacity(CHUNK, reader), &mut writer).await?;
+    writer.shutdown().await
 }
 
 /// 等任意一个 socket 来新连接，同时返回它是第几个。
 async fn accept(local: &Local) -> (usize, UnixStream) {
     let Local::Accept(listeners) = local else { return std::future::pending().await };
     loop {
-        let accepted: io::Result<_> = std::future::poll_fn(|cx| {
+        let accepted: io::Result<_> = poll_fn(|cx| {
             for (index, listener) in listeners.iter().enumerate() {
                 if let Poll::Ready(accepted) = listener.poll_accept(cx) {
                     return Poll::Ready(accepted.map(|(stream, _)| (index, stream)));
@@ -83,84 +137,15 @@ async fn accept(local: &Local) -> (usize, UnixStream) {
     }
 }
 
-struct Links {
-    local: Local,
-    to_peer: mpsc::Sender<Bytes>,
-    open: HashMap<u32, mpsc::Sender<Bytes>>,
-    last_serial: u32,
-    tasks: JoinSet<()>,
-}
-
-impl Links {
-    fn add(&mut self, id: u32, stream: UnixStream) {
-        let (mut reader, mut writer) = stream.into_split();
-        let (to_local, mut queue) = mpsc::channel::<Bytes>(QUEUE);
-        self.open.insert(id, to_local);
-
-        let to_peer = self.to_peer.clone();
-        self.tasks.spawn(async move {
-            let mut buffer = vec![0; CHUNK];
-            while let Ok(len @ 1..) = reader.read(&mut buffer).await {
-                if to_peer.send(message(id, &buffer[..len])).await.is_err() {
-                    return;
-                }
-            }
-            let _ = to_peer.send(message(id, &[])).await;
-        });
-        self.tasks.spawn(async move {
-            while let Some(data) = queue.recv().await {
-                if writer.write_all(&data).await.is_err() {
-                    return;
-                }
-            }
-            let _ = writer.shutdown().await;
-        });
-    }
-
-    async fn deliver(&mut self, mut data: Bytes) {
-        if data.len() < 4 {
-            return;
-        }
-        let id = data.get_u32_le();
-        if data.is_empty() {
-            self.open.remove(&id);
-            return;
-        }
-        if let Local::Connect(paths) = &self.local {
-            // 序号只增不减，所以已关闭的连接迟到的数据不会被当成新连接。
-            let serial = id & ((1 << SERIAL_BITS) - 1);
-            if serial > self.last_serial {
-                self.last_serial = serial;
-                let stream = match paths.get((id >> SERIAL_BITS) as usize) {
-                    Some(path) => UnixStream::connect(path).await.ok(),
-                    None => None,
-                };
-                match stream {
-                    Some(stream) => self.add(id, stream),
-                    None => drop(self.to_peer.send(message(id, &[])).await),
-                }
-            }
-        }
-        if let Some(link) = self.open.get(&id) {
-            if link.send(data).await.is_err() {
-                self.open.remove(&id);
-            }
-        }
-    }
-}
-
-fn message(id: u32, data: &[u8]) -> Bytes {
-    let mut message = BytesMut::with_capacity(4 + data.len());
-    message.put_u32_le(id);
-    message.put_slice(data);
-    message.freeze()
-}
-
 #[cfg(test)]
 mod tests {
     use futures_channel::mpsc as pipe;
 
     use super::*;
+
+    fn text(err: pipe::SendError) -> String {
+        err.to_string()
+    }
 
     /// 一端接受连接、另一端连到回显服务，返回可供连接的 socket 路径。
     async fn echo_through_tunnel(dir: &std::path::Path) -> PathBuf {
@@ -177,8 +162,8 @@ mod tests {
         let (a_out, b_in) = pipe::channel::<Bytes>(1);
         let (b_out, a_in) = pipe::channel::<Bytes>(1);
         let listener = UnixListener::bind(&front).unwrap();
-        tokio::spawn(run(a_in.map(Ok), a_out, Local::Accept(vec![listener])));
-        tokio::spawn(run(b_in.map(Ok), b_out, Local::Connect(vec![echo])));
+        tokio::spawn(run(a_in.map(Ok), a_out.sink_map_err(text), Local::Accept(vec![listener])));
+        tokio::spawn(run(b_in.map(Ok), b_out.sink_map_err(text), Local::Connect([echo].into())));
         front
     }
 
@@ -214,8 +199,8 @@ mod tests {
         let listeners = fronts.iter().map(|path| UnixListener::bind(path).unwrap()).collect();
         let (a_out, b_in) = pipe::channel::<Bytes>(1);
         let (b_out, a_in) = pipe::channel::<Bytes>(1);
-        tokio::spawn(run(a_in.map(Ok), a_out, Local::Accept(listeners)));
-        tokio::spawn(run(b_in.map(Ok), b_out, Local::Connect(targets)));
+        tokio::spawn(run(a_in.map(Ok), a_out.sink_map_err(text), Local::Accept(listeners)));
+        tokio::spawn(run(b_in.map(Ok), b_out.sink_map_err(text), Local::Connect(targets.into())));
 
         let mut client = UnixStream::connect(&fronts[1]).await.unwrap();
         client.write_all(b"hi").await.unwrap();
@@ -226,5 +211,24 @@ mod tests {
         let read = client.read_to_end(&mut rest);
         tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap();
         assert_eq!(rest, b"bye");
+    }
+
+    #[tokio::test]
+    async fn stuck_connection_does_not_block_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = echo_through_tunnel(dir.path()).await;
+        // 只写不读：回显的数据没人收，一路堵到写不进去为止。
+        let mut stuck = UnixStream::connect(&front).await.unwrap();
+        let chunk = [0; CHUNK];
+        while tokio::time::timeout(Duration::from_millis(500), stuck.write_all(&chunk)).await.is_ok() {}
+
+        let mut other = UnixStream::connect(&front).await.unwrap();
+        let reply = async {
+            other.write_all(b"hi").await.unwrap();
+            let mut reply = [0; 2];
+            other.read_exact(&mut reply).await.unwrap();
+            reply
+        };
+        assert_eq!(&tokio::time::timeout(Duration::from_secs(5), reply).await.unwrap(), b"hi");
     }
 }

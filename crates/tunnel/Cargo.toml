@@ -8,6 +8,8 @@ description = "Carries several unix socket connections over one message stream"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "macros", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+yamux = "0.14"
 
 [dev-dependencies]
 futures-channel = { version = "0.3", features = ["sink"] }

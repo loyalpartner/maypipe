@@ -109,6 +109,7 @@ impl Connection {
         let headers = request.headers_mut();
         headers.insert("authorization", format!("Bearer {}", target.token).parse()?);
         headers.insert("maypipe-compress", target.compress.parse()?);
+        headers.insert("maypipe-tunnel", tunnel::PROTOCOL.parse()?);
 
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let connect =
