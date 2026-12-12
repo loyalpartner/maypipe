@@ -1,8 +1,10 @@
 // 入口：连上本机的转发程序，把各条 waypipe 连接交给合成器。
+import { Clipboard } from "./clipboard.ts";
 import { Compositor } from "./compositor.ts";
 import { Ime, RemoteIme } from "./ime.ts";
 import { Input } from "./input.ts";
 import { Renderer } from "./renderer.ts";
+import { Selection } from "./selection.ts";
 import { TextInputs, type TextTarget } from "./text_input.ts";
 import type { Client } from "./wayland.ts";
 import { Waypipe } from "./waypipe.ts";
@@ -33,11 +35,13 @@ const compositor = new Compositor(new Renderer(canvas), keymap, {
   desktop: options.has("desktop"),
   unscaled: options.has("unscaled"),
 });
+const selection = new Selection(compositor);
+new Clipboard(selection);
 const textInputs = new TextInputs(compositor);
 const targets: TextTarget[] = [textInputs];
 if (compositor.desktop) targets.push(new RemoteIme(compositor, webSocketURL("ime"), keyboardLayout));
 const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
-const input = new Input(compositor, canvas, textInputs, ime);
+const input = new Input(compositor, canvas, selection, textInputs, ime);
 new ResizeObserver(() => compositor.resize()).observe(canvas);
 // 拖到缩放比例不同的显示器上时，网页大小不变，要另外监听。
 (function watchScale() {

@@ -1,6 +1,7 @@
 // 把网页的鼠标和键盘事件交给 Wayland 程序。
 import { extentOf, type AppWindow, type Compositor, type Surface } from "./compositor.ts";
 import type { Ime } from "./ime.ts";
+import type { Selection } from "./selection.ts";
 import type { TextInputs } from "./text_input.ts";
 import type { Resource } from "./wayland.ts";
 
@@ -30,6 +31,7 @@ const DESKTOP_KEYCODES: typeof KEYCODES = { ...KEYCODES, AltLeft: 125, AltRight:
 
 export class Input {
   compositor: Compositor;
+  selection: Selection;
   textInputs: TextInputs;
   ime: Ime;
   focus: Surface | null = null; // 鼠标所在的 surface
@@ -43,8 +45,9 @@ export class Input {
   grab: { window: AppWindow; edge: number; start: Point; from: [...Point, ...Point] } | null = null;
   onKey = () => {};
 
-  constructor(compositor: Compositor, canvas: HTMLCanvasElement, textInputs: TextInputs, ime: Ime) {
+  constructor(compositor: Compositor, canvas: HTMLCanvasElement, selection: Selection, textInputs: TextInputs, ime: Ime) {
     this.compositor = compositor;
+    this.selection = selection;
     this.textInputs = textInputs;
     this.ime = ime;
     ime.onPlainKey = (event) => this.key(event, true);
@@ -204,6 +207,7 @@ export class Input {
     const serial = this.compositor.nextSerial();
     this.keyboards((keyboard) => keyboard.send("leave", serial, this.keyboardFocus));
     this.keyboardFocus = surface;
+    this.selection.setFocus(surface?.client ?? null);
     this.textInputs.setFocus(surface);
     if (surface) this.keyboards((keyboard) => this.enterKeyboard(keyboard, surface));
   }

@@ -25,6 +25,7 @@ globalThis.addEventListener = page.addEventListener.bind(page);
 Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel" }, configurable: true });
 const { Input } = await import("../static/input.ts");
 const { Ime } = await import("../static/ime.ts");
+const { Selection } = await import("../static/selection.ts");
 const { TextInputs } = await import("../static/text_input.ts");
 
 export function start(options) {
@@ -41,6 +42,7 @@ export function start(options) {
     draw() {},
   };
   const compositor = new Compositor(renderer, "", options);
+  const selection = new Selection(compositor);
   const textInputs = new TextInputs(compositor);
   const box = Object.assign(new Target(), {
     ...{ value: "", selectionStart: 0, selectionEnd: 0, style: {} },
@@ -53,17 +55,32 @@ export function start(options) {
   });
   globalThis.document = { activeElement: null };
   const ime = new Ime(compositor, box, [textInputs]);
-  const input = new Input(compositor, canvas, textInputs, ime);
-  return { box, ime, canvas, page, renderer, compositor, input, program: new Program(compositor) };
+  const input = new Input(compositor, canvas, selection, textInputs, ime);
+  return { selection, box, ime, canvas, page, renderer, compositor, input, program: new Program(compositor) };
 }
 
 class Program {
   constructor(compositor) {
     this.compositor = compositor;
-    this.client = compositor.addClient({ postMessages() {}, forget() {} });
+    this.client = compositor.addClient({
+      postMessages() {},
+      forget() {},
+      fill: (file, bytes) => (file.received = new TextDecoder().decode(bytes)),
+    });
     this.nextId = 2;
     this.events = []; // 收到的事件：[对象, 名称, ...参数]
     this.seat = this.add("wl_seat", 9);
+    this.offers = new Map(); // 剪贴板：对象 → 能给出的类型
+    const create = this.client.create.bind(this.client);
+    this.client.create = (type, version) => {
+      const object = create(type, version);
+      if (type === "wl_data_offer") {
+        const mimes = [];
+        this.offers.set(object, mimes);
+        object.send = (_, mime) => mimes.push(mime);
+      }
+      return object;
+    };
   }
 
   add(type, version = 1) {
@@ -89,6 +106,13 @@ class Program {
 
   device(type) {
     return this.create(type, this.seat, type === "wl_pointer" ? "get_pointer" : "get_keyboard");
+  }
+
+  /** 准备好要复制的内容，还没有放进剪贴板。 */
+  copied(mimes) {
+    const source = this.create("wl_data_source", this.add("wl_data_device_manager", 3), "create_data_source");
+    for (const mime of mimes) this.request(source, "offer", mime);
+    return source;
   }
 
   surface() {

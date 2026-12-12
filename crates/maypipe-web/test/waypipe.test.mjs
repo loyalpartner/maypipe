@@ -53,3 +53,33 @@ test("数据不管怎么分段，文件内容和消息都正确", () => {
     assert.deepEqual([...received[0][1].bytes], [0, 1, 2, 3, 9, 9, 9, 9, 7, 7]);
   }
 });
+
+test("管道两个方向的内容都完整", async () => {
+  const sent = [];
+  const waypipe = new Waypipe((message) => sent.push(message), () => {});
+  const messages = () => sent.splice(0).map((message) => [message[0] & 31, message.slice(4, new Uint32Array(message.slice(0, 4).buffer)[0] >>> 5)]);
+  waypipe.receive(GREETING);
+  messages();
+
+  const content = new Promise((done) => waypipe.postMessages(new Uint8Array(), [done]));
+  const [[open, id]] = messages();
+  assert.equal(open, 7);
+  waypipe.receive(frame(10, id, Uint8Array.of(1, 2, 3)));
+  waypipe.receive(frame(10, id, Uint8Array.of(4)));
+  waypipe.receive(frame(12, id));
+  assert.deepEqual(await content, Uint8Array.of(1, 2, 3, 4));
+
+  waypipe.receive(frame(7, bytes(5)));
+  const file = waypipe.files.get(5);
+  const large = Uint8Array.from({ length: 300_001 }, (_, i) => i);
+  waypipe.fill(file, large);
+  const written = messages();
+  assert.deepEqual(written.map(([type]) => type), [10, 10, 10, 12]);
+  assert.deepEqual(join(...written.map(([, body]) => body.slice(4))), large);
+
+  waypipe.receive(frame(7, bytes(6)));
+  const closed = waypipe.files.get(6);
+  waypipe.receive(frame(11, bytes(6)));
+  waypipe.fill(closed, large);
+  assert.equal(sent.length, 0);
+});

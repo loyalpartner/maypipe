@@ -3,13 +3,18 @@
 
 const VERSION = 0x11;
 const PROTOCOL = 0, INJECT = 1, OPEN_FILE = 2, EXTEND_FILE = 3, OPEN_DMABUF = 4, FILL = 5, DIFF = 6;
-const OPEN_READ_PIPE = 7, OPEN_WRITE_PIPE = 8, ACK = 16, RESTART = 17, CLOSE = 18, VERSION_REPLY = 23;
+const OPEN_READ_PIPE = 7, OPEN_WRITE_PIPE = 8, PIPE_DATA = 10, PIPE_READER_CLOSED = 11, PIPE_END = 12, ACK = 16, RESTART = 17, CLOSE = 18, VERSION_REPLY = 23;
 
-/** 远端的一个文件。剪贴板用的管道没有内容。 */
+const PIPE_CHUNK = 1 << 17;
+
+/** 远端的一个文件；剪贴板用的管道也算，它的内容在 `Waypipe.pipes` 里。 */
 export interface File {
   id: number;
   bytes: Uint8Array;
 }
+
+/** 随消息发给程序的文件：给出内容，或者给一个函数，接收程序写进管道的全部内容。 */
+export type Outgoing = Uint8Array | ((bytes: Uint8Array<ArrayBuffer>) => void);
 
 export class Waypipe {
   send: (bytes: Uint8Array<ArrayBuffer>) => void;
@@ -22,6 +27,8 @@ export class Waypipe {
   acknowledged = 0;
   needsAck = false;
   files = new Map<number, File>();
+  /** 程序正在写的管道 */
+  pipes = new Map<number, { chunks: Uint8Array<ArrayBuffer>[]; done: (bytes: Uint8Array<ArrayBuffer>) => void }>();
   queue: File[] = []; // 远端随消息附带的文件
   nextId = -1; // 显示端的编号为负
 
@@ -114,7 +121,19 @@ export class Waypipe {
       }
       case OPEN_READ_PIPE:
       case OPEN_WRITE_PIPE:
-        this.files.set(word(1), { id: word(1), bytes: new Uint8Array() }); // 剪贴板用的，还没有实现
+        this.files.set(word(1), { id: word(1), bytes: new Uint8Array() });
+        break;
+      case PIPE_DATA:
+        this.pipes.get(word(1))?.chunks.push(message.slice(8));
+        break;
+      case PIPE_END: {
+        const pipe = this.pipes.get(word(1));
+        this.pipes.delete(word(1));
+        if (pipe) void new Blob(pipe.chunks).bytes().then(pipe.done);
+        break;
+      }
+      case PIPE_READER_CLOSED:
+        this.files.delete(word(1));
         break;
     }
   }
@@ -124,16 +143,30 @@ export class Waypipe {
     this.files.delete(file.id);
   }
 
-  /** 发送 Wayland 消息。`files` 是要附带的文件内容。 */
-  postMessages(bytes: Uint8Array, files: Uint8Array[] = []) {
+  /** 发送 Wayland 消息。`files` 是要附带的文件。 */
+  postMessages(bytes: Uint8Array, files: Outgoing[] = []) {
     const ids = files.map((content) => {
       const id = this.nextId--;
+      if (typeof content === "function") {
+        this.pipes.set(id, { chunks: [], done: content });
+        this.post(OPEN_READ_PIPE, words(id));
+        return id;
+      }
       this.post(OPEN_FILE, words(id, content.length));
       this.post(FILL, words(id, 0, content.length), storedBlock(content));
       return id;
     });
     if (ids.length) this.post(INJECT, words(...ids));
     this.post(PROTOCOL, bytes);
+  }
+
+  /** 把内容写进程序正在读的管道，然后关闭。 */
+  fill(file: File, bytes: Uint8Array) {
+    if (!this.files.delete(file.id)) return; // 程序已经不读了
+    for (let at = 0; at < bytes.length; at += PIPE_CHUNK) {
+      this.post(PIPE_DATA, words(file.id), bytes.subarray(at, at + PIPE_CHUNK));
+    }
+    this.post(PIPE_END, words(file.id));
   }
 
   post(type: number, ...parts: Uint8Array[]) {

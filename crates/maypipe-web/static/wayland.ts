@@ -1,6 +1,6 @@
 // Wayland 消息的编码、解码和分发，与具体功能无关。
 import { PROTOCOL } from "./protocol.ts";
-import type { File, Waypipe } from "./waypipe.ts";
+import type { File, Outgoing, Waypipe } from "./waypipe.ts";
 
 const SERVER_IDS = 0xff000000;
 // waypipe 借用请求编号的高 5 位，写明这条消息附带几个文件。
@@ -35,7 +35,7 @@ type Args<Types extends string, V> = Types extends `${infer First extends keyof 
   ? [V[First], ...Args<Rest, V>]
   : [];
 type EventArgs<M> = M extends readonly [string, infer Types extends string, ...unknown[]]
-  ? Args<Types, Values<number, Uint8Array>>
+  ? Args<Types, Values<number, Outgoing>>
   : never;
 type RequestArgs<M> = M extends readonly [string, infer Types extends string, infer New extends Interface, ...unknown[]]
   ? Args<Types, Values<Resource<New>, File>>
@@ -74,7 +74,7 @@ class BaseResource<T extends Interface> {
     return (this.client.objects.get(this.id) as unknown) === this;
   }
 
-  /** 发送事件，参数顺序同协议；文件参数传文件内容。 */
+  /** 发送事件，参数顺序同协议；文件参数见 `Outgoing`。 */
   send<Name extends EventName<T>>(name: Name, ...args: EventArgs<Named<Event<T>, Name>>) {
     if (!this.alive) return;
     const events: readonly Message[] = PROTOCOL[this.type].events;
@@ -91,7 +91,7 @@ class BaseResource<T extends Interface> {
 }
 
 export class Client {
-  waypipe: Pick<Waypipe, "postMessages" | "forget">;
+  waypipe: Pick<Waypipe, "postMessages" | "forget" | "fill">;
   handlers: Handlers;
   objects = new Map<number, Resource>();
   nextId = SERVER_IDS;
@@ -153,7 +153,7 @@ export class Client {
 
   write(id: number, opcode: number, types: string, args: any[]) {
     const parts: Uint8Array[] = [];
-    const files: Uint8Array[] = [];
+    const files: Outgoing[] = [];
     let length = 8;
     [...types].forEach((type, index) => {
       const value = args[index];

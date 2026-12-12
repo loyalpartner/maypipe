@@ -130,7 +130,6 @@ export class Compositor {
   popups: AppWindow[] = [];
   active: AppWindow | null = null;
   cursor: { surface: Surface | null; x: number; y: number } | null = null;
-  selection: Resource<"wl_data_source"> | null = null;
   serial = 0;
   scheduled = false;
   frames: Resource<"wl_callback">[] = [];
@@ -553,14 +552,6 @@ export class Compositor {
         set_cursor(pointer, serial, surface, x, y) {
           compositor.cursor = { surface, x, y };
           compositor.showCursor();
-        },
-      },
-      wl_data_device: {
-        // 还不支持拖放和剪贴板，但要告诉程序已经结束，不然它会一直等。
-        start_drag: (_, source) => source?.send("cancelled"),
-        set_selection(_, source) {
-          if (source !== compositor.selection) compositor.selection?.send("cancelled");
-          compositor.selection = source;
         },
       },
       xdg_wm_base: {

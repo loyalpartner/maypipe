@@ -103,7 +103,7 @@ test("不缩放时光标的热点按像素比例换算", () => {
 test("拖放立即取消，被换掉的剪贴板内容也收到取消", () => {
   const { program } = start();
   const device = program.add("wl_data_device", 3);
-  const [dragged, first, second] = [1, 2, 3].map(() => program.add("wl_data_source", 3));
+  const [dragged, first, second] = [1, 2, 3].map(() => program.copied([]));
   program.request(device, "start_drag", dragged);
   program.request(device, "set_selection", first);
   program.request(device, "set_selection", second);
