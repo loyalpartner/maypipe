@@ -12,6 +12,7 @@ const GLOBALS = [
   ["wl_output", 3],
   ["xdg_wm_base", 6],
   ["zwp_linux_dmabuf_v1", 4],
+  ["zwp_text_input_manager_v3", 1],
 ] as const;
 const ARGB8888 = 0, XRGB8888 = 1;
 // 显卡画面的格式。远端的 waypipe 会换成它自己的显卡支持的排列方式，这里只需写明颜色格式。

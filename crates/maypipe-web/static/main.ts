@@ -1,7 +1,9 @@
 // 入口：连上本机的转发程序，把各条 waypipe 连接交给合成器。
 import { Compositor } from "./compositor.ts";
+import { Ime, RemoteIme } from "./ime.ts";
 import { Input } from "./input.ts";
 import { Renderer } from "./renderer.ts";
+import { TextInputs, type TextTarget } from "./text_input.ts";
 import type { Client } from "./wayland.ts";
 import { Waypipe } from "./waypipe.ts";
 
@@ -24,12 +26,18 @@ async function layout() {
   return keys?.get("KeyQ") === "'" ? "dvorak" : "us";
 }
 
-const keymap = await (await fetch(`${await layout()}.xkb`)).text();
+const keyboardLayout = await layout();
+const keymap = await (await fetch(`${keyboardLayout}.xkb`)).text();
+const webSocketURL = (path: string) => new URL(path, location.href.replace(/^http/, "ws"));
 const compositor = new Compositor(new Renderer(canvas), keymap, {
   desktop: options.has("desktop"),
   unscaled: options.has("unscaled"),
 });
-const input = new Input(compositor, canvas);
+const textInputs = new TextInputs(compositor);
+const targets: TextTarget[] = [textInputs];
+if (compositor.desktop) targets.push(new RemoteIme(compositor, webSocketURL("ime"), keyboardLayout));
+const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
+const input = new Input(compositor, canvas, textInputs, ime);
 new ResizeObserver(() => compositor.resize()).observe(canvas);
 // 拖到缩放比例不同的显示器上时，网页大小不变，要另外监听。
 (function watchScale() {
@@ -65,7 +73,7 @@ compositor.onDraw = () => {
   status.textContent = `按键到画面 ${recent[recent.length >> 1].toFixed(0)} ms，已收 ${(stats.bytes / 1e6).toFixed(1)} MB`;
 };
 
-const socket = new WebSocket(new URL("connect", location.href.replace(/^http/, "ws")));
+const socket = new WebSocket(webSocketURL("connect"));
 socket.binaryType = "arraybuffer";
 const links = new Map<number, { waypipe: Waypipe; client: Client }>();
 

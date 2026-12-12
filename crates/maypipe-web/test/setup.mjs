@@ -24,6 +24,8 @@ const page = new Target();
 globalThis.addEventListener = page.addEventListener.bind(page);
 Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel" }, configurable: true });
 const { Input } = await import("../static/input.ts");
+const { Ime } = await import("../static/ime.ts");
+const { TextInputs } = await import("../static/text_input.ts");
 
 export function start(options) {
   const canvas = Object.assign(new Target(), { clientWidth: 1000, clientHeight: 800, setPointerCapture() {} });
@@ -39,8 +41,20 @@ export function start(options) {
     draw() {},
   };
   const compositor = new Compositor(renderer, "", options);
-  const input = new Input(compositor, canvas);
-  return { canvas, page, renderer, compositor, input, program: new Program(compositor) };
+  const textInputs = new TextInputs(compositor);
+  const box = Object.assign(new Target(), {
+    ...{ value: "", selectionStart: 0, selectionEnd: 0, style: {} },
+    focus: () => (document.activeElement = box),
+    blur() {
+      if (document.activeElement !== box) return;
+      document.activeElement = null;
+      if (ime.composing) box.fire("compositionend", { data: box.value });
+    },
+  });
+  globalThis.document = { activeElement: null };
+  const ime = new Ime(compositor, box, [textInputs]);
+  const input = new Input(compositor, canvas, textInputs, ime);
+  return { box, ime, canvas, page, renderer, compositor, input, program: new Program(compositor) };
 }
 
 class Program {

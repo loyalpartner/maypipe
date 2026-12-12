@@ -1,4 +1,4 @@
-"""把 Wayland 协议的 XML 转成浏览器端用的表：python3 generate.py wayland.xml xdg-shell.xml linux-dmabuf-v1.xml > ../static/protocol.ts"""
+"""把 Wayland 协议的 XML 转成浏览器端用的表：python3 generate.py wayland.xml xdg-shell.xml linux-dmabuf-v1.xml text-input-unstable-v3.xml > ../static/protocol.ts"""
 import json
 import sys
 import xml.etree.ElementTree as ET

@@ -3,9 +3,17 @@
 //! 这里只转发：网页打开后启动 waypipe 和程序（在本机，或用 ssh 在远端），把它的连接原样转给网页。
 //! Wayland 服务端和绘制都在网页里，见 `static/`。
 
+mod ime;
 mod links;
 
-use std::{error::Error, io::Read, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    error::Error,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::{
@@ -37,7 +45,8 @@ const USAGE: &str = "\
   --token 口令        网址里的口令，默认随机；只在前面有登录验证时才适合写成固定的
   --gpu               让远端程序使用显卡
   --desktop           运行的是整个桌面：铺满网页，Option 键当作 Super
-  --unscaled          桌面不会按屏幕缩放（如 Hyprland），改为按屏幕的真实像素显示";
+  --unscaled          桌面不会按屏幕缩放（如 Hyprland），改为按屏幕的真实像素显示
+  --ime 路径          连到桌面里的输入法，让它用浏览器这边的输入法打字";
 /// 需要带值的 ssh 单字母选项，见 `man ssh`。
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
@@ -60,6 +69,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut address = "127.0.0.1:0".to_owned();
     let mut token = None;
     let mut gpu = false;
+    let mut ime: Option<PathBuf> = None;
     let mut page = Vec::new();
     while args.first().is_some_and(|arg| arg.starts_with("--")) {
         let option = args.remove(0);
@@ -67,6 +77,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "--listen" if !args.is_empty() => address = args.remove(0),
             "--token" if !args.is_empty() => token = Some(args.remove(0)),
             "--gpu" => gpu = true,
+            "--ime" if !args.is_empty() => ime = Some(args.remove(0).into()),
             "--desktop" | "--unscaled" => page.push(option.trim_start_matches('-').to_owned()),
             _ => return Err(USAGE.into()),
         }
@@ -92,6 +103,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut site =
         Router::new().route(&format!("/{token}/"), get(index)).route(&format!("/{token}/connect"), get(open));
+    if let Some(path) = ime {
+        let relay = |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(|page| async move {
+                if let Err(err) = ime::relay(page, &path).await {
+                    eprintln!("输入法: {err}");
+                }
+            })
+        };
+        site = site.route(&format!("/{token}/ime"), get(relay));
+    }
     for &(name, mime, content) in PAGES {
         site = site.route(&format!("/{token}/{name}"), get(move || async move { file(mime, content) }));
     }

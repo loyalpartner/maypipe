@@ -89,7 +89,7 @@ opacity = 0.6        # 0 到 1，默认 0.6
 ## 代码结构
 
 - `crates/maypipe`：Mac 上的程序
-- `crates/maypipe-web`：在浏览器里显示远端程序，Wayland 服务端和绘制都在网页里。构建需要 Node.js
+- `crates/maypipe-web`：在浏览器里显示远端程序，Wayland 服务端和绘制都在网页里，可以直接用 Mac 输入法。构建需要 Node.js
 - `crates/tunnel`：用一条 WebSocket 转发多条 socket 连接，不用 ssh 时使用
 
 `crates/maypipe/src` 里，脚本和图标放在用到它们的代码旁边：

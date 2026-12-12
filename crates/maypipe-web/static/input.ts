@@ -1,5 +1,7 @@
 // 把网页的鼠标和键盘事件交给 Wayland 程序。
 import { extentOf, type AppWindow, type Compositor, type Surface } from "./compositor.ts";
+import type { Ime } from "./ime.ts";
+import type { TextInputs } from "./text_input.ts";
 import type { Resource } from "./wayland.ts";
 
 type Point = [x: number, y: number];
@@ -28,6 +30,8 @@ const DESKTOP_KEYCODES: typeof KEYCODES = { ...KEYCODES, AltLeft: 125, AltRight:
 
 export class Input {
   compositor: Compositor;
+  textInputs: TextInputs;
+  ime: Ime;
   focus: Surface | null = null; // 鼠标所在的 surface
   keyboardFocus: Surface | null = null;
   pressed = new Set<number>();
@@ -39,9 +43,15 @@ export class Input {
   grab: { window: AppWindow; edge: number; start: Point; from: [...Point, ...Point] } | null = null;
   onKey = () => {};
 
-  constructor(compositor: Compositor, canvas: HTMLCanvasElement) {
+  constructor(compositor: Compositor, canvas: HTMLCanvasElement, textInputs: TextInputs, ime: Ime) {
     this.compositor = compositor;
-    compositor.onLayout = () => this.refocus();
+    this.textInputs = textInputs;
+    this.ime = ime;
+    ime.onPlainKey = (event) => this.key(event, true);
+    compositor.onLayout = () => {
+      this.refocus();
+      ime.update();
+    };
     compositor.onActivate = (surface) => this.focusKeyboard(surface);
     compositor.onDestroy = (surface) => this.forget(surface);
     compositor.onGrab = (window, edge) => this.startGrab(window, edge);
@@ -51,7 +61,9 @@ export class Input {
       if (device.type === "wl_keyboard" && surface?.client === device.client) this.enterKeyboard(device, surface);
     };
     canvas.addEventListener("pointermove", (event) => this.move(event));
+    canvas.addEventListener("mousedown", (event) => event.preventDefault()); // 焦点留在输入法的输入框上
     canvas.addEventListener("pointerdown", (event) => {
+      ime.finish();
       canvas.setPointerCapture(event.pointerId);
       this.move(event);
     });
@@ -63,14 +75,17 @@ export class Input {
     });
     canvas.addEventListener("wheel", (event) => this.wheel(event), { passive: false });
     canvas.addEventListener("contextmenu", (event) => event.preventDefault());
-    addEventListener("keydown", (event) => this.key(event, true));
-    addEventListener("keyup", (event) => this.key(event, false));
+    addEventListener("keydown", (event) => ime.keydown(event) || this.key(event, true));
+    addEventListener("keyup", (event) => {
+      ime.keyup(event);
+      this.key(event, false);
+    });
     addEventListener("blur", () => this.releaseKeys());
   }
 
   forget(surface: Surface) {
     if (this.focus === surface) this.focus = null;
-    if (this.keyboardFocus === surface) this.keyboardFocus = null;
+    if (this.keyboardFocus === surface) this.keyboardFocus = this.textInputs.focus = null;
     if (this.grab?.window.surface === surface) this.grab = null;
   }
 
@@ -189,6 +204,7 @@ export class Input {
     const serial = this.compositor.nextSerial();
     this.keyboards((keyboard) => keyboard.send("leave", serial, this.keyboardFocus));
     this.keyboardFocus = surface;
+    this.textInputs.setFocus(surface);
     if (surface) this.keyboards((keyboard) => this.enterKeyboard(keyboard, surface));
   }
 
