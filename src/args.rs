@@ -1,6 +1,6 @@
 //! 整理交给 waypipe 的命令行参数。
 
-use std::ffi::OsString;
+use std::{ffi::OsString, path::Path};
 
 /// 需要带值的 ssh 单字母选项，见 `man ssh`。
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
@@ -15,17 +15,36 @@ pub fn move_ssh_options_before_host(mut args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
+/// 让远端程序用 Mac 的输入法。
+///
 /// 远端常设 `GTK_IM_MODULE=fcitx` 之类的变量，程序会因此去找远端的输入法，候选框出现在远端自己的屏幕上。
 /// 去掉它们，程序才会用 Wayland 协议接收 Mac 输入法的文字。
-pub fn use_wayland_input_method(mut args: Vec<OsString>) -> Vec<OsString> {
-    const REMOTE_BIN: &str = "env -u GTK_IM_MODULE -u QT_IM_MODULE -u QT_IM_MODULES waypipe";
+///
+/// `ibus` 是本地 IBus 服务的 socket：X11 程序没有上述协议，改用 IBus，经 ssh 转发到这里，见 `ibus.rs`。
+pub fn use_mac_input_method(mut args: Vec<OsString>, ibus: Option<&Path>) -> Vec<OsString> {
     let Some((start, _)) = locate_host(&args) else { return args };
     // 用户自己指定了远端的 waypipe 时不改。
-    let custom = args[..start].iter().any(|a| a.to_string_lossy().starts_with("--remote-bin"));
-    if !custom {
-        args.splice(0..0, ["--remote-bin".into(), REMOTE_BIN.into()]);
+    if args[..start].iter().any(|a| a.to_string_lossy().starts_with("--remote-bin")) {
+        return args;
     }
+    const WAYPIPE: &str = "env -u GTK_IM_MODULE -u QT_IM_MODULE -u QT_IM_MODULES waypipe";
+    let mut remote_bin = WAYPIPE.to_owned();
+    if let Some(local) = ibus {
+        // 本地目录名是随机的，借来让远端的也不重名。
+        let session = local.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+        let remote = format!("/tmp/{session}-ibus");
+        args.splice(start..start, ["-R".into(), format!("{remote}:{}", local.display()).into()]);
+        let script: Vec<_> =
+            include_str!("remote_ibus.sh").lines().filter(|line| !line.starts_with('#')).collect();
+        remote_bin = format!("sh -c '{}' {remote}", script.join("\n"));
+    }
+    args.splice(0..0, ["--remote-bin".into(), remote_bin.into()]);
     args
+}
+
+/// 是否要运行 X11 程序。
+pub fn runs_x11(args: &[OsString]) -> bool {
+    locate_host(args).is_some_and(|(start, _)| args[..start].iter().any(|a| a == "--xwls"))
 }
 
 /// 取出 ssh 的选项和主机，用来另开一条到同一台机器的连接。参数须已整理过顺序。
@@ -104,13 +123,28 @@ mod tests {
     fn remote_input_method_variables_are_dropped_only_for_ssh() {
         let added = |line: &str| {
             let args: Vec<_> = line.split(' ').map(OsString::from).collect();
-            use_wayland_input_method(args.clone()).len() - args.len()
+            use_mac_input_method(args.clone(), None).len() - args.len()
         };
         assert_eq!(added("-c zstd ssh u@h foot"), 2);
         assert_eq!(added("--remote-bin /opt/waypipe ssh u@h"), 0);
         assert_eq!(added("--remote-bin=/opt/waypipe ssh u@h"), 0);
         assert_eq!(added("ssh u@h tool --remote-bin x"), 2);
         assert_eq!(added("client"), 0);
+    }
+
+    #[test]
+    fn x11_programs_reach_the_local_ibus() {
+        let args: Vec<_> = "--xwls ssh -p 22 u@h xterm --xwls".split(' ').map(OsString::from).collect();
+        assert!(runs_x11(&args));
+        assert!(!runs_x11(&args[1..]));
+        let args = use_mac_input_method(args, Some(Path::new("/var/maypipe-ab/ibus")));
+        assert!(args[1].to_str().unwrap().ends_with("' /tmp/maypipe-ab-ibus"));
+        assert_eq!(args[3..7], ["ssh", "-R", "/tmp/maypipe-ab-ibus:/var/maypipe-ab/ibus", "-p"]);
+    }
+
+    #[test]
+    fn remote_script_can_be_quoted() {
+        assert!(!include_str!("remote_ibus.sh").contains('\''));
     }
 
     #[test]

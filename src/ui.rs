@@ -13,7 +13,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use smithay::reexports::wayland_server::Display;
 
-use crate::{ime, state::App, text_input::Composition};
+use crate::{ibus, ime, state::App, text_input::Composition};
 
 #[derive(Debug)]
 pub enum Event {
@@ -35,6 +35,7 @@ pub enum Event {
     SetPasteboard(String),
     ToggleMaximize { win: u64 },
     Compose(Composition),
+    IbusInput(Option<ibus::Input>),
     AppInfoLoaded,
     HostName(String),
     Tick,

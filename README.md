@@ -35,6 +35,8 @@ Mac 顶部的「窗口」菜单可以最小化、最大化、全屏和关闭当�
 
 直接用 Mac 的输入法打中文，远端不需要装。为此会在启动远端程序时去掉 `GTK_IM_MODULE`、`QT_IM_MODULE(S)`；用 `--remote-bin` 自行指定了远端 waypipe 时不处理。
 
+加了 `--xwls` 时，X11 程序也能用 Mac 输入法：GTK 程序需要远端装有 `ibus` 软件包，Qt 程序不用另装。只用到其中的客户端模块，不用启动 ibus，也不影响远端正在用的输入法。
+
 键盘布局自动跟随 Mac（Dvorak 等），可用 `XKB_DEFAULT_LAYOUT` 强制指定。排查问题时设置 `MAYPIPE_LOG=debug`。
 
 滚动卡顿通常是带宽不够：先试 `maypipe -c zstd=6 ssh ...`（默认 lz4 压得少），还不够再打开下面的 `low_resolution`。
@@ -61,7 +63,7 @@ opacity = 0.6        # 0 到 1，默认 0.6
 
 ## 限制
 
-- 输入法要求程序支持 Wayland 的 text-input-v3，通过 Xwayland 运行的 X11 程序不支持。
+- 输入法要求程序支持 Wayland 的 text-input-v3；X11 程序要有 IBus 模块，只支持 XIM 的（如 xterm）不行。
 - 画面走共享内存，不适合视频和 3D。
 - 剪贴板只支持文本。
 
@@ -70,6 +72,8 @@ opacity = 0.6        # 0 到 1，默认 0.6
 ```
 args.rs       整理交给 waypipe 的参数
 main.rs       主进程：监听连接、启动 waypipe、信号、退出清理
+ibus.rs       冒充远端的 IBus 输入法，供 X11 程序输入
+dbus.rs       IBus 用的 D-Bus 消息收发
 display.rs    显示进程：每个远端程序一个，连接断开就退出
 state.rs      Smithay 协议回调、画面节奏、键盘焦点
 window.rs     surface 与 NSWindow 的对应、尺寸同步、弹窗定位

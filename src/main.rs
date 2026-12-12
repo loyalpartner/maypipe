@@ -8,9 +8,11 @@ mod args;
 mod clipboard;
 mod config;
 mod cursor;
+mod dbus;
 mod decoration;
 mod display;
 mod dock;
+mod ibus;
 mod icon;
 mod ime;
 mod input;
@@ -99,11 +101,14 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
 
     let args = args::move_ssh_options_before_host(args);
     let ssh = args::ssh_destination(&args);
-    let args = args::use_wayland_input_method(args);
 
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir()?;
     let socket_path = dir.path().join("wayland-0");
     let listener = UnixListener::bind(&socket_path)?;
+
+    let ibus_path = dir.path().join("ibus");
+    let ibus = args::runs_x11(&args).then(|| ibus::Server::start(&ibus_path)).transpose()?;
+    let args = args::use_mac_input_method(args, ibus.is_some().then_some(&ibus_path));
 
     let waypipe = std::env::var_os("MAYPIPE_WAYPIPE").unwrap_or_else(|| "waypipe".into());
     let mut child = Command::new(&waypipe)
@@ -126,7 +131,7 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
     }
 
     let session_dir = dir.path().to_owned();
-    std::thread::spawn(move || accept_clients(listener, &session_dir, ssh));
+    std::thread::spawn(move || accept_clients(listener, &session_dir, ibus, ssh));
 
     let status = child.wait()?;
     CHILD.store(0, Ordering::Relaxed);
@@ -136,9 +141,18 @@ fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
 }
 
 /// waypipe 为每个远端程序各建一条连接，每条交给一个显示进程。
-fn accept_clients(listener: UnixListener, session_dir: &Path, ssh: Option<Vec<OsString>>) {
+fn accept_clients(
+    listener: UnixListener,
+    session_dir: &Path,
+    ibus: Option<ibus::Server>,
+    ssh: Option<Vec<OsString>>,
+) {
     for stream in listener.incoming() {
-        match stream.and_then(|stream| display::spawn(session_dir, stream, ssh.as_deref())) {
+        let spawned = stream.and_then(|stream| {
+            let ibus = ibus.as_ref().map(ibus::Server::connect_display).transpose()?;
+            display::spawn(session_dir, stream, ibus, ssh.as_deref())
+        });
+        match spawned {
             Ok((mut display, dir)) => {
                 std::thread::spawn(move || {
                     let _ = display.wait(); // 回收，避免留下僵尸进程

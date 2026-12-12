@@ -24,11 +24,13 @@ use tempfile::TempDir;
 use crate::{
     config::Config,
     dock::Dock,
+    ibus,
     state::{App, ClientState},
     ui,
 };
 
-/// 内部子命令，只由 [`spawn`] 使用。后面跟到远端的 ssh 参数，可以为空。
+/// 内部子命令，只由 [`spawn`] 使用。stdin 是客户端的连接，stdout 是到 IBus 服务的连接
+/// （没有则是 /dev/null）。后面跟到远端的 ssh 参数，可以为空。
 pub const SUBCOMMAND: &str = "__display";
 
 /// 显示进程所在目录的前缀，用来确认自己是 [`spawn`] 建的副本。
@@ -41,6 +43,7 @@ const DIR_PREFIX: &str = "display-";
 pub fn spawn(
     session_dir: &Path,
     stream: UnixStream,
+    ibus: Option<UnixStream>,
     ssh: Option<&[OsString]>,
 ) -> io::Result<(Child, TempDir)> {
     let dir = tempfile::Builder::new().prefix(DIR_PREFIX).tempdir_in(session_dir)?;
@@ -50,7 +53,7 @@ pub fn spawn(
         .arg(SUBCOMMAND)
         .args(ssh.unwrap_or_default())
         .stdin(OwnedFd::from(stream))
-        .stdout(Stdio::null())
+        .stdout(ibus.map_or_else(Stdio::null, |ibus| OwnedFd::from(ibus).into()))
         .spawn()?;
     Ok((child, dir))
 }
@@ -92,7 +95,8 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
         Config::default()
     });
     let dock = Dock::new((!ssh.is_empty()).then(|| ssh.clone()));
-    let app = App::new(&display.handle(), mtm, dock, config)?;
+    let mut app = App::new(&display.handle(), mtm, dock, config)?;
+    app.text_inputs.ibus = connect_ibus()?;
     app.request_host_name(&ssh);
     display.handle().insert_client(stream, Arc::new(ClientState::default()))?;
 
@@ -107,6 +111,18 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     std::thread::spawn(move || watch_client(fd));
     ui::run_app(mtm);
     unreachable!("NSApplication.run 不会返回")
+}
+
+/// 开始接收 X11 程序的输入框状态，见 `ibus.rs`。
+fn connect_ibus() -> io::Result<Option<UnixStream>> {
+    let stream = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+    if stream.local_addr().is_err() {
+        return Ok(None); // 不是 socket
+    }
+    ibus::read_lines(stream.try_clone()?, |input| {
+        DispatchQueue::main().exec_async(move || ui::post(ui::Event::IbusInput(input)));
+    });
+    Ok(Some(stream))
 }
 
 /// 主进程退出时跟着退出。不能只靠连接断开：waypipe 被终止后，它启动的 ssh 可能还连着。

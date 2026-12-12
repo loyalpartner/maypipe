@@ -3,7 +3,10 @@
 //! Smithay 自带的实现要求另有一个 Wayland 输入法客户端，没有就丢弃所有请求；
 //! 我们的输入法是 macOS 自己的，所以协议在这里实现。
 
+use std::os::unix::net::UnixStream;
+
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+use serde::{Deserialize, Serialize};
 use smithay::{
     reexports::{
         wayland_protocols::wp::text_input::zv3::server::{
@@ -18,10 +21,10 @@ use smithay::{
     utils::{Logical, Rectangle},
 };
 
-use crate::{ime, state::App};
+use crate::{ibus, ime, state::App};
 
 /// 输入法一次操作的结果。
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Composition {
     /// 确定下来的文字。
     pub commit: String,
@@ -35,6 +38,10 @@ pub struct Composition {
 pub struct TextInputs {
     inputs: Vec<TextInput>,
     focus: Option<WlSurface>,
+    /// 到主进程里 IBus 服务的连接，X11 程序经它输入；没开 `--xwls` 时没有。
+    pub ibus: Option<UnixStream>,
+    /// 正在经 IBus 接收文字的输入框。
+    ibus_input: Option<ibus::Input>,
 }
 
 struct TextInput {
@@ -130,7 +137,12 @@ impl App {
 
     /// 把输入法的结果发给当前输入框。
     pub fn compose(&mut self, composition: &Composition) {
-        let Some(input) = self.text_inputs.focused().find(|t| t.state.wants_ime()) else { return };
+        let Some(input) = self.text_inputs.focused().find(|t| t.state.wants_ime()) else {
+            if let Some(Err(err)) = self.text_inputs.ibus.as_mut().map(|s| ibus::send_line(s, composition)) {
+                tracing::warn!("发送文字失败: {err}");
+            }
+            return;
+        };
         let Composition { commit, preedit, cursor } = composition;
         // 每次 done 都会清掉上一次的 preedit，所以没有拼写内容时不发就是清除。
         if !preedit.is_empty() {
@@ -143,9 +155,26 @@ impl App {
         input.resource.done(input.state.serial);
     }
 
+    /// 用 IBus 的输入框变了，`None` 表示没在输入。
+    pub fn set_ibus_input(&mut self, input: Option<ibus::Input>) {
+        self.text_inputs.ibus_input = input;
+        self.sync_ime();
+    }
+
+    /// IBus 的坐标是像素，换成 surface 坐标。
+    ///
+    /// X11 程序给的是屏幕坐标，但 xwayland-satellite 把窗口都放在屏幕左上角，所以也只差缩放倍数。
+    fn ibus_cursor(&self, input: &ibus::Input) -> Option<Rectangle<i32, Logical>> {
+        let (x, y, w, h) = input.cursor?;
+        let scale = self.output.current_scale().integer_scale();
+        Some(Rectangle::new((x / scale, y / scale).into(), (w / scale, h / scale).into()))
+    }
+
     /// 告诉 Mac 输入法现在能不能输入文字、候选框该放在哪。
     pub fn sync_ime(&mut self) {
-        let cursor = self.text_inputs.focused().find(|t| t.state.wants_ime()).map(|t| t.state.current.cursor);
+        let ibus = self.text_inputs.ibus_input.as_ref().map(|input| self.ibus_cursor(input));
+        let input = self.text_inputs.focused().find(|t| t.state.wants_ime());
+        let cursor = input.map(|t| t.state.current.cursor).or(ibus);
         let win = self.text_inputs.focus.as_ref().and_then(|s| self.index_of(s)).map(|i| &self.windows[i]);
         let target = cursor.zip(win).and_then(|(cursor, win)| {
             let view = win.native.as_ref()?.view.clone();

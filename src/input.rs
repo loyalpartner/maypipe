@@ -34,6 +34,7 @@ impl App {
             Event::Scroll { dx, dy, precise, ended } => self.scroll(dx, dy, precise, ended),
             Event::Key { code, pressed, cmd } => self.mac_key(code, pressed, cmd),
             Event::Compose(composition) => self.compose(&composition),
+            Event::IbusInput(input) => self.set_ibus_input(input),
             Event::Flags { code, flags } => self.flags(code, flags),
             Event::Focus { win, focused } => self.focus(win, focused),
             Event::Resized { win } => self.resized(win),
