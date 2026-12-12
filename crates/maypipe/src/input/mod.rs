@@ -23,12 +23,29 @@ use smithay::{
 
 use crate::{
     input::{keymap::*, layout::Layout},
-    mac::{ui::Event, window::app_id_of},
+    mac::{decoration::DisconnectedNotice, ui::Event, window::app_id_of},
     wayland::state::App,
 };
 
+/// 不含窗口操作和退出，断线时它们仍然有效。
+fn is_user_input(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Motion { .. }
+            | Event::Leave { .. }
+            | Event::Button { .. }
+            | Event::Scroll { .. }
+            | Event::Key { .. }
+            | Event::Compose(_)
+            | Event::Flags { .. }
+    )
+}
+
 impl App {
     pub fn handle_event(&mut self, event: Event) {
+        if self.disconnected && is_user_input(&event) {
+            return;
+        }
         match event {
             Event::Motion { win, x, y } => self.motion(win, x, y),
             Event::Leave { win } => self.leave(win),
@@ -80,8 +97,28 @@ impl App {
             Event::AppInfoLoaded => self.app_info_loaded(),
             Event::HostName(host) => self.host_name_known(host),
             Event::Appearance(new) => self.change_appearance(new),
+            Event::Disconnected(on) => self.set_disconnected(on),
             Event::Tick => self.timer_fired(),
             Event::Quit => self.quit(),
+        }
+    }
+
+    /// 断线期间不接受输入，否则重连后会一下子全发出去。
+    fn set_disconnected(&mut self, disconnected: bool) {
+        if self.disconnected == disconnected {
+            return;
+        }
+        if disconnected {
+            self.release_all_keys();
+            self.cancel_pointer();
+        } else {
+            self.sync_caps_lock(NSEvent::modifierFlags_class());
+        }
+        self.disconnected = disconnected;
+        self.refresh_focus();
+        let toplevels = self.windows.iter_mut().filter(|win| win.toplevel().is_some());
+        for native in toplevels.filter_map(|win| win.native.as_mut()) {
+            native.notice = disconnected.then(|| DisconnectedNotice::new(native));
         }
     }
 

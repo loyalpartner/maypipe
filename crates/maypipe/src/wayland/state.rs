@@ -105,6 +105,8 @@ pub struct App {
     pub config: Config,
     /// 远端主机名，问到之后才有。
     pub host_name: Option<String>,
+    /// 和远端断开了，正在重连
+    pub disconnected: bool,
     pub text_inputs: TextInputs,
     pub quitting: bool,
     start: Instant,
@@ -184,6 +186,7 @@ impl App {
             dock,
             config,
             host_name: None,
+            disconnected: false,
             text_inputs: TextInputs::default(),
             quitting: false,
             start: now,
@@ -288,9 +291,9 @@ impl App {
 
     // ---- 焦点 ----
 
-    /// 键盘焦点：最上层的抓取式弹窗优先，否则是当前 Mac 窗口。
+    /// 键盘焦点：最上层的抓取式弹窗优先，否则是当前 Mac 窗口。断线期间没有焦点。
     pub fn refresh_focus(&mut self) {
-        let focus = self.key_window.and_then(|key| {
+        let focus = self.key_window.filter(|_| !self.disconnected).and_then(|key| {
             self.windows
                 .iter()
                 .rev()

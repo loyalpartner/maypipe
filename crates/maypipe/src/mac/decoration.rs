@@ -1,4 +1,4 @@
-//! 窗口上的彩色边框和主机名水印，按 [`Config`] 开启。
+//! 窗口上的彩色边框和主机名水印，按 [`Config`] 开启；还有断线时的提示。
 //!
 //! 都是叠在窗口上的图层：不改变窗口尺寸，不接收鼠标，也不进入远端程序的画面。
 //!
@@ -16,7 +16,7 @@ use objc2_foundation::{NSDictionary, NSNull, NSPoint, NSProcessInfo, NSString};
 use objc2_quartz_core::{CAAction, CAAutoresizingMask, CALayer, CATextLayer};
 
 use crate::{
-    config::{Appearance, Border, Color, Config, Watermark},
+    config::{Appearance, Border, Color, Config},
     mac::{
         ui::{self, Event},
         window::{titlebar, Native, Role},
@@ -72,7 +72,11 @@ impl Decoration {
         let titlebar = border.as_ref().and_then(|_| cover_titlebar(&native.window));
         let titlebar_border =
             titlebar.as_ref().and_then(|view| Some(add_border(&*view.layer()?, &config.border)));
-        let watermark = config.watermark.enabled.then(|| Label::new(&content, &config.watermark));
+        let watermark = config.watermark.enabled.then(|| {
+            // 左边和上边的距离可变，于是始终贴着右下角。
+            let corner = CAAutoresizingMask::LayerMinXMargin | CAAutoresizingMask::LayerMinYMargin;
+            Label::new(&content, config.watermark.opacity, corner)
+        });
         let decoration = Self { content, border, titlebar_border, titlebar, watermark };
         decoration.set_scale(native.window.backingScaleFactor());
         decoration.set_fullscreen(native.window.styleMask().contains(NSWindowStyleMask::FullScreen));
@@ -84,7 +88,10 @@ impl Decoration {
 
     pub fn set_host(&self, host: &str) {
         if let Some(watermark) = &self.watermark {
-            watermark.set_text(host, self.content.bounds().size);
+            let window = self.content.bounds().size;
+            watermark.set_text(host, |label| {
+                CGPoint::new(window.width - label.width - MARGIN, window.height - label.height - MARGIN)
+            });
         }
     }
 
@@ -114,6 +121,48 @@ impl Drop for Decoration {
         if let Some(titlebar) = &self.titlebar {
             titlebar.removeFromSuperview();
         }
+    }
+}
+
+/// 断线期间压暗画面并写上原因，让人知道现在操作没有用。丢弃时消失。
+pub struct DisconnectedNotice {
+    shade: Retained<CALayer>,
+    label: Label,
+}
+
+impl DisconnectedNotice {
+    pub fn new(native: &Native) -> Self {
+        let shade = CALayer::new();
+        disable_animations(&shade);
+        shade.setFrame(native.layer.bounds());
+        shade.setAutoresizingMask(
+            CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
+        );
+        shade.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.35)));
+        native.layer.addSublayer(&shade);
+
+        // 四边的距离都可变，于是始终居中。
+        let centered = CAAutoresizingMask::LayerMinXMargin
+            | CAAutoresizingMask::LayerMaxXMargin
+            | CAAutoresizingMask::LayerMinYMargin
+            | CAAutoresizingMask::LayerMaxYMargin;
+        let label = Label::new(&shade, 0.95, centered);
+        label.text.setContentsScale(native.window.backingScaleFactor());
+        let window = shade.bounds().size;
+        label.set_text("连接已断开，正在重连…", |label| {
+            CGPoint::new((window.width - label.width) / 2.0, (window.height - label.height) / 2.0)
+        });
+        Self { shade, label }
+    }
+
+    pub fn set_scale(&self, scale: CGFloat) {
+        self.label.text.setContentsScale(scale);
+    }
+}
+
+impl Drop for DisconnectedNotice {
+    fn drop(&mut self) {
+        self.shade.removeFromSuperlayer();
     }
 }
 
@@ -183,16 +232,14 @@ struct Label {
 }
 
 impl Label {
-    fn new(parent: &CALayer, config: &Watermark) -> Self {
+    fn new(parent: &CALayer, opacity: f64, autoresizing: CAAutoresizingMask) -> Self {
         let background = CALayer::new();
         let text = CATextLayer::new();
         disable_animations(&background);
         disable_animations(&text);
-        // 左边和上边的距离可变，于是始终贴着右下角。
-        background
-            .setAutoresizingMask(CAAutoresizingMask::LayerMinXMargin | CAAutoresizingMask::LayerMinYMargin);
+        background.setAutoresizingMask(autoresizing);
         background.setBackgroundColor(Some(&CGColor::new_srgb(0.1, 0.1, 0.12, 1.0)));
-        background.setOpacity(config.opacity as f32);
+        background.setOpacity(opacity as f32);
         let font = NSFont::systemFontOfSize_weight(FONT_SIZE, unsafe { NSFontWeightSemibold });
         // NSFont 和 CTFont 可以直接互换，后者是 CFType。
         let font: &CFType = unsafe { &*Retained::as_ptr(&font).cast() };
@@ -204,13 +251,13 @@ impl Label {
         Self { background, text }
     }
 
-    fn set_text(&self, text: &str, window: CGSize) {
+    /// `place` 按标签的大小决定它的位置。
+    fn set_text(&self, text: &str, place: impl FnOnce(CGSize) -> CGPoint) {
         unsafe { self.text.setString(Some(&NSString::from_str(text))) };
         let size = self.text.preferredFrameSize();
         self.text.setFrame(CGRect::new(CGPoint::new(PADDING.width, PADDING.height), size));
         let size = CGSize::new(size.width + PADDING.width * 2.0, size.height + PADDING.height * 2.0);
-        let origin = CGPoint::new(window.width - size.width - MARGIN, window.height - size.height - MARGIN);
-        self.background.setFrame(CGRect::new(origin, size));
+        self.background.setFrame(CGRect::new(place(size), size));
         self.background.setCornerRadius(size.height / 2.0);
     }
 }

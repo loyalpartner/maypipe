@@ -26,7 +26,7 @@ use smithay::{
 
 use crate::{
     mac::{
-        decoration::Decoration,
+        decoration::{Decoration, DisconnectedNotice},
         ui::{self, WaylandView, WindowDelegate},
     },
     wayland::state::App,
@@ -43,6 +43,7 @@ pub struct Native {
     pub view: Retained<WaylandView>,
     pub layer: Retained<CAMetalLayer>,
     pub decoration: Option<Decoration>,
+    pub notice: Option<DisconnectedNotice>,
     _delegate: Retained<WindowDelegate>,
 }
 
@@ -269,6 +270,7 @@ impl App {
         window.makeFirstResponder(Some(&native.view));
         let window = window.clone();
         native.decoration = decoration;
+        native.notice = self.disconnected.then(|| DisconnectedNotice::new(&native));
         self.windows[i].native = Some(native);
         self.update_dock();
         window.makeKeyAndOrderFront(None);
@@ -311,7 +313,7 @@ impl App {
 
         let delegate = WindowDelegate::new(self.mtm, id);
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        Native { window, view, layer, decoration: None, _delegate: delegate }
+        Native { window, view, layer, decoration: None, notice: None, _delegate: delegate }
     }
 
     /// 弹出菜单贴着屏幕边缘时，按客户端允许的方式翻转或平移，保证不出屏。
@@ -336,6 +338,9 @@ impl App {
         let scale = native.window.backingScaleFactor();
         if let Some(decoration) = &native.decoration {
             decoration.set_scale(scale);
+        }
+        if let Some(notice) = &native.notice {
+            notice.set_scale(scale);
         }
         let scale = self.config.display.remote_scale(scale);
         if self.output.current_scale().integer_scale() != scale {

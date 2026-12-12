@@ -38,6 +38,19 @@ const DIR_PREFIX: &str = "display-";
 /// 窗口外观的文件名，在会话目录里；路径用同名的环境变量告诉显示进程。
 pub const APPEARANCE: &str = "MAYPIPE_APPEARANCE";
 
+/// 会话目录里有这个文件，表示和远端断开了，正在重连。
+const DISCONNECTED: &str = "disconnected";
+
+/// 由主进程调用，让所有窗口显示或去掉断线提示。
+pub fn set_disconnected(session_dir: &Path, disconnected: bool) -> io::Result<()> {
+    let path = session_dir.join(DISCONNECTED);
+    if disconnected {
+        fs::write(path, "")
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// 由主进程调用：启动一个显示进程，把客户端连接作为它的 stdin 交过去。
 ///
 /// 显示进程从 `session_dir` 里的一份副本启动，这样它可以给自己改名，见 [`set_app_name`]。
@@ -114,7 +127,7 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     ui::install(display, app);
     std::thread::spawn(exit_with_parent);
     come_forward_on_signal();
-    std::thread::spawn(move || watch_appearance(&appearance));
+    std::thread::spawn(move || watch_session(&appearance));
     // 程序第一次请求窗口时才启动 AppKit，那时才知道应用名称；没有窗口的连接始终不启动。
     while !ui::app_kit_started() {
         wait_readable(fd)?;
@@ -188,9 +201,10 @@ pub fn exit_with_parent() {
     }
 }
 
-/// 主进程换上新的外观文件时通知主线程。文件是改名换上的，所以盯着它所在的目录。
-fn watch_appearance(path: &Path) {
-    let Some(dir) = path.parent().and_then(|dir| fs::File::open(dir).ok()) else { return };
+/// 主进程换上新的外观文件，或标明断线时，通知主线程。都是增减文件，所以盯着会话目录。
+fn watch_session(appearance: &Path) {
+    let Some(session_dir) = appearance.parent() else { return };
+    let Ok(dir) = fs::File::open(session_dir) else { return };
     let mut event = libc::kevent {
         ident: dir.as_raw_fd() as usize,
         filter: libc::EVFILT_VNODE,
@@ -205,9 +219,11 @@ fn watch_appearance(path: &Path) {
     }
     loop {
         // 开始监听之后先读一次，免得漏掉在那之前的改动。
-        if let Some(new) = Appearance::load(path) {
+        if let Some(new) = Appearance::load(appearance) {
             DispatchQueue::main().exec_async(move || ui::post(ui::Event::Appearance(new)));
         }
+        let disconnected = session_dir.join(DISCONNECTED).exists();
+        DispatchQueue::main().exec_async(move || ui::post(ui::Event::Disconnected(disconnected)));
         unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
     }
 }

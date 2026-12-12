@@ -142,14 +142,15 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         }
         None => args::ssh_destination(&args),
     };
-    let connection = web.as_ref().map(websocket::Connection::open).transpose()?;
+    let connection = web.map(websocket::Connection::open).transpose()?;
 
     let socket_path = dir.path().join("wayland-0");
     let listener = UnixListener::bind(&socket_path)?;
 
     let ibus_path = dir.path().join("ibus");
-    let ibus =
-        (web.is_some() || args::runs_x11(&args)).then(|| ibus::Server::start(&ibus_path)).transpose()?;
+    let ibus = (connection.is_some() || args::runs_x11(&args))
+        .then(|| ibus::Server::start(&ibus_path))
+        .transpose()?;
     // 共用连接时，托盘由后台进程负责。
     let tray_dir = shared.as_deref().or(tray.then_some(dir.path()));
     let tray_session = tray_dir.and_then(Path::file_name).map(|name| name.to_string_lossy());
@@ -186,7 +187,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     let appearance = session_dir.join(display::APPEARANCE);
     std::thread::spawn(move || accept_clients(listener, &session_dir, ibus, remote));
 
-    let (finished, outcome) = mpsc::channel();
+    let mut forwarding = None;
     if let Some(connection) = connection {
         let tray_path = dir.path().join("tray");
         if tray {
@@ -200,6 +201,10 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
             tray: tray.then_some(tray_path),
             appearance,
         };
+        let (finished, outcome) = mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<Infallible>();
+        forwarding = Some((stop, outcome));
+        let session_dir = dir.path().to_owned();
         std::thread::spawn(move || {
             // 等 waypipe 准备好，否则远端的第一条连接会扑空。
             for _ in 0..100 {
@@ -208,7 +213,11 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = finished.send(connection.forward(local));
+            let _ = finished.send(connection.forward(local, stopped, |disconnected| {
+                if let Err(err) = display::set_disconnected(&session_dir, disconnected) {
+                    tracing::warn!("没能让窗口显示连接状态: {err}");
+                }
+            }));
             forward_signal(libc::SIGTERM);
         });
     }
@@ -217,9 +226,14 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     CHILD.store(0, Ordering::Relaxed);
     // waypipe 退出后各条连接随之断开，显示进程会自己退出。
     drop(dir);
-    if let Ok(outcome) = outcome.try_recv() {
-        outcome?;
-        std::process::exit(0);
+    if let Some((stop, outcome)) = forwarding {
+        if let Ok(outcome) = outcome.try_recv() {
+            outcome?;
+            std::process::exit(0);
+        }
+        // 是这边先退出的，要告诉远端。
+        drop(stop);
+        let _ = outcome.recv_timeout(Duration::from_secs(2));
     }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }

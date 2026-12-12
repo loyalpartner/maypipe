@@ -47,6 +47,7 @@ pub enum Event {
     AppInfoLoaded,
     HostName(String),
     Appearance(Appearance),
+    Disconnected(bool),
     Tick,
     Quit,
 }
