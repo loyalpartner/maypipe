@@ -1,0 +1,406 @@
+//! AppKit 一侧：应用、窗口、视图。只把系统事件翻译成 [`Event`] 入队，不直接碰协议状态。
+
+use std::{cell::RefCell, collections::VecDeque};
+
+use dispatch2::DispatchQueue;
+use objc2::{
+    define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject, Sel},
+    sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
+use objc2_app_kit::*;
+use objc2_foundation::*;
+use smithay::reexports::wayland_server::{Display, ListeningSocket};
+
+use crate::state::{App, ClientState};
+
+#[derive(Debug)]
+pub enum Event {
+    Motion { win: u64, x: f64, y: f64 },
+    Leave { win: u64 },
+    Button { win: u64, x: f64, y: f64, button: u32, pressed: bool },
+    Scroll { dx: f64, dy: f64, precise: bool, ended: bool },
+    Key { code: u16, pressed: bool, cmd: Option<char> },
+    Flags { code: u16, flags: NSEventModifierFlags },
+    Focus { win: u64, focused: bool },
+    Resized { win: u64 },
+    Close { win: u64 },
+    Occlusion { win: u64 },
+    Scale { win: u64 },
+    Fullscreen { win: u64, on: bool },
+    AppResigned,
+    LayoutChanged,
+    FetchSelection(String),
+    SetPasteboard(String),
+    Tick,
+    Quit,
+}
+
+struct Ctx {
+    display: Display<App>,
+    app: App,
+    listener: ListeningSocket,
+}
+
+thread_local! {
+    static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static LAST_MOUSE_DOWN: RefCell<Option<Retained<NSEvent>>> = const { RefCell::new(None) };
+    static CURSOR: RefCell<Option<Retained<NSCursor>>> = const { RefCell::new(None) };
+}
+
+pub fn install(display: Display<App>, app: App, listener: ListeningSocket) {
+    CTX.with(|c| *c.borrow_mut() = Some(Ctx { display, app, listener }));
+}
+
+/// 事件入队并立刻处理。若正处在协议处理当中（AppKit 会同步回调），就排到这一轮之后。
+pub fn post(event: Event) {
+    QUEUE.with(|q| q.borrow_mut().push_back(event));
+    if !pump() {
+        DispatchQueue::main().exec_async(|| {
+            pump();
+        });
+    }
+}
+
+/// 处理所有待办：新连接、客户端请求、窗口事件。重入时返回 false。
+pub fn pump() -> bool {
+    CTX.with(|ctx| {
+        let Ok(mut guard) = ctx.try_borrow_mut() else { return false };
+        let Some(Ctx { display, app, listener }) = guard.as_mut() else { return true };
+
+        loop {
+            match listener.accept() {
+                Ok(Some(stream)) => {
+                    let state = std::sync::Arc::new(ClientState::default());
+                    if let Err(err) = display.handle().insert_client(stream, state) {
+                        tracing::warn!("接入客户端失败: {err}");
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!("accept 失败: {err}");
+                    break;
+                }
+            }
+        }
+        if let Err(err) = display.dispatch_clients(app) {
+            tracing::warn!("处理客户端请求失败: {err}");
+        }
+        while let Some(event) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
+            app.handle_event(event);
+        }
+        app.maybe_tick();
+        if let Err(err) = display.flush_clients() {
+            tracing::debug!("flush 失败: {err}");
+        }
+        true
+    })
+}
+
+pub fn last_mouse_down() -> Option<Retained<NSEvent>> {
+    LAST_MOUSE_DOWN.with(|e| e.borrow().clone())
+}
+
+pub fn set_cursor(cursor: Retained<NSCursor>) {
+    cursor.set();
+    CURSOR.with(|c| *c.borrow_mut() = Some(cursor));
+}
+
+// ---- 视图 ----
+
+/// 视图和窗口代理都只记自己属于哪个窗口。
+pub struct WindowId {
+    win: u64,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MaypipeView"]
+    #[ivars = WindowId]
+    pub struct WaylandView;
+
+    impl WaylandView {
+        /// Wayland 的原点在左上角。
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool { true }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool { true }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, e: &NSEvent) { self.motion(e) }
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, e: &NSEvent) { self.motion(e) }
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, e: &NSEvent) { self.motion(e) }
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, e: &NSEvent) { self.motion(e) }
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, e: &NSEvent) { self.motion(e) }
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _e: &NSEvent) {
+            NSCursor::arrowCursor().set(); // 否则标题栏上会留着程序的光标
+            post(Event::Leave { win: self.ivars().win });
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            LAST_MOUSE_DOWN.with(|l| *l.borrow_mut() = Some(e.copy()));
+            self.button(e, true)
+        }
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, e: &NSEvent) { self.button(e, false) }
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, e: &NSEvent) { self.button(e, true) }
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, e: &NSEvent) { self.button(e, false) }
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, e: &NSEvent) { self.button(e, true) }
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, e: &NSEvent) { self.button(e, false) }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, e: &NSEvent) {
+            // 只在惯性也结束后才报告停止；手指一离开就报，GTK 会再叠加一层自己的惯性。
+            let done = NSEventPhase::Ended | NSEventPhase::Cancelled;
+            post(Event::Scroll {
+                dx: e.scrollingDeltaX(),
+                dy: e.scrollingDeltaY(),
+                precise: e.hasPreciseScrollingDeltas(),
+                ended: e.momentumPhase().intersects(done),
+            });
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, e: &NSEvent) {
+            // 长按重复由远端程序自己产生。
+            if !e.isARepeat() {
+                self.key(e, true);
+            }
+        }
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, e: &NSEvent) { self.key(e, false) }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, e: &NSEvent) {
+            post(Event::Flags { code: e.keyCode(), flags: e.modifierFlags() });
+        }
+
+        /// 不用系统的 performClose:，它要求关闭按钮可见，对自绘标题栏的窗口无效。
+        #[unsafe(method(closeRemoteWindow:))]
+        fn close_remote_window(&self, _sender: Option<&AnyObject>) {
+            post(Event::Close { win: self.ivars().win });
+        }
+
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, _e: &NSEvent) {
+            CURSOR.with(|c| match &*c.borrow() {
+                Some(cursor) => cursor.set(),
+                None => NSCursor::arrowCursor().set(),
+            });
+        }
+    }
+);
+
+impl WaylandView {
+    pub fn new(mtm: MainThreadMarker, win: u64, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(WindowId { win });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::CursorUpdate
+            | NSTrackingAreaOptions::ActiveInActiveApp
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(&this),
+                None,
+            )
+        };
+        this.addTrackingArea(&area);
+        this
+    }
+
+    fn position(&self, e: &NSEvent) -> NSPoint {
+        self.convertPoint_fromView(e.locationInWindow(), None)
+    }
+
+    fn motion(&self, e: &NSEvent) {
+        let p = self.position(e);
+        post(Event::Motion { win: self.ivars().win, x: p.x, y: p.y });
+    }
+
+    fn button(&self, e: &NSEvent, pressed: bool) {
+        // evdev: BTN_LEFT=0x110, RIGHT=0x111, MIDDLE=0x112, SIDE=0x113 ...
+        let Ok(n) = u32::try_from(e.buttonNumber()) else { return };
+        let p = self.position(e);
+        post(Event::Button { win: self.ivars().win, x: p.x, y: p.y, button: 0x110 + n.min(15), pressed });
+    }
+
+    fn key(&self, e: &NSEvent, pressed: bool) {
+        // 快捷键按字符认，不按键位：Dvorak 的 Cmd+C 和 QWERTY 不在同一个键上。
+        let cmd = e
+            .modifierFlags()
+            .contains(NSEventModifierFlags::Command)
+            .then(|| e.characters().and_then(|s| s.to_string().chars().next()))
+            .flatten();
+        post(Event::Key { code: e.keyCode(), pressed, cmd });
+    }
+}
+
+// ---- 窗口代理 ----
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MaypipeWindowDelegate"]
+    #[ivars = WindowId]
+    pub struct WindowDelegate;
+
+    unsafe impl NSObjectProtocol for WindowDelegate {}
+
+    unsafe impl NSWindowDelegate for WindowDelegate {
+        /// 关不关由远端程序决定（它可能要先弹保存提示）。
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _sender: &NSWindow) -> bool {
+            post(Event::Close { win: self.ivars().win });
+            false
+        }
+        #[unsafe(method(windowDidResize:))]
+        fn did_resize(&self, _n: &NSNotification) {
+            post(Event::Resized { win: self.ivars().win })
+        }
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn did_end_live_resize(&self, _n: &NSNotification) {
+            post(Event::Resized { win: self.ivars().win })
+        }
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn did_become_key(&self, _n: &NSNotification) {
+            post(Event::Focus { win: self.ivars().win, focused: true })
+        }
+        #[unsafe(method(windowDidResignKey:))]
+        fn did_resign_key(&self, _n: &NSNotification) {
+            post(Event::Focus { win: self.ivars().win, focused: false })
+        }
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn did_change_occlusion(&self, _n: &NSNotification) {
+            post(Event::Occlusion { win: self.ivars().win })
+        }
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn did_change_backing(&self, _n: &NSNotification) {
+            post(Event::Scale { win: self.ivars().win })
+        }
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn did_enter_fullscreen(&self, _n: &NSNotification) {
+            post(Event::Fullscreen { win: self.ivars().win, on: true })
+        }
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn did_exit_fullscreen(&self, _n: &NSNotification) {
+            post(Event::Fullscreen { win: self.ivars().win, on: false })
+        }
+    }
+);
+
+impl WindowDelegate {
+    pub fn new(mtm: MainThreadMarker, win: u64) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(WindowId { win });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+// ---- 应用 ----
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MaypipeAppDelegate"]
+    struct AppDelegate;
+
+    impl AppDelegate {
+        #[unsafe(method(keyboardLayoutChanged:))]
+        fn keyboard_layout_changed(&self, _n: &NSNotification) { post(Event::LayoutChanged) }
+    }
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationDidResignActive:))]
+        fn did_resign_active(&self, _n: &NSNotification) { post(Event::AppResigned) }
+
+        /// Cmd+Q：请远端程序关闭窗口，等 waypipe 退出后进程自然结束。
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            post(Event::Quit);
+            NSApplicationTerminateReply::TerminateCancel
+        }
+    }
+);
+
+thread_local! {
+    static DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
+}
+
+pub fn init_app(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    // 有窗口之前不在 Dock 里出现，见 `show_in_dock`。
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate: Retained<AppDelegate> =
+        unsafe { msg_send![super(AppDelegate::alloc(mtm).set_ivars(())), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &delegate,
+            sel!(keyboardLayoutChanged:),
+            Some(NSTextInputContextKeyboardSelectionDidChangeNotification),
+            None,
+        );
+    }
+    DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
+
+    let bar = NSMenu::new(mtm);
+    add_menu(&bar, "maypipe", &[("隐藏", sel!(hide:), "h"), ("退出", sel!(terminate:), "q")]);
+    add_menu(&bar, "窗口", &[("最小化", sel!(miniaturize:), "m"), ("关闭", sel!(closeRemoteWindow:), "w")]);
+    app.setMainMenu(Some(&bar));
+}
+
+/// `items`：标题、动作、Cmd 快捷键。
+fn add_menu(bar: &NSMenu, title: &str, items: &[(&str, Sel, &str)]) {
+    let mtm = bar.mtm();
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+    for (label, action, key) in items {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(label),
+                Some(*action),
+                &NSString::from_str(key),
+            )
+        };
+        menu.addItem(&item);
+    }
+    let holder = NSMenuItem::new(mtm);
+    holder.setSubmenu(Some(&menu));
+    bar.addItem(&holder);
+}
+
+#[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效
+pub fn show_in_dock(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+pub fn run_app(mtm: MainThreadMarker) {
+    NSApplication::sharedApplication(mtm).run();
+}

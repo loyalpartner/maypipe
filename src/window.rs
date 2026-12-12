@@ -1,0 +1,386 @@
+//! surface 与 Mac 窗口的对应：建窗、尺寸同步、弹窗定位。
+
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::CAMetalLayer;
+use smithay::{
+    desktop::utils::{bbox_from_surface_tree, with_surfaces_surface_tree},
+    output::Scale,
+    reexports::{
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
+        wayland_server::protocol::wl_surface::WlSurface,
+    },
+    utils::{Logical, Point, Rectangle, Size, Transform},
+    wayland::{
+        compositor::{send_surface_state, with_states},
+        shell::xdg::{
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData,
+            XdgToplevelSurfaceRoleAttributes,
+        },
+    },
+};
+
+use crate::{
+    state::App,
+    ui::{self, WaylandView, WindowDelegate},
+};
+
+pub enum Role {
+    Toplevel(ToplevelSurface),
+    Popup(PopupSurface),
+}
+
+/// 首次收到画面时才创建的 Mac 侧对象。
+pub struct Native {
+    pub window: Retained<NSWindow>,
+    pub view: Retained<WaylandView>,
+    pub layer: Retained<CAMetalLayer>,
+    _delegate: Retained<WindowDelegate>,
+}
+
+pub struct Win {
+    pub id: u64,
+    pub role: Role,
+    pub native: Option<Native>,
+    /// xdg window geometry：surface 里真正算「窗口」的部分，不含客户端自绘的阴影。
+    pub geo: Rectangle<i32, Logical>,
+    /// 用 Mac 标题栏；false 表示程序自绘标题栏（GTK 一类）。
+    pub ssd: bool,
+    pub grabbed: bool,
+    pub dirty: bool,
+}
+
+impl Win {
+    pub fn surface(&self) -> &WlSurface {
+        match &self.role {
+            Role::Toplevel(t) => t.wl_surface(),
+            Role::Popup(p) => p.wl_surface(),
+        }
+    }
+
+    pub fn toplevel(&self) -> Option<&ToplevelSurface> {
+        match &self.role {
+            Role::Toplevel(t) => Some(t),
+            Role::Popup(_) => None,
+        }
+    }
+
+    pub fn visible(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|n| n.window.occlusionState().contains(NSWindowOcclusionState::Visible))
+    }
+}
+
+impl App {
+    pub fn win(&self, id: u64) -> Option<&Win> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub fn index_of(&self, surface: &WlSurface) -> Option<usize> {
+        self.windows.iter().position(|w| w.surface() == surface)
+    }
+
+    pub fn add(&mut self, role: Role) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.windows.push(Win {
+            id,
+            role,
+            native: None,
+            geo: Rectangle::default(),
+            ssd: false,
+            grabbed: false,
+            dirty: false,
+        });
+    }
+
+    pub fn remove(&mut self, surface: &WlSurface) {
+        let Some(i) = self.index_of(surface) else { return };
+        let win = self.windows.remove(i);
+        if let Some(native) = win.native {
+            close_native(&native);
+        }
+        if self.key_window == Some(win.id) {
+            self.key_window = None;
+        }
+        self.refresh_focus();
+    }
+
+    pub fn native_of(&self, surface: &WlSurface) -> Option<&Native> {
+        self.windows[self.index_of(surface)?].native.as_ref()
+    }
+
+    fn popup_parent(&self, popup: &PopupSurface) -> Option<&Native> {
+        self.native_of(&popup.get_parent_surface()?)
+    }
+
+    /// 提交后让 Mac 窗口跟上：首次有画面时建窗，之后同步尺寸与标题约束。
+    pub fn sync_window(&mut self, i: usize) {
+        let surface = self.windows[i].surface().clone();
+        let (geo, min, max) = with_states(&surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceCachedState>();
+            let c = guard.current();
+            (c.geometry, c.min_size, c.max_size)
+        });
+        let geo = geo
+            .filter(|g| g.size.w > 0 && g.size.h > 0)
+            .unwrap_or_else(|| bbox_from_surface_tree(&surface, (0, 0)));
+        if geo.size.w <= 0 || geo.size.h <= 0 {
+            return;
+        }
+        self.windows[i].geo = geo;
+        self.windows[i].dirty = true;
+
+        if self.windows[i].native.is_none() {
+            match self.windows[i].role {
+                Role::Toplevel(_) => self.map_toplevel(i),
+                Role::Popup(_) => self.map_popup(i),
+            }
+        }
+
+        let win = &self.windows[i];
+        if let (Role::Toplevel(toplevel), Some(native)) = (&win.role, &win.native) {
+            let content = native.view.bounds().size;
+            let differs = content.width as i32 != geo.size.w || content.height as i32 != geo.size.h;
+            let fullscreen = native.window.styleMask().contains(NSWindowStyleMask::FullScreen);
+            // 程序自己选了尺寸（如终端按字符取整）：没有未完成的缩放时，窗口跟随程序。
+            if differs && !fullscreen && !native.view.inLiveResize() && !configure_in_flight(&surface) {
+                toplevel.with_pending_state(|s| s.size = Some(geo.size));
+                resize_keeping_top_left(&native.window, geo.size);
+            }
+            // 协议里 0 表示不限制。
+            let bound = |v: i32, none: f64| if v > 0 { v as f64 } else { none };
+            native.window.setContentMinSize(NSSize::new(bound(min.w, 1.0), bound(min.h, 1.0)));
+            native.window.setContentMaxSize(NSSize::new(bound(max.w, 1e5), bound(max.h, 1e5)));
+        }
+        if let (Role::Popup(popup), Some(native)) = (&win.role, &win.native) {
+            if let Some(parent) = self.popup_parent(popup) {
+                let frame = popup_frame(parent, popup.with_pending_state(|s| s.geometry.loc), geo.size);
+                if native.window.frame() != frame {
+                    native.window.setFrame_display(frame, true);
+                }
+            }
+        }
+
+        let scale = self.output.current_scale().integer_scale();
+        with_surfaces_surface_tree(&surface, |s, states| {
+            self.output.enter(s);
+            send_surface_state(s, states, scale, Transform::Normal);
+        });
+    }
+
+    fn map_toplevel(&mut self, i: usize) {
+        let win = &self.windows[i];
+        let Role::Toplevel(toplevel) = &win.role else { return };
+        let mut style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        if !win.ssd {
+            style |= NSWindowStyleMask::FullSizeContentView;
+        }
+        let native = self.create_native(win.id, win.geo.size, style);
+        let window = &native.window;
+        window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
+        window.setTitle(&NSString::from_str(&title_of(win.surface())));
+        if !win.ssd {
+            hide_titlebar(window);
+        }
+
+        let parent = toplevel.parent().and_then(|p| self.native_of(&p));
+        match parent {
+            Some(parent) => {
+                let (p, s) = (parent.window.frame(), window.frame().size);
+                window.setFrameOrigin(NSPoint::new(
+                    p.origin.x + (p.size.width - s.width) / 2.0,
+                    p.origin.y + (p.size.height - s.height) / 2.0,
+                ));
+            }
+            None => window.center(),
+        }
+        ui::show_in_dock(self.mtm);
+        window.makeFirstResponder(Some(&native.view));
+        window.makeKeyAndOrderFront(None);
+        self.windows[i].native = Some(native);
+    }
+
+    fn map_popup(&mut self, i: usize) {
+        let win = &self.windows[i];
+        let Role::Popup(popup) = &win.role else { return };
+        let Some(parent) = self.popup_parent(popup) else { return };
+        let native = self.create_native(win.id, win.geo.size, NSWindowStyleMask::Borderless);
+        let loc = popup.with_pending_state(|s| s.geometry.loc);
+        native.window.setFrame_display(popup_frame(parent, loc, win.geo.size), false);
+        native.window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        unsafe { parent.window.addChildWindow_ordered(&native.window, NSWindowOrderingMode::Above) };
+        self.windows[i].native = Some(native);
+    }
+
+    fn create_native(&self, id: u64, size: Size<i32, Logical>, style: NSWindowStyleMask) -> Native {
+        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(size.w as f64, size.h as f64));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(self.mtm),
+                rect,
+                style,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        // 透明底，圆角和半透明由程序自己的像素决定。
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(true);
+
+        let view = WaylandView::new(self.mtm, id, rect);
+        let layer = self.renderer.new_layer();
+        view.setLayer(Some(&layer));
+        view.setWantsLayer(true);
+        window.setContentView(Some(&view));
+
+        let delegate = WindowDelegate::new(self.mtm, id);
+        window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        Native { window, view, layer, _delegate: delegate }
+    }
+
+    /// 弹出菜单贴着屏幕边缘时，按客户端允许的方式翻转或平移，保证不出屏。
+    pub fn place_popup(&self, popup: &PopupSurface, positioner: PositionerState) {
+        let mut geometry = positioner.get_geometry();
+        if let Some((native, screen)) = self.popup_parent(popup).and_then(|n| Some((n, n.window.screen()?))) {
+            let r = native.window.convertRectFromScreen(screen.visibleFrame());
+            let r = native.view.convertRect_fromView(r, None);
+            geometry = positioner.get_unconstrained_geometry(Rectangle::new(
+                (r.origin.x as i32, r.origin.y as i32).into(),
+                (r.size.width as i32, r.size.height as i32).into(),
+            ));
+        }
+        popup.with_pending_state(|s| {
+            s.geometry = geometry;
+            s.positioner = positioner;
+        });
+    }
+
+    pub fn scale_changed(&mut self, id: u64) {
+        let Some(native) = self.win(id).and_then(|w| w.native.as_ref()) else { return };
+        let scale = native.window.backingScaleFactor().ceil() as i32;
+        if self.output.current_scale().integer_scale() != scale {
+            self.output.change_current_state(None, None, Some(Scale::Integer(scale)), None);
+            for win in &self.windows {
+                with_surfaces_surface_tree(win.surface(), |s, states| {
+                    send_surface_state(s, states, scale, Transform::Normal);
+                });
+            }
+        }
+        self.mark_dirty(id);
+    }
+
+    pub fn zoom(&mut self, surface: &ToplevelSurface, on: bool) {
+        let native = self.native_of(surface.wl_surface());
+        if let Some(native) = native {
+            if native.window.isZoomed() != on {
+                native.window.zoom(None);
+            }
+        }
+        // 协议要求每个请求都得到一次 configure，即使什么都没变。
+        surface.with_pending_state(|s| {
+            if on && native.is_some() {
+                s.states.set(xdg_toplevel::State::Maximized);
+            } else {
+                s.states.unset(xdg_toplevel::State::Maximized);
+            }
+        });
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    pub fn fullscreen(&mut self, surface: &ToplevelSurface, on: bool) {
+        let native = self.native_of(surface.wl_surface());
+        if let Some(native) = native {
+            if native.window.styleMask().contains(NSWindowStyleMask::FullScreen) != on {
+                native.window.toggleFullScreen(None);
+            }
+        }
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    pub fn set_decoration(&mut self, toplevel: &ToplevelSurface, mode: DecorationMode) {
+        if let Some(i) = self.index_of(toplevel.wl_surface()) {
+            self.windows[i].ssd = mode == DecorationMode::ServerSide;
+        }
+        toplevel.with_pending_state(|s| s.decoration_mode = Some(mode));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+}
+
+/// 读取 toplevel 的属性；弹窗没有这些属性，返回默认值。
+fn toplevel_attr<T: Default>(
+    surface: &WlSurface,
+    read: impl FnOnce(&XdgToplevelSurfaceRoleAttributes) -> T,
+) -> T {
+    with_states(surface, |states| {
+        states.data_map.get::<XdgToplevelSurfaceData>().map(|d| read(&d.lock().unwrap()))
+    })
+    .unwrap_or_default()
+}
+
+pub fn app_id_of(surface: &WlSurface) -> String {
+    toplevel_attr(surface, |a| a.app_id.clone()).unwrap_or_default()
+}
+
+pub fn title_of(surface: &WlSurface) -> String {
+    toplevel_attr(surface, |a| a.title.clone()).unwrap_or_default()
+}
+
+fn configure_in_flight(surface: &WlSurface) -> bool {
+    toplevel_attr(surface, |a| !a.pending_configures().is_empty())
+}
+
+pub fn close_native(native: &Native) {
+    native.window.setDelegate(None);
+    if let Some(parent) = native.window.parentWindow() {
+        parent.removeChildWindow(&native.window);
+    }
+    native.window.orderOut(None);
+    native.window.close();
+}
+
+/// Mac 窗口原点在左下角，直接改高度会让标题栏跳动。
+fn resize_keeping_top_left(window: &NSWindow, size: Size<i32, Logical>) {
+    let old = window.frame();
+    let content = NSRect::new(NSPoint::ZERO, NSSize::new(size.w as f64, size.h as f64));
+    let new = window.frameRectForContentRect(content).size;
+    let top = old.origin.y + old.size.height;
+    window.setFrame_display(NSRect::new(NSPoint::new(old.origin.x, top - new.height), new), true);
+}
+
+/// 程序自绘标题栏时，只借用系统窗口的边框、圆角和缩放。
+fn hide_titlebar(window: &NSWindow) {
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    // 拖动由程序发起（xdg_toplevel.move），否则会和它标题栏里的按钮抢点击。
+    window.setMovable(false);
+    let container = window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .and_then(|b| unsafe { b.superview() })
+        .and_then(|v| unsafe { v.superview() });
+    if let Some(container) = container {
+        container.setHidden(true);
+    }
+}
+
+pub fn popup_frame(parent: &Native, loc: Point<i32, Logical>, size: Size<i32, Logical>) -> NSRect {
+    let r = NSRect::new(NSPoint::new(loc.x as f64, loc.y as f64), NSSize::new(size.w as f64, size.h as f64));
+    parent.window.convertRectToScreen(parent.view.convertRect_toView(r, None))
+}

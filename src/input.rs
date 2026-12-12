@@ -1,0 +1,328 @@
+//! 把 Mac 的输入和窗口事件转成 Wayland 事件。
+
+use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+use smithay::{
+    backend::input::{Axis, AxisSource, ButtonState, KeyState},
+    desktop::{utils::under_from_surface_tree, WindowSurfaceType},
+    input::{
+        keyboard::FilterResult,
+        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+    },
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState, wayland_server::Resource,
+    },
+    utils::{Logical, Point, SERIAL_COUNTER},
+};
+
+use crate::{keymap::*, layout::Layout, state::App, ui::Event, window::app_id_of};
+
+const BTN_LEFT: u32 = 0x110;
+
+impl App {
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Motion { win, x, y } => self.motion(win, x, y),
+            Event::Leave { win } => self.leave(win),
+            Event::Button { win, x, y, button, pressed } => {
+                if pressed {
+                    let client = self.win(win).and_then(|w| w.surface().client()).map(|c| c.id());
+                    if client.is_some() {
+                        self.dismiss_popups(client);
+                    }
+                }
+                self.motion(win, x, y);
+                self.button(button, pressed);
+            }
+            Event::Scroll { dx, dy, precise, ended } => self.scroll(dx, dy, precise, ended),
+            Event::Key { code, pressed, cmd } => self.mac_key(code, pressed, cmd),
+            Event::Flags { code, flags } => self.flags(code, flags),
+            Event::Focus { win, focused } => self.focus(win, focused),
+            Event::Resized { win } => self.resized(win),
+            Event::Close { win } => {
+                if let Some(t) = self.win(win).and_then(|w| w.toplevel()) {
+                    t.send_close();
+                }
+            }
+            Event::Occlusion { win } => self.mark_dirty(win),
+            Event::Scale { win } => self.scale_changed(win),
+            Event::Fullscreen { win, on } => {
+                if let Some(t) = self.win(win).and_then(|w| w.toplevel()) {
+                    t.with_pending_state(|s| {
+                        if on {
+                            s.states.set(XdgState::Fullscreen);
+                        } else {
+                            s.states.unset(XdgState::Fullscreen);
+                        }
+                    });
+                }
+                self.resized(win);
+            }
+            Event::LayoutChanged => self.follow_mac_layout(),
+            Event::AppResigned => self.dismiss_popups(None),
+            Event::FetchSelection(mime) => self.fetch_selection(mime),
+            Event::SetPasteboard(text) => self.store_pasteboard(&text),
+            Event::Tick => self.timer_fired(),
+            Event::Quit => self.quit(),
+        }
+    }
+
+    /// 第一次 Cmd+Q 请程序自行关闭；没有窗口或再按一次，就直接结束连接。
+    fn quit(&mut self) {
+        let toplevels: Vec<_> = self.windows.iter().filter_map(|w| w.toplevel()).collect();
+        if self.quitting || toplevels.is_empty() {
+            crate::terminate_child();
+        }
+        for t in toplevels {
+            t.send_close();
+        }
+        self.quitting = true;
+    }
+
+    // ---- 窗口 ----
+
+    fn resized(&mut self, id: u64) {
+        let Some(i) = self.windows.iter().position(|w| w.id == id) else { return };
+        let win = &self.windows[i];
+        if let (Some(toplevel), Some(native)) = (win.toplevel(), &win.native) {
+            let size = native.view.bounds().size;
+            let size = (size.width.round() as i32, size.height.round() as i32).into();
+            let live = native.view.inLiveResize();
+            let zoomed = !live && native.window.isZoomed();
+            toplevel.with_pending_state(|s| {
+                s.size = Some(size);
+                for (state, on) in [(XdgState::Resizing, live), (XdgState::Maximized, zoomed)] {
+                    if on {
+                        s.states.set(state);
+                    } else {
+                        s.states.unset(state);
+                    }
+                }
+            });
+            toplevel.send_pending_configure();
+            if live {
+                // 缩放途中立刻按新尺寸重画旧画面，边框和内容保持贴合。
+                self.draw(i);
+                return;
+            }
+        }
+        self.mark_dirty(id);
+    }
+
+    fn focus(&mut self, id: u64, focused: bool) {
+        if let Some(t) = self.win(id).and_then(|w| w.toplevel()) {
+            t.with_pending_state(|s| {
+                if focused {
+                    s.states.set(XdgState::Activated);
+                } else {
+                    s.states.unset(XdgState::Activated);
+                }
+            });
+            t.send_pending_configure();
+        }
+        if focused {
+            if self.key_window != Some(id) {
+                self.dismiss_popups(None); // 别的窗口留下的菜单，不能继续占着键盘
+            }
+            self.key_window = Some(id);
+            self.sync_caps_lock(NSEvent::modifierFlags_class());
+            self.offer_pasteboard();
+        } else {
+            self.release_all_keys();
+            if self.key_window == Some(id) {
+                self.key_window = None;
+            }
+        }
+        self.refresh_focus();
+    }
+
+    // ---- 鼠标 ----
+
+    fn motion(&mut self, id: u64, x: f64, y: f64) {
+        let Some(win) = self.win(id) else { return };
+        let location: Point<f64, Logical> = Point::from((x, y)) + win.geo.loc.to_f64();
+        let under = under_from_surface_tree(win.surface(), location, (0, 0), WindowSurfaceType::ALL)
+            .map(|(s, loc)| (s, loc.to_f64()));
+        let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.now_ms() };
+        self.pointer_window = Some(id);
+        let pointer = self.pointer();
+        pointer.motion(self, under, &event);
+        pointer.frame(self);
+    }
+
+    fn leave(&mut self, id: u64) {
+        // 移进菜单时，菜单的进入可能先于原窗口的离开到达。
+        if self.pointer_window != Some(id) {
+            return;
+        }
+        let pointer = self.pointer();
+        // 拖拽中移出窗口仍归原 surface，Smithay 的抓取会处理。
+        if !pointer.is_grabbed() {
+            let location = pointer.current_location();
+            let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.now_ms() };
+            pointer.motion(self, None, &event);
+            pointer.frame(self);
+        }
+    }
+
+    fn button(&mut self, button: u32, pressed: bool) {
+        let pointer = self.pointer();
+        let event = ButtonEvent {
+            serial: SERIAL_COUNTER.next_serial(),
+            time: self.now_ms(),
+            button,
+            state: if pressed { ButtonState::Pressed } else { ButtonState::Released },
+        };
+        pointer.button(self, &event);
+        pointer.frame(self);
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        let pointer = self.pointer();
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now_ms());
+        let location = pointer.current_location();
+        pointer.unset_grab(self, serial, time);
+        pointer.motion(self, None, &MotionEvent { location, serial, time });
+        pointer.frame(self);
+        self.button(BTN_LEFT, false);
+    }
+
+    fn scroll(&mut self, dx: f64, dy: f64, precise: bool, ended: bool) {
+        let pointer = self.pointer();
+        let source = if precise { AxisSource::Finger } else { AxisSource::Wheel };
+        let mut frame = AxisFrame::new(self.now_ms()).source(source);
+        for (axis, delta) in [(Axis::Horizontal, -dx), (Axis::Vertical, -dy)] {
+            if delta != 0.0 {
+                if precise {
+                    frame = frame.value(axis, delta);
+                } else {
+                    // 普通滚轮：一格约等于 15 个逻辑像素、120 个高精度单位。
+                    frame = frame.value(axis, delta * 15.0).v120(axis, (delta * 120.0).round() as i32);
+                }
+            } else if precise && ended {
+                frame = frame.stop(axis);
+            }
+        }
+        pointer.axis(self, frame);
+        pointer.frame(self);
+    }
+
+    // ---- 键盘 ----
+
+    fn key(&mut self, evdev: u32, pressed: bool) {
+        let keyboard = self.keyboard();
+        let code = (evdev + 8).into(); // XKB 键码 = evdev + 8
+                                       // 重复按下或没按过就松开的，都不发。
+        if keyboard.pressed_keys().contains(&code) == pressed {
+            return;
+        }
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let time = self.now_ms();
+        keyboard.input::<(), _>(self, code, state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
+            FilterResult::Forward
+        });
+    }
+
+    /// 让远端使用和 Mac 一样的键盘布局；用户用环境变量指定了布局时不干预。
+    pub fn follow_mac_layout(&mut self) {
+        let Some(layout) = Layout::current() else {
+            tracing::warn!("读取 Mac 键盘布局失败，远端沿用之前的布局");
+            return;
+        };
+        // 切换输入法也会走到这里，但底下的键盘布局通常没变。
+        if self.layout.as_ref().is_some_and(|old| old.keymap == layout.keymap) {
+            return;
+        }
+        let keymap = layout.keymap.clone();
+        self.layout = Some(layout);
+        if std::env::var_os("XKB_DEFAULT_LAYOUT").is_some() {
+            return;
+        }
+        self.release_all_keys();
+        if let Err(err) = self.keyboard().set_keymap_from_string(self, keymap) {
+            tracing::warn!("应用键盘布局失败: {err}");
+        }
+        self.sync_caps_lock(NSEvent::modifierFlags_class());
+    }
+
+    /// `cmd` 是按住 Cmd 时这个键对应的字符。
+    fn mac_key(&mut self, code: u16, pressed: bool, cmd: Option<char>) {
+        let Some(evdev) = to_evdev(code) else { return };
+        if pressed && cmd.is_some_and(|c| self.cmd_shortcut(c)) {
+            return;
+        }
+        self.key(evdev, pressed);
+    }
+
+    /// Cmd+C/V 等按 Mac 习惯转成 Ctrl；终端里 Ctrl+C 是中断，改用 Ctrl+Shift。
+    fn cmd_shortcut(&mut self, c: char) -> bool {
+        let terminal =
+            self.key_window.and_then(|id| self.win(id)).is_some_and(|w| is_terminal(&app_id_of(w.surface())));
+        let allowed = if terminal { "cv" } else { "acvxz" };
+        if !allowed.contains(c) {
+            return false;
+        }
+        let key = self.layout.as_ref().and_then(|l| l.key_for(c)).and_then(to_evdev);
+        let Some(key) = key else { return false };
+        self.key(LEFTMETA, false);
+        self.key(RIGHTMETA, false);
+        self.key(LEFTCTRL, true);
+        if terminal {
+            self.key(LEFTSHIFT, true);
+        }
+        self.key(key, true);
+        self.key(key, false);
+        if terminal {
+            self.key(LEFTSHIFT, false);
+        }
+        self.key(LEFTCTRL, false);
+        true
+    }
+
+    fn flags(&mut self, code: u16, flags: NSEventModifierFlags) {
+        let Some(evdev) = to_evdev(code) else { return };
+        if evdev == CAPSLOCK {
+            self.sync_caps_lock(flags);
+            return;
+        }
+        let Some(mask) = modifier_device_mask(code) else { return };
+        let pressed = flags.0 & mask != 0;
+        if !pressed && (evdev == LEFTMETA || evdev == RIGHTMETA) {
+            // 按住 Cmd 时系统不发其他键的松开事件，这里补上，否则远端会一直重复。
+            self.release_non_modifiers();
+        }
+        self.key(evdev, pressed);
+    }
+
+    /// 以 Mac 的大写锁定状态为准，而不是转发按键：很多人用 Caps Lock 切输入法，那时它并不锁定大写。
+    fn sync_caps_lock(&mut self, flags: NSEventModifierFlags) {
+        let on = flags.contains(NSEventModifierFlags::CapsLock);
+        if self.keyboard().modifier_state().caps_lock != on {
+            self.key(CAPSLOCK, true);
+            self.key(CAPSLOCK, false);
+        }
+    }
+
+    fn release_non_modifiers(&mut self) {
+        let keyboard = self.keyboard();
+        for code in keyboard.pressed_keys() {
+            let evdev = code.raw() - 8;
+            if !is_modifier(evdev) {
+                self.key(evdev, false);
+            }
+        }
+    }
+
+    fn release_all_keys(&mut self) {
+        let keyboard = self.keyboard();
+        for code in keyboard.pressed_keys() {
+            self.key(code.raw() - 8, false);
+        }
+    }
+}
+
+fn is_terminal(app_id: &str) -> bool {
+    let id = app_id.to_lowercase();
+    ["term", "foot", "kitty", "alacritty", "ghostty", "konsole", "kgx", "console", "ptyxis", "tilix"]
+        .iter()
+        .any(|t| id.contains(t))
+}

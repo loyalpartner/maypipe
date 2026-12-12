@@ -1,0 +1,77 @@
+//! 整理命令行参数，弥补 waypipe 与 ssh 的一处差异。
+
+use std::ffi::OsString;
+
+/// 需要带值的 ssh 单字母选项，见 `man ssh`。
+const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/// ssh 允许把选项写在主机后面（`ssh host -p 22`），waypipe 却会把它们当成远端命令，
+/// 结果不分配终端、进不了 shell。这里把它们挪到主机前面。
+pub fn move_ssh_options_before_host(mut args: Vec<OsString>) -> Vec<OsString> {
+    let is_mode = |i: &usize| args[*i] == "ssh" && (*i == 0 || args[*i - 1] != "--ssh-bin");
+    let Some(mode) = (0..args.len()).find(is_mode) else { return args };
+
+    let mut host = mode + 1;
+    while let Some(len) = option_len(&args, host) {
+        host += len;
+    }
+    if host >= args.len() {
+        return args;
+    }
+    let mut end = host + 1;
+    while let Some(len) = option_len(&args, end) {
+        end += len;
+    }
+    args[host..end].rotate_left(1);
+    args
+}
+
+/// `at` 处若是 ssh 选项，返回它连同值一共占几个参数。`--` 表示选项结束，不算选项。
+fn option_len(args: &[OsString], at: usize) -> Option<usize> {
+    let letters = args.get(at)?.to_str()?.strip_prefix('-')?;
+    if letters.is_empty() || letters.starts_with('-') {
+        return None;
+    }
+    // 形如 -p1922、-vp 1922：第一个带值的字母后面若还有内容，那就是它的值。
+    let value_in_next =
+        letters.find(|c| SSH_OPTIONS_WITH_VALUE.contains(c)).is_some_and(|i| i + 1 == letters.len());
+    Some(if value_in_next { 2.min(args.len() - at) } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moved(line: &str) -> String {
+        let args = line.split(' ').map(OsString::from).collect();
+        move_ssh_options_before_host(args).join(" ".as_ref()).into_string().unwrap()
+    }
+
+    #[test]
+    fn options_after_the_host_are_moved() {
+        assert_eq!(moved("ssh u@h -p1922"), "ssh -p1922 u@h");
+        assert_eq!(moved("ssh u@h -p 1922 foot"), "ssh -p 1922 u@h foot");
+        assert_eq!(moved("-c zstd ssh -v u@h -p 22 -C foot -a"), "-c zstd ssh -v -p 22 -C u@h foot -a");
+        assert_eq!(moved("ssh u@h -vp 22"), "ssh -vp 22 u@h");
+    }
+
+    #[test]
+    fn everything_else_is_left_alone() {
+        for line in [
+            "ssh u@h",
+            "ssh -p 22 u@h foot --title x -e y",
+            "ssh u@h foot -p 1",
+            "ssh u@h -- foot -p 1",
+            "ssh -p",
+            "ssh",
+            "--version",
+        ] {
+            assert_eq!(moved(line), line);
+        }
+    }
+
+    #[test]
+    fn ssh_bin_value_is_not_the_mode() {
+        assert_eq!(moved("--ssh-bin ssh ssh u@h -p1"), "--ssh-bin ssh ssh -p1 u@h");
+    }
+}

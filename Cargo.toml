@@ -1,0 +1,25 @@
+[package]
+name = "maypipe"
+version = "0.1.0"
+edition = "2021"
+description = "Run remote Linux Wayland apps as native macOS windows, waypipe-style"
+
+[dependencies]
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-metal = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+dispatch2 = "0.3"
+libc = "0.2"
+tempfile = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
