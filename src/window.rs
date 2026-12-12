@@ -26,7 +26,7 @@ use smithay::{
 
 use crate::{
     state::App,
-    ui::{WaylandView, WindowDelegate},
+    ui::{self, WaylandView, WindowDelegate},
 };
 
 pub enum Role {
@@ -128,7 +128,6 @@ impl App {
             self.key_window = None;
         }
         self.refresh_focus();
-        self.update_dock();
     }
 
     pub fn native_of(&self, surface: &WlSurface) -> Option<&Native> {
@@ -220,6 +219,9 @@ impl App {
 
     /// 窗口出现之前：告诉程序屏幕能放下多大；它若一开始就要求最大化，直接给出尺寸。
     pub fn set_initial_size(&mut self, i: usize) {
+        if !ui::app_kit_started() {
+            self.start_app_kit(i);
+        }
         let Some(visible) = NSScreen::mainScreen(self.mtm).map(|s| s.visibleFrame()) else { return };
         let win = &mut self.windows[i];
         let content = NSWindow::contentRectForFrameRect_styleMask(visible, win.style(), self.mtm).size;
@@ -260,7 +262,7 @@ impl App {
         window.makeFirstResponder(Some(&native.view));
         let window = window.clone();
         self.windows[i].native = Some(native);
-        self.update_dock(); // 先成为 Dock 里的前台应用，窗口才能拿到焦点
+        self.update_dock();
         window.makeKeyAndOrderFront(None);
     }
 
@@ -363,11 +365,11 @@ impl App {
                 s.states.unset(xdg_toplevel::State::Maximized);
             }
         });
-        if self.windows[i].native.is_none() {
-            self.set_initial_size(i);
-        }
-        // 协议要求每个请求都得到一次 configure，即使什么都没变。
+        // 协议要求每个请求都得到一次 configure，即使什么都没变。首次 configure 则要等首次提交。
         if surface.is_initial_configure_sent() {
+            if self.windows[i].native.is_none() {
+                self.set_initial_size(i);
+            }
             surface.send_configure();
         }
     }

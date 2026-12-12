@@ -1,11 +1,15 @@
 //! maypipe：像在 Linux 上用 waypipe 一样，把远程 Wayland 程序显示成原生 Mac 窗口。
 //!
-//! 进程内起一个小 compositor，再把参数交给 waypipe；waypipe 退出，maypipe 跟着退出。
+//! 主进程监听 Wayland 连接并启动 waypipe，waypipe 退出就跟着退出；
+//! 每来一个远端程序，就交给一个单独的显示进程（见 [`display`]）。
 
+mod app_info;
 mod args;
 mod clipboard;
 mod cursor;
+mod display;
 mod dock;
+mod icon;
 mod input;
 mod keymap;
 mod layout;
@@ -16,17 +20,13 @@ mod ui;
 mod window;
 
 use std::{
-    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    convert::Infallible,
+    ffi::OsString,
+    os::unix::{net::UnixListener, process::ExitStatusExt},
+    path::Path,
     process::{Command, ExitCode},
     sync::atomic::{AtomicI32, Ordering},
 };
-
-use dispatch2::DispatchQueue;
-use objc2::MainThreadMarker;
-use smithay::reexports::wayland_server::{Display, ListeningSocket};
-
-use dock::Dock;
-use state::App;
 
 const USAGE: &str = "\
 maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
@@ -58,10 +58,6 @@ extern "C" fn forward_signal(sig: libc::c_int) {
     }
 }
 
-pub fn terminate_child() {
-    forward_signal(libc::SIGTERM);
-}
-
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
@@ -81,7 +77,8 @@ fn main() -> ExitCode {
         + ",smithay::input::keyboard::keymap_file=off";
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
-    match run(args) {
+    let result = if args[0] == display::SUBCOMMAND { display::run(args[1..].to_vec()) } else { run(args) };
+    match result {
         Ok(never) => match never {},
         Err(err) => {
             eprintln!("maypipe: {err}");
@@ -90,20 +87,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<std::ffi::OsString>) -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
+fn run(args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
     let args = args::move_ssh_options_before_host(args);
-    let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
+    let ssh = args::ssh_destination(&args);
 
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir()?;
     let socket_path = dir.path().join("wayland-0");
-    let listener = ListeningSocket::bind_absolute(socket_path.clone())?;
-
-    let mut display: Display<App> = Display::new()?;
-    ui::init_app(mtm);
-    let app = App::new(&display.handle(), mtm, Dock::new(args::ssh_destination(&args)))?;
-
-    let fds = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()];
-    ui::install(display, app, listener);
+    let listener = UnixListener::bind(&socket_path)?;
 
     let waypipe = std::env::var_os("MAYPIPE_WAYPIPE").unwrap_or_else(|| "waypipe".into());
     let mut child = Command::new(&waypipe)
@@ -125,46 +115,27 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<std::convert::Infallible, Box<dy
         unsafe { libc::signal(sig, handler) };
     }
 
-    std::thread::spawn(move || {
-        let code = match child.wait() {
-            Ok(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
-            Err(_) => 1,
-        };
-        CHILD.store(0, Ordering::Relaxed);
-        // 放到主线程退出，避免和正在进行的窗口操作抢跑。
-        DispatchQueue::main().exec_async(move || {
-            drop(dir);
-            std::process::exit(code);
-        });
-    });
+    let session_dir = dir.path().to_owned();
+    std::thread::spawn(move || accept_clients(listener, &session_dir, ssh));
 
-    std::thread::spawn(move || wait_for_clients(fds));
-    ui::run_app(mtm);
-    unreachable!("NSApplication.run 不会返回")
+    let status = child.wait()?;
+    CHILD.store(0, Ordering::Relaxed);
+    // waypipe 退出后各条连接随之断开，显示进程会自己退出。
+    drop(dir);
+    std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
-/// 后台线程只负责等数据；协议状态和窗口全部在主线程上处理。
-fn wait_for_clients(fds: [libc::c_int; 2]) {
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    loop {
-        let mut pfds = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+/// waypipe 为每个远端程序各建一条连接，每条交给一个显示进程。
+fn accept_clients(listener: UnixListener, session_dir: &Path, ssh: Option<Vec<OsString>>) {
+    for stream in listener.incoming() {
+        match stream.and_then(|stream| display::spawn(session_dir, stream, ssh.as_deref())) {
+            Ok((mut display, dir)) => {
+                std::thread::spawn(move || {
+                    let _ = display.wait(); // 回收，避免留下僵尸进程
+                    drop(dir);
+                });
             }
-            tracing::error!("poll 失败: {err}");
-            return;
-        }
-        let done = done_tx.clone();
-        DispatchQueue::main().exec_async(move || {
-            ui::pump();
-            let _ = done.send(());
-        });
-        // 等主线程读完再 poll，否则同一批数据会反复唤醒。
-        if done_rx.recv().is_err() {
-            return;
+            Err(err) => tracing::error!("启动显示进程失败: {err}"),
         }
     }
 }

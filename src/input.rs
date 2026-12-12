@@ -61,17 +61,17 @@ impl App {
             Event::AppResigned => self.dismiss_popups(None),
             Event::FetchSelection(mime) => self.fetch_selection(mime),
             Event::SetPasteboard(text) => self.store_pasteboard(&text),
-            Event::IconLoaded { app_id, data } => self.icon_loaded(app_id, &data),
+            Event::AppInfoLoaded => self.app_info_loaded(),
             Event::Tick => self.timer_fired(),
             Event::Quit => self.quit(),
         }
     }
 
-    /// 第一次 Cmd+Q 请程序自行关闭；没有窗口或再按一次，就直接结束连接。
+    /// 第一次 Cmd+Q 请程序自行关闭；没有窗口或再按一次，就直接断开这个程序。
     fn quit(&mut self) {
         let toplevels: Vec<_> = self.windows.iter().filter_map(|w| w.toplevel()).collect();
         if self.quitting || toplevels.is_empty() {
-            crate::terminate_child();
+            std::process::exit(0);
         }
         for t in toplevels {
             t.send_close();

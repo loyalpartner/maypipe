@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <!-- 长成小写 m 的小怪兽：两个拱是头顶，三条腿 -->
+  <defs>
+    <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF9A8B"/>
+      <stop offset="1" stop-color="#FF5E7E"/>
+    </linearGradient>
+  </defs>
+  <path d="M11 82 V40 A20 20 0 0 1 50 31 A20 20 0 0 1 89 40 V82 A7.5 7.5 0 0 1 74 82 V73 A5 5 0 0 0 64 73 V82 A7.5 7.5 0 0 1 57 89 H43 A7.5 7.5 0 0 1 36 82 V73 A5 5 0 0 0 26 73 V82 A7.5 7.5 0 0 1 11 82 Z" fill="#fff" stroke="#fff" stroke-width="13" stroke-linejoin="round"/>
+  <path d="M11 82 V40 A20 20 0 0 1 50 31 A20 20 0 0 1 89 40 V82 A7.5 7.5 0 0 1 74 82 V73 A5 5 0 0 0 64 73 V82 A7.5 7.5 0 0 1 57 89 H43 A7.5 7.5 0 0 1 36 82 V73 A5 5 0 0 0 26 73 V82 A7.5 7.5 0 0 1 11 82 Z" fill="url(#skin)"/>
+  <g fill="#FFD0D0"><circle cx="23" cy="54" r="5"/><circle cx="77" cy="54" r="5"/></g>
+  <g fill="#4A2036"><circle cx="36" cy="46" r="6"/><circle cx="64" cy="46" r="6"/></g>
+  <g fill="#fff"><circle cx="38" cy="44" r="2"/><circle cx="66" cy="44" r="2"/></g>
+  <path d="M45 54 q5 6 10 0" fill="none" stroke="#4A2036" stroke-width="3.5" stroke-linecap="round"/>
+</svg>

@@ -1,5 +1,4 @@
-# 在远端执行：sh -s -- <app_id>，把该程序的图标文件内容写到标准输出。
-# 找不到时没有任何输出。
+# 在远端执行：sh -s -- <app_id>。输出第一行是程序名，其后是图标文件的原始内容；找不到的部分留空。
 id=$1
 dirs="${XDG_DATA_HOME:-$HOME/.local/share}:$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 IFS=:
@@ -9,13 +8,18 @@ for d in $dirs; do
     if [ -f "$d/applications/$id.desktop" ]; then
         desktop=$d/applications/$id.desktop
     else
-        desktop=$(grep -lisx "StartupWMClass=$id" "$d"/applications/*.desktop | head -n 1)
+        desktop=$(grep -lisxF "StartupWMClass=$id" "$d"/applications/*.desktop | head -n 1)
     fi
     [ -n "$desktop" ] && break
 done
 
+name=
 icon=
-[ -n "$desktop" ] && icon=$(sed -n 's/^Icon=//p' "$desktop" | head -n 1)
+if [ -n "$desktop" ]; then
+    name=$(sed -n 's/^Name=//p' "$desktop" | head -n 1)
+    icon=$(sed -n 's/^Icon=//p' "$desktop" | head -n 1)
+fi
+printf '%s\n' "$name"
 icon=${icon:-$id}
 case $icon in
     /*) cat "$icon"; exit ;;

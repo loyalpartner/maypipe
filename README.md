@@ -25,9 +25,11 @@ maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satell
 | 按键 | 作用 |
 |---|---|
 | Cmd+W | 请程序关闭当前窗口 |
-| Cmd+Q | 请程序关闭所有窗口；再按一次强制断开 |
+| Cmd+Q | 请当前程序关闭所有窗口；再按一次强制断开它，不影响其他程序 |
 | Cmd+C / V | 转成 Ctrl+C / V，终端里是 Ctrl+Shift+C / V |
 | Cmd+A / X / Z | 转成 Ctrl+A / X / Z（终端里不转换） |
+
+一条连接里可以同时开多个程序，每个程序在 Dock 和 Cmd+Tab 里都有自己的名称和图标，图标右下角的粉色小「m」表示它来自远端。第一次启动某个程序要先取名称和图标，会慢一两秒，之后缓存 30 天。
 
 键盘布局自动跟随 Mac（Dvorak 等），可用 `XKB_DEFAULT_LAYOUT` 强制指定。排查问题时设置 `MAYPIPE_LOG=debug`。
 
@@ -41,7 +43,8 @@ maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satell
 
 ```
 args.rs       整理 ssh 参数顺序
-main.rs       启动 waypipe、信号、退出清理
+main.rs       主进程：监听连接、启动 waypipe、信号、退出清理
+display.rs    显示进程：每个远端程序一个，连接断开就退出
 state.rs      Smithay 协议回调、画面节奏、键盘焦点
 window.rs     surface 与 NSWindow 的对应、尺寸同步、弹窗定位
 metal.rs      纹理增量上传与合成
@@ -52,8 +55,11 @@ keymap.rs     Mac 键码 → evdev 键码
 layout.rs     Mac 键盘布局 → XKB keymap
 clipboard.rs  文本剪贴板
 cursor.rs     光标
-dock.rs       Dock 图标的显示与获取
-find_icon.sh  在远端查找程序图标的脚本
+dock.rs       在 Dock 里的名称和图标
+app_info.rs   从远端取程序名称和图标，带缓存
+icon.rs       调整图标大小、加角标
+badge.svg     角标：长成「m」的小怪兽
+find_app.sh   在远端查找程序名称和图标的脚本
 ```
 
-协议状态和窗口都只在主线程访问；后台线程只负责等数据。AppKit 回调一律先入队，避免重入。
+显示进程里，协议状态和窗口都只在主线程访问；后台线程只负责等数据。AppKit 回调一律先入队，避免重入。

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSScreen};
+use objc2_app_kit::NSEvent;
+use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID};
 use objc2_foundation::NSString;
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
@@ -62,7 +63,12 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _id: ClientId) {}
     fn disconnected(&self, _id: ClientId, reason: DisconnectReason) {
-        tracing::debug!("客户端断开: {reason:?}");
+        match reason {
+            DisconnectReason::ConnectionClosed => tracing::debug!("客户端断开"),
+            // 窗口会突然消失，得让用户知道原因。
+            DisconnectReason::ProtocolError(err) => tracing::error!("程序违反协议，已断开: {err}"),
+        }
+        std::process::exit(0);
     }
 }
 
@@ -100,10 +106,13 @@ impl App {
         mtm: MainThreadMarker,
         dock: Dock,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let screen = NSScreen::mainScreen(mtm).ok_or("没有可用的显示器")?;
-        let scale = screen.backingScaleFactor();
-        let size = screen.frame().size;
-        let hz = screen.maximumFramesPerSecond().max(30);
+        // 这里不能用 NSScreen 和键盘布局接口：它们会提前以旧文件名登记本进程，见 `start_app_kit`。
+        let screen = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or("没有可用的显示器")?;
+        let screen = Some(&*screen);
+        let pixels = (CGDisplayMode::pixel_width(screen) as i32, CGDisplayMode::pixel_height(screen) as i32);
+        let scale = CGDisplayMode::pixel_width(screen) as f64 / CGDisplayMode::width(screen) as f64;
+        // 有的显示器报告 0，表示没有固定刷新率。
+        let hz = Some(CGDisplayMode::refresh_rate(screen)).filter(|&hz| hz >= 30.0).unwrap_or(60.0);
 
         let output = Output::new(
             "macOS".into(),
@@ -114,10 +123,7 @@ impl App {
                 model: "maypipe".into(),
             },
         );
-        let mode = Mode {
-            size: ((size.width * scale) as i32, (size.height * scale) as i32).into(),
-            refresh: hz as i32 * 1000,
-        };
+        let mode = Mode { size: pixels.into(), refresh: (hz * 1000.0) as i32 };
         output.set_preferred(mode);
         output.change_current_state(
             Some(mode),
@@ -139,7 +145,7 @@ impl App {
         seat.add_pointer();
 
         let now = Instant::now();
-        let mut app = Self {
+        Ok(Self {
             dh: dh.clone(),
             mtm,
             compositor_state: CompositorState::new_v6::<Self>(dh),
@@ -161,12 +167,10 @@ impl App {
             quitting: false,
             start: now,
             last_tick: now,
-            frame_interval: Duration::from_secs_f64(1.0 / hz as f64),
+            frame_interval: Duration::from_secs_f64(1.0 / hz),
             needs_tick: false,
             timer_pending: false,
-        };
-        app.follow_mac_layout();
-        Ok(app)
+        })
     }
 
     pub fn keyboard(&self) -> KeyboardHandle<Self> {
@@ -337,7 +341,6 @@ impl CompositorHandler for App {
             }
         } else if let Some(native) = self.windows[i].native.take() {
             close_native(&native);
-            self.update_dock();
         }
     }
 

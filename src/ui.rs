@@ -11,9 +11,9 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::*;
-use smithay::reexports::wayland_server::{Display, ListeningSocket};
+use smithay::reexports::wayland_server::Display;
 
-use crate::state::{App, ClientState};
+use crate::state::App;
 
 #[derive(Debug)]
 pub enum Event {
@@ -33,7 +33,7 @@ pub enum Event {
     LayoutChanged,
     FetchSelection(String),
     SetPasteboard(String),
-    IconLoaded { app_id: String, data: Vec<u8> },
+    AppInfoLoaded,
     Tick,
     Quit,
 }
@@ -41,7 +41,6 @@ pub enum Event {
 struct Ctx {
     display: Display<App>,
     app: App,
-    listener: ListeningSocket,
 }
 
 thread_local! {
@@ -51,8 +50,8 @@ thread_local! {
     static CURSOR: RefCell<Option<Retained<NSCursor>>> = const { RefCell::new(None) };
 }
 
-pub fn install(display: Display<App>, app: App, listener: ListeningSocket) {
-    CTX.with(|c| *c.borrow_mut() = Some(Ctx { display, app, listener }));
+pub fn install(display: Display<App>, app: App) {
+    CTX.with(|c| *c.borrow_mut() = Some(Ctx { display, app }));
 }
 
 /// 事件入队并立刻处理。若正处在协议处理当中（AppKit 会同步回调），就排到这一轮之后。
@@ -65,27 +64,12 @@ pub fn post(event: Event) {
     }
 }
 
-/// 处理所有待办：新连接、客户端请求、窗口事件。重入时返回 false。
+/// 处理所有待办：客户端请求、窗口事件。重入时返回 false。
 pub fn pump() -> bool {
     CTX.with(|ctx| {
         let Ok(mut guard) = ctx.try_borrow_mut() else { return false };
-        let Some(Ctx { display, app, listener }) = guard.as_mut() else { return true };
+        let Some(Ctx { display, app }) = guard.as_mut() else { return true };
 
-        loop {
-            match listener.accept() {
-                Ok(Some(stream)) => {
-                    let state = std::sync::Arc::new(ClientState::default());
-                    if let Err(err) = display.handle().insert_client(stream, state) {
-                        tracing::warn!("接入客户端失败: {err}");
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::warn!("accept 失败: {err}");
-                    break;
-                }
-            }
-        }
         if let Err(err) = display.dispatch_clients(app) {
             tracing::warn!("处理客户端请求失败: {err}");
         }
@@ -337,7 +321,14 @@ define_class!(
         #[unsafe(method(applicationDidResignActive:))]
         fn did_resign_active(&self, _n: &NSNotification) { post(Event::AppResigned) }
 
-        /// Cmd+Q：请远端程序关闭窗口，等 waypipe 退出后进程自然结束。
+        /// 主循环开始之前请求激活会被忽略，窗口就拿不到焦点。
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _note: &NSNotification) {
+            #[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效
+            NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+        }
+
+        /// Cmd+Q：不直接退出，先请远端程序关闭窗口；它断开连接后进程自然结束。
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             post(Event::Quit);
@@ -350,10 +341,14 @@ thread_local! {
     static DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
 }
 
+pub fn app_kit_started() -> bool {
+    DELEGATE.with(|d| d.borrow().is_some())
+}
+
+/// 启动 AppKit，从这时起出现在 Dock 里。
 pub fn init_app(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
-    // 有窗口之前不在 Dock 里出现，见 `App::update_dock`。
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let delegate: Retained<AppDelegate> =
         unsafe { msg_send![super(AppDelegate::alloc(mtm).set_ivars(())), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
