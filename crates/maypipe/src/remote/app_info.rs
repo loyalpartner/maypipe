@@ -110,7 +110,7 @@ fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
 pub fn ssh_command(ssh: &[OsString]) -> Option<Command> {
     let (host, options) = ssh.split_last()?;
     if host.to_string_lossy().starts_with("https://") {
-        return None; // 不是经 ssh 连的，见 web.rs
+        return None; // 不是经 ssh 连的，见 websocket.rs
     }
     let mut command = Command::new("ssh");
     command

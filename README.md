@@ -101,7 +101,7 @@ config.rs        读取配置文件
 dbus.rs          IBus 和托盘用的 D-Bus 消息收发
 
 remote/          连接远端
-  web.rs         不用 ssh，经 WebSocket 连接远端
+  websocket.rs   不用 ssh，经 WebSocket 连接远端
   shared.rs      多路复用：后台保持共用的 ssh 连接
   app_info.rs    到远端查询程序名称、图标（带缓存）和主机名
 

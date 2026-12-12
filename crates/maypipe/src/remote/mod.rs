@@ -2,4 +2,4 @@
 
 pub mod app_info;
 pub mod shared;
-pub mod web;
+pub mod websocket;

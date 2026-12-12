@@ -27,7 +27,7 @@ use std::{
 };
 
 use input::ibus;
-use remote::{shared, web};
+use remote::{shared, websocket};
 
 const USAGE: &str = "\
 maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
@@ -109,7 +109,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
 
     let daemon = args::take_option(&mut args, &["-d", "--daemon"]);
     let tray = args::take_option(&mut args, &["--tray"]);
-    let web = web::Target::parse(&args)?;
+    let web = websocket::Target::parse(&args)?;
     if web.is_none() {
         args = args::move_ssh_options_before_host(args);
     }
@@ -142,7 +142,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         }
         None => args::ssh_destination(&args),
     };
-    let connection = web.as_ref().map(web::Connection::open).transpose()?;
+    let connection = web.as_ref().map(websocket::Connection::open).transpose()?;
 
     let socket_path = dir.path().join("wayland-0");
     let listener = UnixListener::bind(&socket_path)?;
@@ -194,7 +194,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
             let session_dir = dir.path().to_owned();
             std::thread::spawn(move || tray::accept_buses(listener, &session_dir));
         }
-        let local = web::Local {
+        let local = websocket::Local {
             waypipe: waypipe_socket,
             ibus: ibus_path,
             tray: tray.then_some(tray_path),
