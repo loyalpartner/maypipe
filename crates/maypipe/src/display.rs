@@ -157,7 +157,8 @@ fn come_forward_on_signal() {
         let queue = unsafe { libc::kqueue() };
         while unsafe { libc::kevent(queue, &event, 1, &mut event, 1, std::ptr::null()) } == 1 {
             event.flags = libc::EV_ADD;
-            DispatchQueue::main().exec_async(|| ui::activate(MainThreadMarker::new().expect("在主队列上")));
+            DispatchQueue::main()
+                .exec_async(|| ui::come_forward(MainThreadMarker::new().expect("在主队列上")));
         }
     });
 }

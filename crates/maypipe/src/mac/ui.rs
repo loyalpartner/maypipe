@@ -418,6 +418,16 @@ pub fn activate(mtm: MainThreadMarker) {
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 }
 
+/// 托盘图标被点击：带到最前面，并还原最小化的窗口。
+pub fn come_forward(mtm: MainThreadMarker) {
+    for window in NSApplication::sharedApplication(mtm).windows() {
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+    }
+    activate(mtm);
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
