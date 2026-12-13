@@ -1,5 +1,9 @@
 // waypipe 的传输格式：把一条字节流还原成 Wayland 消息和共享内存，反过来也一样。
 // 远端是原版 waypipe，这里相当于它的 `waypipe client`。
+import { ZSTDDecoder } from "zstddec";
+
+const zstd = new ZSTDDecoder();
+await zstd.init();
 
 const VERSION = 0x11;
 const PROTOCOL = 0, INJECT = 1, OPEN_FILE = 2, EXTEND_FILE = 3, OPEN_DMABUF = 4, FILL = 5, DIFF = 6;
@@ -78,7 +82,7 @@ export class Waypipe {
   greet(header: number) {
     this.connected = true;
     const version = (((header >> 16) & 0xff) << 4) | ((header >> 3) & 0xf);
-    if (((header >> 8) & 7) !== 2) throw new Error("远端的 waypipe 没有用 lz4");
+    if (((header >> 8) & 7) !== 3) throw new Error("远端的 waypipe 没有用 zstd");
     this.needsAck = version <= 0x10;
     if (!this.needsAck) this.post(VERSION_REPLY, words(Math.min(version, VERSION)));
   }
@@ -111,7 +115,7 @@ export class Waypipe {
       }
       case FILL: {
         const file = this.files.get(word(1));
-        if (file) decompress(message.subarray(16), file.bytes.subarray(word(2), word(3)));
+        if (file) file.bytes.set(decompress(message.subarray(16), word(3) - word(2)), word(2));
         break;
       }
       case DIFF: {
@@ -159,7 +163,7 @@ export class Waypipe {
         return id;
       }
       this.post(OPEN_FILE, words(id, content.length));
-      this.post(FILL, words(id, 0, content.length), storedBlock(content));
+      this.post(FILL, words(id, 0, content.length), stored(content));
       return id;
     });
     if (ids.length) this.post(INJECT, words(...ids));
@@ -197,14 +201,10 @@ function words(...values: number[]) {
   return new Uint8Array(new Int32Array(values).buffer);
 }
 
-let scratch = new Uint8Array(1 << 20);
-
 /** 差异由若干段组成，每段是起止位置（以 4 字节为单位）加新内容；最后是文件末尾不足一块的部分。 */
 function applyDiff(compressed: Uint8Array, target: Uint8Array, length: number, trailing: number) {
-  if (scratch.length < length + trailing) scratch = new Uint8Array((length + trailing) * 2);
-  const diff = scratch.subarray(0, length + trailing);
-  decompress(compressed, diff);
-  const view = new DataView(diff.buffer);
+  const diff = decompress(compressed, length + trailing);
+  const view = new DataView(diff.buffer, diff.byteOffset);
   for (let at = 0; at < length; ) {
     const from = view.getUint32(at, true) * 4;
     const size = view.getUint32(at + 4, true) * 4 - from;
@@ -215,54 +215,29 @@ function applyDiff(compressed: Uint8Array, target: Uint8Array, length: number, t
   if (trailing) target.set(diff.subarray(length), target.length - trailing);
 }
 
-/** 解压一个 LZ4 块，正好填满 `target`。 */
-export function decompress(source: Uint8Array, target: Uint8Array) {
-  let from = 0, to = 0;
-  while (from < source.length) {
-    const token = source[from++];
-    let literals = token >> 4;
-    if (literals === 15) {
-      let more;
-      do literals += more = source[from++]; while (more === 255);
-    }
-    if (literals > 32) target.set(source.subarray(from, from + literals), to);
-    else for (let i = 0; i < literals; i++) target[to + i] = source[from + i];
-    from += literals;
-    to += literals;
-    if (from >= source.length) break;
-
-    const offset = source[from] | (source[from + 1] << 8);
-    from += 2;
-    let length = (token & 15) + 4;
-    if (length === 19) {
-      let more;
-      do length += more = source[from++]; while (more === 255);
-    }
-    const end = to + length;
-    if (length <= 16) {
-      for (; to < end; to++) target[to] = target[to - offset];
-      continue;
-    }
-    // 来源和目标可以重叠，表示重复前面的内容；每次复制已有的部分，长度逐次翻倍。
-    const start = to - offset;
-    while (to < end) {
-      const size = Math.min(to - start, end - to);
-      target.copyWithin(to, start, start + size);
-      to += size;
-    }
-  }
-  if (to !== target.length) throw new Error(`解压出 ${to} 字节，应为 ${target.length}`);
+export function decompress(source: Uint8Array, length: number) {
+  const content = zstd.decode(source, length);
+  if (content.length !== length) throw new Error(`解压出 ${content.length} 字节，应为 ${length}`);
+  return content;
 }
 
-/** 不压缩，只包装成 LZ4 块。 */
-export function storedBlock(content: Uint8Array) {
-  if (content.length < 15) return Uint8Array.of(content.length << 4, ...content);
-  const rest = content.length - 15;
-  const extra = Math.floor(rest / 255);
-  const block = new Uint8Array(2 + extra + content.length);
-  block[0] = 0xf0;
-  block.fill(255, 1, 1 + extra);
-  block[1 + extra] = rest % 255;
-  block.set(content, 2 + extra);
-  return block;
+const BLOCK = 1 << 17;
+
+/** 不压缩，只包装成 zstd 的格式（RFC 8878）：文件头、内容长度，再是若干原样的块。 */
+export function stored(content: Uint8Array) {
+  const blocks = Math.max(1, Math.ceil(content.length / BLOCK));
+  const frame = new Uint8Array(9 + blocks * 3 + content.length);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, 0xfd2fb528, true);
+  frame[4] = 0xa0; // 只有一段，长度占 4 字节
+  view.setUint32(5, content.length, true);
+  for (let i = 0, to = 9; i < blocks; i++) {
+    const block = content.subarray(i * BLOCK, (i + 1) * BLOCK);
+    const last = i === blocks - 1 ? 1 : 0;
+    const header = (block.length << 3) | last;
+    frame.set([header, header >> 8, header >> 16], to);
+    frame.set(block, to + 3);
+    to += 3 + block.length;
+  }
+  return frame;
 }

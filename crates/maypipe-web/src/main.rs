@@ -237,7 +237,7 @@ impl Source {
     }
 
     fn command(&self, local: &Path) -> Command {
-        let mut waypipe = vec!["waypipe", "--compress", "lz4"];
+        let mut waypipe = vec!["waypipe", "--compress", "zstd=3"];
         if !self.gpu {
             waypipe.push("--no-gpu");
         }
