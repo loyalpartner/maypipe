@@ -126,6 +126,7 @@ mac/             窗口、绘制和 Dock
   dock.rs        在 Dock 里的名称和图标
   icon.rs        调整图标大小、加角标
   cursor.rs      光标
+  drag_icon.rs   在远端程序里拖东西时，跟着鼠标的图标
 
 input/           输入和剪贴板
   mod.rs         事件 → Wayland 输入

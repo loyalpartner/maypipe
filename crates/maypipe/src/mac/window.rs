@@ -1,6 +1,6 @@
 //! surface 与 Mac 窗口的对应：建窗、尺寸同步、弹窗定位。
 
-use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadOnly};
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CAMetalLayer;
@@ -167,11 +167,7 @@ impl App {
             }
         }
 
-        let scale = self.output.current_scale().integer_scale();
-        with_surfaces_surface_tree(&surface, |s, states| {
-            self.output.enter(s);
-            send_surface_state(s, states, scale, Transform::Normal);
-        });
+        self.send_scale(&surface);
 
         if is_toplevel {
             self.fit_toplevel(i);
@@ -290,19 +286,7 @@ impl App {
 
     fn create_native(&self, id: u64, size: Size<i32, Logical>, style: NSWindowStyleMask) -> Native {
         let rect = NSRect::new(NSPoint::ZERO, NSSize::new(size.w as f64, size.h as f64));
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(self.mtm),
-                rect,
-                style,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
-        unsafe { window.setReleasedWhenClosed(false) };
-        // 透明底，圆角和半透明由程序自己的像素决定。
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        let window = transparent_window(self.mtm, rect, style);
         window.setHasShadow(true);
 
         let view = WaylandView::new(self.mtm, id, rect);
@@ -333,6 +317,15 @@ impl App {
         });
     }
 
+    /// 告诉程序它显示在哪块屏幕上、该按几倍清晰度画。
+    pub fn send_scale(&self, surface: &WlSurface) {
+        let scale = self.output.current_scale().integer_scale();
+        with_surfaces_surface_tree(surface, |surface, states| {
+            self.output.enter(surface);
+            send_surface_state(surface, states, scale, Transform::Normal);
+        });
+    }
+
     pub fn scale_changed(&mut self, id: u64) {
         let Some(native) = self.win(id).and_then(|w| w.native.as_ref()) else { return };
         let scale = native.window.backingScaleFactor();
@@ -346,9 +339,7 @@ impl App {
         if self.output.current_scale().integer_scale() != scale {
             self.output.change_current_state(None, None, Some(Scale::Integer(scale)), None);
             for win in &self.windows {
-                with_surfaces_surface_tree(win.surface(), |s, states| {
-                    send_surface_state(s, states, scale, Transform::Normal);
-                });
+                self.send_scale(win.surface());
             }
         }
         self.mark_dirty(id);
@@ -446,6 +437,27 @@ pub fn title_of(surface: &WlSurface) -> String {
 
 fn configure_in_flight(surface: &WlSurface) -> bool {
     toplevel_attr(surface, |a| !a.pending_configures().is_empty())
+}
+
+/// 透明底，圆角和半透明由程序自己的像素决定。
+pub fn transparent_window(
+    mtm: MainThreadMarker,
+    rect: NSRect,
+    style: NSWindowStyleMask,
+) -> Retained<NSWindow> {
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window
 }
 
 pub fn close_native(native: &Native) {

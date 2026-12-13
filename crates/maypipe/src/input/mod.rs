@@ -232,6 +232,7 @@ impl App {
         let pointer = self.pointer();
         pointer.motion(self, under, &event);
         pointer.frame(self);
+        self.move_drag_icon();
     }
 
     fn leave(&mut self, id: u64) {

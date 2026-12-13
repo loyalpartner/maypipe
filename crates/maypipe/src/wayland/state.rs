@@ -56,6 +56,7 @@ use crate::{
     input::{layout::Layout, text_input::TextInputs},
     mac::{
         dock::Dock,
+        drag_icon::DragIcon,
         metal::{Frame, Renderer},
         ui::{self, Event},
         window::{close_native, popup_frame, title_of, Role, Win},
@@ -98,6 +99,7 @@ pub struct App {
     /// 远端以为还按着的鼠标键。
     pub pressed_buttons: Vec<u32>,
     pub cursor: CursorImageStatus,
+    pub drag_icon: Option<DragIcon>,
     pub pasteboard_seen: isize,
     /// 最后一次由我们写入时的版本
     pub pasteboard_written: isize,
@@ -184,6 +186,7 @@ impl App {
             pointer_window: None,
             pressed_buttons: Vec::new(),
             cursor: CursorImageStatus::default_named(),
+            drag_icon: None,
             pasteboard_seen: -1,
             pasteboard_written: -1,
             remote_copies: 0,
@@ -266,6 +269,9 @@ impl App {
         if let CursorImageStatus::Surface(s) = &self.cursor {
             send_frames_surface_tree(s, &output, time, None, |_, _| Some(output.clone()));
         }
+        if let Some(icon) = &self.drag_icon {
+            send_frames_surface_tree(&icon.surface, &output, time, None, |_, _| Some(output.clone()));
+        }
         if let Err(err) = self.dh.flush_clients() {
             tracing::warn!("发送画面回执失败: {err}");
         }
@@ -274,6 +280,7 @@ impl App {
                 self.draw(i, false);
             }
         }
+        self.draw_drag_icon();
     }
 
     /// `with_resize`：窗口尺寸刚变，画面要和新边框在同一帧上屏。
@@ -353,6 +360,10 @@ impl CompositorHandler for App {
             self.apply_cursor();
             return;
         }
+        if let Some(icon) = self.drag_icon.as_mut().filter(|icon| icon.surface == root) {
+            icon.committed();
+            return;
+        }
         let Some(i) = self.index_of(&root) else { return };
 
         match &self.windows[i].role {
@@ -384,6 +395,7 @@ impl CompositorHandler for App {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.renderer.forget(&surface.id());
+        self.drag_icon.take_if(|icon| icon.surface == *surface);
         if matches!(&self.cursor, CursorImageStatus::Surface(s) if s == surface) {
             self.cursor = CursorImageStatus::default_named();
             self.apply_cursor();

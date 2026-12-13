@@ -21,8 +21,8 @@ use smithay::{
     input::Seat,
     wayland::selection::{
         data_device::{
-            request_data_device_client_selection, set_data_device_selection, ClientDndGrabHandler,
-            DataDeviceHandler, DataDeviceState,
+            request_data_device_client_selection, set_data_device_selection, DataDeviceHandler,
+            DataDeviceState,
         },
         SelectionHandler, SelectionSource, SelectionTarget,
     },
@@ -242,8 +242,6 @@ impl DataDeviceHandler for App {
         &self.data_device_state
     }
 }
-
-impl ClientDndGrabHandler for App {}
 
 delegate_data_device!(App);
 
