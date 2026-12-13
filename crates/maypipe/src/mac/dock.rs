@@ -43,17 +43,33 @@ impl Dock {
     }
 
     /// 在后台取名称和图标，结果进 `loaded`，并用事件通知主线程。
+    ///
+    /// 有缓存就先用，同时再取一次新的：远端可能换了图标主题，或者更新了程序。
     fn request(&mut self, app_id: &str) {
         self.icons.insert(app_id.to_owned(), None);
         let (app_id, ssh, tx) = (app_id.to_owned(), self.remote.clone(), self.loaded.0.clone());
+        let ssh = ssh.unwrap_or_default();
         std::thread::spawn(move || {
-            let info = ssh.map(|ssh| app_info::load(&ssh, &app_id)).unwrap_or_default();
-            let _ = tx.send((app_id, info));
-            DispatchQueue::main().exec_async(|| ui::post(Event::AppInfoLoaded));
+            let send = |info| {
+                let _ = tx.send((app_id.clone(), info));
+                DispatchQueue::main().exec_async(|| ui::post(Event::AppInfoLoaded));
+            };
+            let cached = app_info::cached(&ssh, &app_id);
+            if let Some(info) = cached.clone() {
+                send(info);
+            }
+            match app_info::fetch(&ssh, &app_id) {
+                Some(fresh) if cached.as_ref() != Some(&fresh) => send(fresh),
+                None if cached.is_none() => send(AppInfo::default()),
+                _ => {}
+            }
         });
     }
 
     fn store_icon(&mut self, app_id: String, info: &AppInfo) {
+        if self.shown.as_ref() == Some(&app_id) {
+            self.shown = None; // 换成新的
+        }
         self.icons.insert(app_id, icon::with_badge(&info.icon).or_else(icon::mascot));
     }
 }

@@ -6,14 +6,12 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
 };
 
 const FIND_APP: &str = include_str!("find_app.sh");
-const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// 没找到的部分为空。
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppInfo {
     pub name: String,
     pub icon: Vec<u8>,
@@ -28,24 +26,26 @@ impl AppInfo {
     }
 }
 
-/// 先查本地缓存，没有再去远端取。会阻塞，在后台线程调用。
-pub fn load(ssh: &[OsString], app_id: &str) -> AppInfo {
-    let cache = cache_path(ssh, app_id);
-    if let Some(data) = cache.as_deref().and_then(read_fresh) {
-        return AppInfo::parse(&data);
-    }
-    // 脚本只要跑成了，至少会输出一个换行；远端没有这个程序的信息也要缓存，免得每次启动都重查。
-    let Some(data) = run_script(ssh, FIND_APP, app_id).filter(|data| !data.is_empty()) else {
-        tracing::debug!("连接远端查询 {app_id} 失败");
-        return AppInfo::default();
-    };
-    if let Some(Err(err)) = cache.map(|path| save(&path, &data)) {
-        tracing::debug!("缓存 {app_id} 失败: {err}");
-    }
-    AppInfo::parse(&data)
+/// 上次取到的，用来立刻显示，之后还要用 [`fetch`] 更新。
+pub fn cached(ssh: &[OsString], app_id: &str) -> Option<AppInfo> {
+    let data = fs::read(cache_path(ssh, app_id)?).ok()?;
+    Some(AppInfo::parse(&data))
 }
 
-/// 存下远端主动发来的信息，之后 [`load`] 直接用。
+/// 到远端去取，并存下来。会阻塞，在后台线程调用。
+pub fn fetch(ssh: &[OsString], app_id: &str) -> Option<AppInfo> {
+    // 脚本只要跑成了，至少会输出一个换行。
+    let Some(data) = run_script(ssh, FIND_APP, app_id).filter(|data| !data.is_empty()) else {
+        tracing::debug!("连接远端查询 {app_id} 失败");
+        return None;
+    };
+    if let Some(Err(err)) = cache_path(ssh, app_id).map(|path| save(&path, &data)) {
+        tracing::debug!("缓存 {app_id} 失败: {err}");
+    }
+    Some(AppInfo::parse(&data))
+}
+
+/// 存下远端主动发来的信息，之后 [`cached`] 直接用。
 pub fn store(address: &OsStr, app_id: &str, data: &[u8]) {
     let Some(path) = cache_path(&[address.to_owned()], app_id) else { return };
     if let Err(err) = save(&path, data) {
@@ -66,11 +66,6 @@ fn last_line(output: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(output);
     let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
     Some(line.to_owned())
-}
-
-fn read_fresh(path: &Path) -> Option<Vec<u8>> {
-    let age = fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?;
-    (age < CACHE_LIFETIME).then(|| fs::read(path).ok())?
 }
 
 /// 先写临时文件再改名，别的进程不会读到写了一半的内容。
@@ -103,7 +98,9 @@ fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
     child.stdin.take()?.write_all(script.as_bytes()).ok()?;
-    Some(child.wait_with_output().ok()?.stdout)
+    let output = child.wait_with_output().ok()?;
+    // 255 是 ssh 自己出错，比如中途断线，输出不完整。
+    (output.status.code() != Some(255)).then_some(output.stdout)
 }
 
 /// 另开一条 ssh 连接，后面接着加要执行的命令。需要输密码的主机会直接失败，不打扰用户。
@@ -115,6 +112,7 @@ pub fn ssh_command(ssh: &[OsString]) -> Option<Command> {
     let mut command = Command::new("ssh");
     command
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"])
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]) // 断网时不要一直等
         .args(options)
         .arg("-T") // 放在用户选项之后，盖过可能有的 -t；分配了终端会弄坏二进制输出
         .arg(host);
