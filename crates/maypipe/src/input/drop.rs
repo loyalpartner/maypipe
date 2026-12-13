@@ -16,14 +16,12 @@ use crate::{
     input::{
         clipboard::{write_to_fd, URI_LIST},
         notices::post_after,
+        BTN_LEFT,
     },
     mac::ui::Event,
     remote::files::uri_list,
     wayland::state::App,
 };
-
-/// evdev 的编号
-const BTN_LEFT: u32 = 0x110;
 
 /// 隔这么久动一下鼠标：程序在鼠标移动时才决定接不接受。
 const STEP: Duration = Duration::from_millis(50);

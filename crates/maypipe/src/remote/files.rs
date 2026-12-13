@@ -265,7 +265,7 @@ fn new_download_dir(keep_days: u32) -> io::Result<tempfile::TempDir> {
 }
 
 /// 路径由远端决定，只取文件名，也不留控制字符。
-fn safe_name(path: &str) -> String {
+pub fn safe_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or_default().replace(char::is_control, "_");
     match name.as_str() {
         "" | "." | ".." => "未命名".into(),

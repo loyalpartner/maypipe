@@ -28,6 +28,7 @@ use crate::{
         notices::{post_after, Notices, ASKING},
     },
     mac::{
+        drag_out::Outgoing,
         notice::Buttons,
         ui::{self, Event},
     },
@@ -58,15 +59,15 @@ pub enum Message {
         id: u32,
         result: Result<Vec<String>, String>,
     },
-    /// 远端程序复制了这些文件
+    /// 要取的远端文件都有多大
     Offered {
         result: Result<Vec<RemoteFile>, String>,
-        version: Version,
+        to: Destination,
     },
     Downloaded {
         id: u32,
         result: Result<Vec<PathBuf>, String>,
-        version: Version,
+        to: Destination,
     },
 }
 
@@ -87,6 +88,8 @@ pub struct Files {
     pub offered: Option<Vec<String>>,
     /// 等程序读到新内容后，替用户在这个窗口里粘贴
     pub paste_into: Option<u64>,
+    /// 拖到 Mac 上的
+    pub outgoing: Vec<Outgoing>,
     /// 对剪贴板的这个版本提示过怎么粘贴
     hinted: Option<isize>,
 }
@@ -149,7 +152,16 @@ struct Request {
 #[derive(Clone)]
 enum Transfer {
     Upload(Request),
-    Download { files: Vec<RemoteFile>, version: Version },
+    Download { files: Vec<RemoteFile>, to: Destination },
+}
+
+/// 从远端取来的文件给谁
+#[derive(Debug, Clone, Copy)]
+pub enum Destination {
+    /// 远端程序复制的。剪贴板换到别的版本就不用取了
+    Clipboard(Version),
+    /// 拖到 Mac 上的，值是 [`Outgoing`] 的编号
+    Drag(u32),
 }
 
 /// 文件要放到哪里
@@ -183,8 +195,8 @@ enum Stage {
     /// 等用户确认
     Asking,
     Running {
-        /// 问过用户的就是大文件
-        asked: bool,
+        /// 大文件在 Dock 图标上也显示进度
+        large: bool,
         done: u64,
         /// 用户取消了，后台线程看到就停下
         cancelled: Arc<AtomicBool>,
@@ -341,8 +353,14 @@ impl App {
     fn ask_or_start(&mut self, transfer: Transfer, total: ByteSize) {
         if total > MAX_SIZE {
             self.tell(&format!("{}有 {total}，超过 {MAX_SIZE}，不能传", transfer.name()));
-        } else if total <= self.config.clipboard.auto_transfer_limit {
-            self.start(transfer, total, false);
+            self.give_up(&transfer);
+            return;
+        }
+        let large = total > self.config.clipboard.auto_transfer_limit;
+        // 拖到访达的不问：松手就是要，而且用户正看着访达，看不到这里的提示。
+        let dragged = matches!(transfer, Transfer::Download { to: Destination::Drag(_), .. });
+        if !large || dragged {
+            self.start(transfer, total, large);
         } else {
             let id = self.files.notices.next_id();
             self.files.current = Some(Job { id, transfer, total, stage: Stage::Asking });
@@ -352,12 +370,12 @@ impl App {
         }
     }
 
-    fn start(&mut self, transfer: Transfer, total: ByteSize, asked: bool) {
+    fn start(&mut self, transfer: Transfer, total: ByteSize, large: bool) {
         let Some(remote) = self.files.remote.clone() else { return };
         let keep_days = self.config.clipboard.keep_days;
         let id = self.files.notices.next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let stage = Stage::Running { asked, done: 0, cancelled: cancelled.clone() };
+        let stage = Stage::Running { large, done: 0, cancelled: cancelled.clone() };
         self.files.current = Some(Job { id, transfer: transfer.clone(), total, stage });
         self.show_job();
 
@@ -378,15 +396,15 @@ impl App {
                 Transfer::Upload(Request { local, .. }) => {
                     Message::Uploaded { id, result: remote.upload(&local.files, keep_days, progress) }
                 }
-                Transfer::Download { files, version } => {
-                    Message::Downloaded { id, result: remote.download(&files, keep_days, progress), version }
+                Transfer::Download { files, to } => {
+                    Message::Downloaded { id, result: remote.download(&files, keep_days, progress), to }
                 }
             })
         });
     }
 
-    /// 远端程序复制了文件，问清楚大小。
-    pub fn remote_files_copied(&mut self, paths: Vec<String>, version: Version) {
+    /// 把远端的文件取过来。先问清楚大小。
+    pub fn fetch_remote_files(&mut self, paths: Vec<String>, to: Destination) {
         let Some(remote) = self.files.remote.clone() else { return };
         std::thread::spawn(move || {
             let result = remote.sizes(&paths).and_then(|sizes| {
@@ -394,9 +412,9 @@ impl App {
                 files
                     .map(|(path, size)| Some(RemoteFile { path, size: size? }))
                     .collect::<Option<_>>()
-                    .ok_or_else(|| "还不能复制文件夹，可以先压缩再复制".into())
+                    .ok_or_else(|| "还不能取文件夹，可以先压缩".into())
             });
-            send(Message::Offered { result, version });
+            send(Message::Offered { result, to });
         });
     }
 
@@ -427,26 +445,33 @@ impl App {
                 }
                 self.next_job();
             }
-            Message::Offered { version, .. } if version != self.clipboard_version() => {}
+            Message::Offered { to, .. } if !self.is_wanted(to) => {}
             Message::Offered { .. } if self.files.current.is_some() => {
                 post_after(RETRY, Event::Files(message))
             }
-            Message::Offered { result: Ok(files), version } => {
+            Message::Offered { result: Ok(files), to } => {
                 let total = files.iter().fold(0, |total: u64, file| total.saturating_add(file.size));
-                self.ask_or_start(Transfer::Download { files, version }, ByteSize(total));
+                self.ask_or_start(Transfer::Download { files, to }, ByteSize(total));
             }
-            Message::Offered { result: Err(err), .. } => self.tell(&format!("取不到复制的文件: {err}")),
-            Message::Downloaded { id, result, version } => {
+            Message::Offered { result: Err(err), to } => {
+                self.tell(&format!("取不到文件: {err}"));
+                self.give_up(&Transfer::Download { files: Vec::new(), to });
+            }
+            Message::Downloaded { id, result, to } => {
                 let Some(job) = self.finish_job(id) else { return };
-                match result {
-                    Ok(_) if version != self.clipboard_version() => {
+                match (result, to) {
+                    (Ok(_), _) if !self.is_wanted(to) => {
                         self.tell("文件已取回，但剪贴板已经换了内容，请重新复制")
                     }
-                    Ok(files) => {
+                    (Ok(files), Destination::Clipboard(version)) => {
                         self.store_pasteboard(Content::Files(files), version);
                         self.tell_ready(&format!("{}已取回，可以在 Mac 上粘贴了", job.transfer.name()));
                     }
-                    Err(err) => self.tell(&format!("取回文件失败: {err}")),
+                    (Ok(files), Destination::Drag(id)) => self.dragged_files_fetched(id, Some(files)),
+                    (Err(err), _) => {
+                        self.tell(&format!("取回文件失败: {err}"));
+                        self.give_up(&job.transfer);
+                    }
                 }
                 self.next_job();
             }
@@ -494,6 +519,20 @@ impl App {
         self.next_job();
     }
 
+    fn is_wanted(&self, to: Destination) -> bool {
+        match to {
+            Destination::Clipboard(version) => version == self.clipboard_version(),
+            Destination::Drag(_) => true,
+        }
+    }
+
+    /// 不取了，访达还在等的话要告诉它。
+    fn give_up(&mut self, transfer: &Transfer) {
+        if let Transfer::Download { to: Destination::Drag(id), .. } = transfer {
+            self.dragged_files_fetched(*id, None);
+        }
+    }
+
     /// 这一批结束了。已经取消的返回 `None`。
     fn finish_job(&mut self, id: u32) -> Option<Job> {
         let job = self.files.current.take_if(|job| job.id == id)?;
@@ -521,7 +560,8 @@ impl App {
             return format!("{name}有 {total}{over}");
         };
         let (verb, then) = match &job.transfer {
-            Transfer::Download { .. } => ("下载", "才能在 Mac 上粘贴"),
+            Transfer::Download { to: Destination::Clipboard(_), .. } => ("下载", "才能在 Mac 上粘贴"),
+            Transfer::Download { to: Destination::Drag(_), .. } => ("下载", "放进你选的文件夹"),
             Transfer::Upload(request) => match request.target {
                 target if !self.can_put(target) => ("发送", "会留一个「粘贴」按钮"),
                 Target::Paste(_) => ("发送", "自动粘贴到这里"),
@@ -540,7 +580,7 @@ impl App {
         let Some(job) = &self.files.current else { return };
         self.files.notices.set_text(job.id, &self.job_text(job));
         // 窗口可能被挡住，所以 Dock 图标上也显示。小文件一闪而过，就不显示了。
-        if let (Stage::Running { asked: true, .. }, Some(percent)) = (&job.stage, job.percent()) {
+        if let (Stage::Running { large: true, .. }, Some(percent)) = (&job.stage, job.percent()) {
             self.set_dock_badge(Some(&format!("{percent}%")));
         }
     }
@@ -566,6 +606,7 @@ impl App {
             Stage::Running { cancelled, .. } => {
                 cancelled.store(true, Ordering::Relaxed);
                 self.tell("已取消");
+                self.give_up(&job.transfer);
             }
         }
         self.next_job();

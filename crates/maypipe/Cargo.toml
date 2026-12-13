@@ -7,6 +7,7 @@ description = "Run remote Linux Wayland apps as native macOS windows, waypipe-st
 [dependencies]
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
 objc2 = "0.6"
+block2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-quartz-core = "0.3"

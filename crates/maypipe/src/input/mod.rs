@@ -31,6 +31,7 @@ use crate::{
 };
 
 /// evdev 的编号
+pub const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 
 fn is_mouse(event: &Event) -> bool {
@@ -119,6 +120,9 @@ impl App {
             Event::FilesDropped(files, spot) => self.files_dropped(files, spot),
             Event::FilesReady(paths, spot) => self.drop_into_app(paths, spot),
             Event::DropStep => self.drop_step(),
+            Event::DraggedFiles(source, paths) => self.drag_files_to_mac(source, paths),
+            Event::DragCancelled => self.cancel_pointer(),
+            Event::FilePromised(promise) => self.file_promised(promise),
             Event::PasteUploaded => self.paste_into_window(),
             Event::NoticeAnswered { id, confirmed } => self.notice_answered(id, confirmed),
             Event::Tick => self.timer_fired(),
@@ -224,7 +228,10 @@ impl App {
 
     fn motion(&mut self, id: u64, x: f64, y: f64) {
         // 拖到窗口外面时不算在任何窗口上，但仍按起点窗口记位置，图标要跟着走。
-        let hit = if self.dragging { self.window_under_drag(id, x, y) } else { Some((id, x, y)) };
+        let hit = if self.drag.is_some() { self.window_under_drag(id, x, y) } else { Some((id, x, y)) };
+        if hit.is_none() {
+            self.dragged_out(id);
+        }
         let (id, x, y) = hit.unwrap_or((id, x, y));
         let Some(win) = self.win(id) else { return };
         let location: Point<f64, Logical> = Point::from((x, y)) + win.geo.loc.to_f64();

@@ -17,6 +17,7 @@ use smithay::{
 
 use crate::{
     mac::{
+        drag_out::Drag,
         metal::Frame,
         window::{popup_frame, transparent_window},
     },
@@ -119,17 +120,17 @@ impl App {
 }
 
 impl ClientDndGrabHandler for App {
-    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+    fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
         self.drag_icon = icon.map(|surface| {
             self.send_scale(&surface);
             DragIcon::new(self.mtm, surface, self.renderer.new_layer())
         });
-        self.dragging = true;
+        self.drag = Some(Drag::new(source));
         self.request_tick();
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.drag_icon = None;
-        self.dragging = false;
+        self.drag = None;
     }
 }

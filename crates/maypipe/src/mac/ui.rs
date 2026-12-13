@@ -11,7 +11,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::*;
-use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::{backend::ObjectId, Display};
 
 use crate::{
     config::Appearance,
@@ -21,6 +21,7 @@ use crate::{
         files, ibus, ime,
         text_input::Composition,
     },
+    mac::drag_out::Promise,
     wayland::state::App,
 };
 
@@ -54,6 +55,9 @@ pub enum Event {
     FilesDropped(Vec<PathBuf>, Spot), // 从访达拖进来
     FilesReady(Vec<String>, Spot),    // 拖进来的已经传到远端
     DropStep,
+    DraggedFiles(ObjectId, Vec<String>), // 正从远端程序里拖出来的文件
+    DragCancelled,
+    FilePromised(Promise), // 拖到访达了，要写到那里
     NoticeAnswered { id: u32, confirmed: bool },
     Tick,
     Quit,

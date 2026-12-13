@@ -4,7 +4,7 @@
 
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
 };
@@ -29,6 +29,7 @@ use smithay::{
 };
 
 use crate::{
+    input::files::Destination,
     mac::ui::{self, Event},
     remote::files,
     wayland::state::App,
@@ -125,14 +126,7 @@ impl App {
             return;
         }
         let mime = mimes.remove(0);
-        let mut fds = [0; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return;
-        }
-        for fd in fds {
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let Ok((mut read, write)) = pipe() else { return };
         if let Err(err) = request_data_device_client_selection(&self.seat, mime.clone(), write) {
             tracing::debug!("读取远端剪贴板失败: {err}");
             return;
@@ -140,7 +134,7 @@ impl App {
         let version = self.clipboard_version();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            if let Err(err) = File::from(read).read_to_end(&mut bytes) {
+            if let Err(err) = read.read_to_end(&mut bytes) {
                 tracing::debug!("读取远端剪贴板失败: {err}");
                 return;
             }
@@ -163,7 +157,7 @@ impl App {
             return;
         }
         if let Content::RemoteFiles(paths) = content {
-            return self.remote_files_copied(paths, version);
+            return self.fetch_remote_files(paths, Destination::Clipboard(version));
         }
         set_pasteboard(&content);
         // 这次变化是我们自己写的，不用再通告回远端。
@@ -244,6 +238,18 @@ impl DataDeviceHandler for App {
 }
 
 delegate_data_device!(App);
+
+/// 让远端程序往里写的管道，返回读和写的两端。
+pub fn pipe() -> io::Result<(File, OwnedFd)> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in fds {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
 
 /// 对端可能迟迟不读，内容也可能要转换，放到单独线程。
 pub fn write_to_fd(fd: OwnedFd, content: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
