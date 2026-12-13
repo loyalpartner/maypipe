@@ -2,7 +2,7 @@
 
 use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSIntersectsRect, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CAMetalLayer;
 use smithay::{
     desktop::utils::{bbox_from_surface_tree, with_surfaces_surface_tree},
@@ -125,14 +125,35 @@ impl App {
 
     pub fn remove(&mut self, surface: &WlSurface) {
         let Some(i) = self.index_of(surface) else { return };
+        self.close_window(i);
         let win = self.windows.remove(i);
-        if let Some(native) = win.native {
-            close_native(&native);
-        }
         if self.key_window == Some(win.id) {
             self.key_window = None;
         }
         self.refresh_focus();
+    }
+
+    /// 关掉 Mac 窗口，并记住它的位置：程序从托盘回来时会新建一个窗口，要放回原处。
+    pub fn close_window(&mut self, i: usize) {
+        let Some(native) = self.windows[i].native.take() else { return };
+        let window = &native.window;
+        if self.windows[i].toplevel().is_some() {
+            self.closed_frames.insert(window.title().to_string(), window.frame());
+        }
+        window.setDelegate(None);
+        if let Some(parent) = window.parentWindow() {
+            parent.removeChildWindow(window);
+        }
+        window.orderOut(None);
+        window.close();
+    }
+
+    /// 同样标题、同样大小的窗口上次关闭时的位置。只用一次，免得几个窗口叠在一起。
+    fn closed_origin(&mut self, window: &NSWindow) -> Option<NSPoint> {
+        let frame = self.closed_frames.remove(&window.title().to_string())?;
+        // 当时的显示器可能已经拔掉了
+        let on_screen = NSScreen::screens(self.mtm).iter().any(|s| NSIntersectsRect(s.visibleFrame(), frame));
+        (on_screen && frame.size == window.frame().size).then_some(frame.origin)
     }
 
     pub fn native_of(&self, surface: &WlSurface) -> Option<&Native> {
@@ -261,7 +282,10 @@ impl App {
                     p.origin.y + (p.size.height - s.height) / 2.0,
                 ));
             }
-            None => window.center(),
+            None => match self.closed_origin(window) {
+                Some(origin) => window.setFrameOrigin(origin),
+                None => window.center(),
+            },
         }
         window.makeFirstResponder(Some(&native.view));
         let window = window.clone();
@@ -458,15 +482,6 @@ pub fn transparent_window(
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
     window
-}
-
-pub fn close_native(native: &Native) {
-    native.window.setDelegate(None);
-    if let Some(parent) = native.window.parentWindow() {
-        parent.removeChildWindow(&native.window);
-    }
-    native.window.orderOut(None);
-    native.window.close();
 }
 
 /// Mac 窗口原点在左下角，直接改高度会让标题栏跳动。

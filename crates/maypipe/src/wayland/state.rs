@@ -1,12 +1,15 @@
 //! compositor 状态：接 Smithay 的协议回调，维护 surface 与 Mac 窗口的对应关系。
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSEvent;
 use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID};
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     delegate_compositor, delegate_cursor_shape, delegate_output, delegate_seat, delegate_shm,
@@ -59,7 +62,7 @@ use crate::{
         drag::DragIcon,
         metal::{Frame, Renderer},
         ui::{self, Event},
-        window::{close_native, popup_frame, title_of, Role, Win},
+        window::{popup_frame, title_of, Role, Win},
     },
 };
 
@@ -92,6 +95,8 @@ pub struct App {
     pub output: Output,
     pub renderer: Renderer,
     pub windows: Vec<Win>,
+    /// 各个标题的窗口关闭时的位置，见 [`App::close_window`]
+    pub closed_frames: HashMap<String, NSRect>,
     pub next_id: u64,
     /// 当前拿着键盘焦点的 Mac 窗口。
     pub key_window: Option<u64>,
@@ -183,6 +188,7 @@ impl App {
             output,
             renderer: Renderer::new()?,
             windows: Vec::new(),
+            closed_frames: HashMap::new(),
             next_id: 1,
             key_window: None,
             pointer_window: None,
@@ -391,8 +397,8 @@ impl CompositorHandler for App {
             if self.windows[i].grabbed {
                 self.refresh_focus();
             }
-        } else if let Some(native) = self.windows[i].native.take() {
-            close_native(&native);
+        } else {
+            self.close_window(i);
         }
     }
 
