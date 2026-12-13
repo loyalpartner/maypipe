@@ -14,14 +14,21 @@
 
 ## 安装
 
-Mac 上：
+Mac 上（Apple 芯片，macOS 14 或更新版本）：
+
+```bash
+brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
+brew install loyalpartner/maypipe/maypipe
+```
+
+远端安装 `waypipe`。
+
+也可以从源码安装，需要 Rust 和 waypipe-darwin 0.11.3 或更新版本：
 
 ```bash
 brew install libxkbcommon J-x-Z/tap/waypipe-darwin
 cargo install --path crates/maypipe
 ```
-
-远端安装 `waypipe`。
 
 ## 使用
 

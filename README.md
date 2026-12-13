@@ -14,14 +14,21 @@ Show Wayland programs from a remote Linux machine as native Mac windows, with on
 
 ## Install
 
-On the Mac:
+On the Mac (Apple silicon, macOS 14 or later):
+
+```bash
+brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
+brew install loyalpartner/maypipe/maypipe
+```
+
+On the remote machine, install `waypipe`.
+
+To build from source instead, you need Rust and waypipe-darwin 0.11.3 or later:
 
 ```bash
 brew install libxkbcommon J-x-Z/tap/waypipe-darwin
 cargo install --path crates/maypipe
 ```
-
-On the remote machine, install `waypipe`.
 
 ## Usage
 
