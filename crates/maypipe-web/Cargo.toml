@@ -11,6 +11,8 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "process", "sync", "time"] }
+yuv = "0.8.22"
+zstd = "0.14.5"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

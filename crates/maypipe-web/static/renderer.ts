@@ -1,6 +1,4 @@
-// 用 WebGL 把各个 surface 画到同一块画布上。每个 surface 一张贴图，只上传变化的部分。
-
-import type { File } from "./waypipe.ts";
+// 用 WebGL 把各个 surface 画到同一块画布上。每个 surface 一张贴图，只更新变化的部分。
 
 const VERTEX = `#version 300 es
 uniform vec4 area; // 在画布上的位置和大小，0 到 1
@@ -22,17 +20,16 @@ void main() {
   color = opaque ? vec4(pixel.rgb, 1) : pixel;
 }`;
 
-export type Rect = [x: number, y: number, width: number, height: number];
+// 把视频的一帧画到贴图上，像素一一对应。
+const VIDEO = `#version 300 es
+precision highp float;
+uniform sampler2D image;
+out vec4 color;
+void main() {
+  color = vec4(texelFetch(image, ivec2(gl_FragCoord.xy), 0).bgr, 1);
+}`;
 
-/** 共享内存里的一幅画面。 */
-export interface Picture {
-  pool: { file: File };
-  offset: number;
-  width: number;
-  height: number;
-  stride: number;
-  opaque: boolean;
-}
+export type Rect = [x: number, y: number, width: number, height: number];
 
 export interface Texture {
   handle: WebGLTexture;
@@ -52,8 +49,14 @@ export interface Layer {
 export class Renderer {
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
+  /** 画窗口用的程序和它的参数 */
+  program!: WebGLProgram;
   area: WebGLUniformLocation | null = null;
   opaque: WebGLUniformLocation | null = null;
+  /** 画视频用的程序、它的参数，和存放视频画面的贴图 */
+  videoProgram!: WebGLProgram;
+  videoArea: WebGLUniformLocation | null = null;
+  video!: WebGLTexture;
   onRestore = () => {};
 
   constructor(canvas: HTMLCanvasElement) {
@@ -71,8 +74,20 @@ export class Renderer {
 
   setup() {
     const { gl } = this;
+    this.program = this.compile(FRAGMENT);
+    this.area = gl.getUniformLocation(this.program, "area");
+    this.opaque = gl.getUniformLocation(this.program, "opaque");
+    this.videoProgram = this.compile(VIDEO);
+    this.videoArea = gl.getUniformLocation(this.videoProgram, "area");
+    this.video = this.createTexture();
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(0.13, 0.14, 0.17, 1);
+  }
+
+  private compile(fragment: string) {
+    const { gl } = this;
     const program = gl.createProgram();
-    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]] as const) {
+    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, fragment]] as const) {
       const shader = gl.createShader(type)!;
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
@@ -80,40 +95,55 @@ export class Renderer {
     }
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "");
-    gl.useProgram(program);
-    this.area = gl.getUniformLocation(program, "area");
-    this.opaque = gl.getUniformLocation(program, "opaque");
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.clearColor(0.13, 0.14, 0.17, 1);
+    return program;
   }
 
-  /** 上传 `buffer` 中 `rects` 的部分，返回贴图；大小变了就整张重传。 */
-  upload(texture: Texture | null, buffer: Picture, rects: Rect[]): Texture {
+  private createTexture() {
     const { gl } = this;
-    const { width, height, stride, offset, pool } = buffer;
-    if (texture?.width !== width || texture?.height !== height) {
-      if (texture) gl.deleteTexture(texture.handle);
-      texture = { handle: gl.createTexture(), width, height, opaque: buffer.opaque };
-      gl.bindTexture(gl.TEXTURE_2D, texture.handle);
-      for (const name of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, name, gl.LINEAR);
-      for (const name of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, name, gl.CLAMP_TO_EDGE);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
-      rects = [[0, 0, width, height]];
+    const handle = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, handle);
+    for (const name of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, name, gl.LINEAR);
+    for (const name of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, name, gl.CLAMP_TO_EDGE);
+    return handle;
+  }
+
+  create(width: number, height: number, opaque: boolean): Texture {
+    const { gl } = this;
+    const handle = this.createTexture();
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+    return { handle, width, height, opaque };
+  }
+
+  /** `pixels` 依次是各个 `rects` 的内容。 */
+  upload({ handle }: Texture, pixels: Uint8Array, rects: Rect[]) {
+    const { gl } = this;
+    gl.bindTexture(gl.TEXTURE_2D, handle);
+    let at = 0;
+    for (const [x, y, width, height] of rects) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels, at);
+      at += width * height * 4;
     }
-    gl.bindTexture(gl.TEXTURE_2D, texture.handle);
-    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride / 4);
-    for (let [x, y, w, h] of rects) {
-      const right = Math.min(x + w, width), bottom = Math.min(y + h, height);
-      x = Math.max(x, 0);
-      y = Math.max(y, 0);
-      if (right <= x || bottom <= y) continue;
-      const start = offset + y * stride + x * 4;
-      const pixels = pool.file.bytes.subarray(start, offset + (bottom - 1) * stride + right * 4);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, right - x, bottom - y, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  }
+
+  /** 把视频画面的 `rects` 部分画到贴图的同样位置。 */
+  paintVideo({ handle, width, height }: Texture, frame: VideoFrame, rects: Rect[]) {
+    const { gl } = this;
+    gl.bindTexture(gl.TEXTURE_2D, this.video);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    const framebuffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, handle, 0);
+    gl.viewport(0, 0, width, height);
+    gl.useProgram(this.videoProgram);
+    gl.uniform4f(this.videoArea, 0, 0, 1, 1);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.SCISSOR_TEST);
+    for (const rect of rects) {
+      gl.scissor(...rect);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
-    texture.opaque = buffer.opaque;
-    return texture;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.deleteFramebuffer(framebuffer); // 同时恢复成画到画布
   }
 
   remove(texture: Texture | null) {
@@ -136,6 +166,8 @@ export class Renderer {
   draw(layers: Layer[], width: number, height: number) {
     const { gl, canvas } = this;
     gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(this.program);
+    gl.enable(gl.BLEND);
     gl.clear(gl.COLOR_BUFFER_BIT);
     for (const { texture, x, y, w, h } of layers) {
       gl.bindTexture(gl.TEXTURE_2D, texture.handle);

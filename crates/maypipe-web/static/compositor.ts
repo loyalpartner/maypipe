@@ -1,7 +1,8 @@
 // Wayland 服务端：surface、窗口、弹出菜单和输入设备。所有程序的窗口都在一块画布上。
-import type { Layer, Picture, Rect, Renderer, Texture } from "./renderer.ts";
+import type { Layer, Rect, Renderer } from "./renderer.ts";
+import { Painting } from "./painting.ts";
 import { Client, type Handlers, type Resource } from "./wayland.ts";
-import type { File } from "./waypipe.ts";
+import type { Update } from "./waypipe.ts";
 
 const GLOBALS = [
   ["wl_compositor", 6],
@@ -19,6 +20,9 @@ const ARGB8888 = 0, XRGB8888 = 1;
 const DMABUF_FORMATS = ["AR24", "XR24"].map((name) => new DataView(new TextEncoder().encode(name).buffer).getUint32(0, true));
 const DMABUF_DEVICE = new Uint8Array(new BigUint64Array([0xe280n]).buffer);
 const POINTER = 1, KEYBOARD = 2;
+// 给转发程序的消息，见 src/screen.rs 的 `Control`
+const SHOWN = 1, REFRESH = 3, BUFFER = 4;
+export const PLAYS_VIDEO = 2;
 /** 窗口至少留这么多在画布里，不然就拖不回来了。 */
 const VISIBLE = 48;
 const MAXIMIZED = 1, FULLSCREEN = 2, RESIZING = 3, ACTIVATED = 4;
@@ -26,14 +30,12 @@ const MAXIMIZED = 1, FULLSCREEN = 2, RESIZING = 3, ACTIVATED = 4;
 const TOP = new Set([1, 5, 7]), BOTTOM = new Set([2, 6, 8]), LEFT = new Set([3, 5, 6]), RIGHT = new Set([4, 7, 8]);
 
 type Size = [width: number, height: number];
-type Damage = [scaled: boolean, ...Rect];
 /** 可以点击的范围，依次加上或去掉一块。 */
 type Region = [add: boolean, ...Rect][];
 
 /** 下次提交时才生效的内容；`undefined` 表示没有变化。 */
 interface Pending {
   buffer?: Resource<"wl_buffer"> | null;
-  damage: Damage[];
   frames: Resource<"wl_callback">[];
   scale?: number;
   input?: Region | null;
@@ -43,8 +45,7 @@ interface SurfaceState {
   pending: Pending;
   scale: number;
   input?: Region | null;
-  buffer: Resource<"wl_buffer"> | null;
-  texture: Texture | null;
+  painting: Painting;
   window?: AppWindow;
   // 子 surface，从下到上；位置相对父 surface
   parent?: Surface | null;
@@ -84,12 +85,6 @@ export interface AppWindow {
   fixed: Size;
 }
 
-interface Pool {
-  client: Client;
-  file: File;
-  users: number;
-}
-
 interface Positioner {
   size: Size;
   rect: Rect;
@@ -103,9 +98,6 @@ declare module "./wayland.ts" {
     wl_surface: SurfaceState;
     wl_subsurface: { surface: Surface };
     wl_region: { rects: Region };
-    wl_shm_pool: Pool;
-    wl_buffer: Picture & { pool: Pool };
-    zwp_linux_buffer_params_v1: { file: File; offset: number; stride: number };
     xdg_positioner: Positioner;
     xdg_surface: { window: AppWindow };
     xdg_toplevel: { window: AppWindow };
@@ -151,12 +143,12 @@ export class Compositor {
     this.desktop = desktop;
     this.unscaled = unscaled;
     this.keymap = new TextEncoder().encode(keymap + "\0");
-    renderer.onRestore = () => this.reupload();
+    renderer.onRestore = () => this.restore();
     this.handlers = this.createHandlers();
   }
 
-  addClient(waypipe: Client["waypipe"]) {
-    const client = new Client(waypipe, this.handlers);
+  addClient(waypipe: Client["waypipe"], control: Client["control"]) {
+    const client = new Client(waypipe, control, this.handlers);
     this.clients.add(client);
     return client;
   }
@@ -227,9 +219,9 @@ export class Compositor {
     const layers: (Layer & { surface: Surface })[] = [];
     const visit = (surface: Surface, x: number, y: number) => {
       for (const child of surface.below) visit(child, x + child.x, y + child.y);
-      if (surface.texture) {
+      if (surface.painting.texture) {
         const [w, h] = sizeOf(surface);
-        layers.push({ surface, texture: surface.texture, x, y, w, h });
+        layers.push({ surface, texture: surface.painting.texture, x, y, w, h });
       }
       for (const child of surface.above) visit(child, x + child.x, y + child.y);
     };
@@ -266,19 +258,20 @@ export class Compositor {
     if (pending.scale) surface.scale = pending.scale;
     if (pending.input !== undefined) surface.input = pending.input;
     if (pending.buffer !== undefined) {
-      this.applyBuffer(surface, pending);
+      if (!pending.buffer) surface.painting.clear();
+      pending.buffer?.send("release"); // 内容已经由服务端复制走了
       if (surface === this.cursor?.surface) this.showCursor();
     }
     this.frames.push(...pending.frames);
 
     const window = surface.window;
     if (window && !window.mapped) {
-      if (surface.texture) this.map(window);
+      if (surface.painting.texture) this.map(window);
       else if (!window.configured) {
         if (this.desktop && window.toplevel) window.fills = FULLSCREEN;
         this.configure(window, ...(window.fills ? this.size : window.size));
       }
-    } else if (window && !surface.texture) {
+    } else if (window && !surface.painting.texture) {
       this.unmap(window);
     } else if (window) {
       this.keepEdge(window);
@@ -287,24 +280,36 @@ export class Compositor {
     this.schedule();
   }
 
-  applyBuffer(surface: Surface, { buffer = null, damage }: Pending) {
-    surface.buffer = buffer;
-    if (!buffer) {
-      this.renderer.remove(surface.texture);
-      surface.texture = null;
-      return;
-    }
-    const rects = damage.map(([scaled, ...rect]) => (scaled ? (rect.map((value) => value * surface.scale) as Rect) : rect));
-    surface.texture = this.renderer.upload(surface.texture, buffer, rects);
-    buffer.send("release"); // 内容已经复制到贴图里了
+  /** 画面变了。它不等 Wayland 的提交，只有大小改变时才紧跟着一次提交。 */
+  update(client: Client, update: Update) {
+    const surface = client.objects.get(update.surface);
+    if (surface?.type !== "wl_surface") return client.control(SHOWN);
+    (surface as unknown as Surface).painting.receive(update);
   }
 
-  /** 显卡重置后贴图全部丢失，用各个 surface 最近一次的内容重新上传。 */
-  reupload() {
+  createPainting(surface: Surface) {
+    const { client } = surface;
+    return new Painting(this.renderer, {
+      shown: () => client.control(SHOWN),
+      changed: () => {
+        if (surface === this.cursor?.surface) this.showCursor();
+        this.schedule();
+      },
+      videoFailed(error) {
+        console.warn("视频解码失败，改用无损画面", error);
+        client.control(PLAYS_VIDEO, 0);
+        client.control(REFRESH);
+      },
+    });
+  }
+
+  /** 显卡重置后贴图全部丢失，请服务端重新发。 */
+  restore() {
     for (const client of this.clients) {
       for (const surface of client.all("wl_surface")) {
-        if (surface.texture) surface.texture = this.renderer.upload(null, surface.buffer!, []);
+        if (surface.painting.texture) surface.painting.restore();
       }
+      client.control(REFRESH);
     }
     this.schedule();
   }
@@ -313,8 +318,7 @@ export class Compositor {
     if (surface === this.cursor?.surface) this.cursor = null;
     if (surface.window) this.unmap(surface.window);
     detach(surface);
-    this.renderer.remove(surface.texture);
-    surface.texture = surface.buffer = null;
+    surface.painting.clear();
     this.frames = this.frames.filter((callback) => callback.alive);
     this.onDestroy(surface);
     this.schedule();
@@ -322,8 +326,9 @@ export class Compositor {
 
   showCursor() {
     const { surface, x = 0, y = 0 } = this.cursor ?? {};
-    if (!surface?.texture) return this.onCursor(null);
-    const { texture, scale } = surface;
+    const texture = surface?.painting.texture;
+    if (!texture) return this.onCursor(null);
+    const { scale } = surface;
     const pixels = this.renderer.read(texture);
     const image = new ImageData(texture.width, texture.height);
     for (let at = 0; at < pixels.length; at += 4) {
@@ -485,7 +490,8 @@ export class Compositor {
       },
       wl_compositor: {
         create_surface(_, surface) {
-          const state: SurfaceState = { pending: emptyState(), scale: 1, buffer: null, texture: null, below: [], above: [], x: 0, y: 0 };
+          const painting = compositor.createPainting(surface);
+          const state: SurfaceState = { pending: emptyState(), scale: 1, painting, below: [], above: [], x: 0, y: 0 };
           Object.assign(surface, state);
           surface.client.all("wl_output").forEach((output) => surface.send("enter", output));
         },
@@ -498,8 +504,8 @@ export class Compositor {
       wl_surface: {
         destroy: (surface) => compositor.destroySurface(surface),
         attach: (surface, buffer) => (surface.pending.buffer = buffer),
-        damage: (surface, ...rect) => surface.pending.damage.push([true, ...rect]),
-        damage_buffer: (surface, ...rect) => surface.pending.damage.push([false, ...rect]),
+        damage() {}, // 哪里变了由服务端比较
+        damage_buffer() {},
         frame: (surface, callback) => surface.pending.frames.push(callback),
         set_opaque_region() {},
         set_input_region: (surface, region) => (surface.pending.input = region && [...region.rects]),
@@ -521,31 +527,17 @@ export class Compositor {
         set_sync() {},
         set_desync() {},
       },
-      wl_shm: {
-        create_pool: (_, pool, file) => Object.assign(pool, { file, users: 1 }),
-      },
-      wl_shm_pool: {
-        create_buffer(pool, buffer, offset, width, height, stride, format) {
-          Object.assign(buffer, { pool, offset, width, height, stride, opaque: format === XRGB8888 });
-          pool.users++;
-        },
-        resize() {}, // 文件变大由 waypipe 通知
-        destroy: releasePool,
-      },
       zwp_linux_dmabuf_v1: {
         get_default_feedback: (_, feedback) => describeFormats(feedback),
         get_surface_feedback: (_, feedback) => describeFormats(feedback),
       },
       zwp_linux_buffer_params_v1: {
-        add: (params, file, plane, offset, stride) => Object.assign(params, { file, offset, stride }),
-        create(params, width, height, format) {
+        create(params) {
           const buffer = params.client.create("wl_buffer", 1);
-          fillBuffer(buffer, params, width, height, format);
+          params.client.control(BUFFER, params.id, buffer.id);
           params.send("created", buffer.id);
         },
-        create_immed: (params, buffer, width, height, format) => fillBuffer(buffer, params, width, height, format),
       },
-      wl_buffer: { destroy: ({ pool }) => releasePool(pool) },
       wl_seat: {
         get_pointer: (_, pointer) => compositor.onDevice(pointer),
         get_keyboard(_, keyboard) {
@@ -651,19 +643,8 @@ function describeFormats(feedback: Resource<"zwp_linux_dmabuf_feedback_v1">) {
   feedback.send("done");
 }
 
-function fillBuffer(
-  buffer: Resource<"wl_buffer">,
-  { client, file, offset, stride }: Resource<"zwp_linux_buffer_params_v1">,
-  width: number,
-  height: number,
-  format: number,
-) {
-  const pool = { client, file, users: 1 };
-  Object.assign(buffer, { pool, offset, width, height, stride, opaque: format === DMABUF_FORMATS[1] });
-}
-
 function emptyState(): Pending {
-  return { damage: [], frames: [] };
+  return { frames: [] };
 }
 
 /** 手机把网页缩小显示，只看 devicePixelRatio 会画出几倍于屏幕的像素，内存不够用。 */
@@ -671,7 +652,7 @@ function currentPixelRatio() {
   return devicePixelRatio * Math.min(1, globalThis.visualViewport?.scale ?? 1);
 }
 
-export function sizeOf({ texture, scale }: Surface): Size {
+export function sizeOf({ painting: { texture }, scale }: Surface): Size {
   return texture ? [texture.width / scale, texture.height / scale] : [0, 0];
 }
 
@@ -703,8 +684,4 @@ function restack(surface: Surface, sibling: Surface, after: 0 | 1) {
   if (sibling === parent) return after ? parent.above.unshift(surface) : parent.below.push(surface);
   const list = parent.below.includes(sibling) ? parent.below : parent.above;
   list.splice(list.indexOf(sibling) + after, 0, surface);
-}
-
-function releasePool(pool: Pool) {
-  if (--pool.users === 0) pool.client.waypipe.forget(pool.file);
 }

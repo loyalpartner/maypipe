@@ -1,10 +1,13 @@
 //! 在浏览器里显示远端的 Wayland 程序。
 //!
-//! 这里只转发：网页打开后启动 waypipe 和程序（在本机，或用 ssh 在远端），把它的连接原样转给网页。
-//! Wayland 服务端和绘制都在网页里，见 `static/`。
+//! 网页打开后启动 waypipe 和程序（在本机，或用 ssh 在远端），把它的连接转给网页；画面在这里挑出
+//! 变了的部分，重新压缩。Wayland 服务端和绘制都在网页里，见 `static/`。
 
 mod ime;
 mod links;
+mod picture;
+mod screen;
+mod video;
 
 use std::{
     error::Error,
@@ -46,7 +49,8 @@ const USAGE: &str = "\
   --gpu               让远端程序使用显卡
   --desktop           运行的是整个桌面：铺满网页，Option 键当作 Super
   --unscaled          桌面不会按屏幕缩放（如 Hyprland），改为按屏幕的真实像素显示
-  --ime 路径          连到桌面里的输入法，让它用浏览器这边的输入法打字";
+  --ime 路径          连到桌面里的输入法，让它用浏览器这边的输入法打字
+  --encoder 路径      视频编码服务的 socket，画面大片变化时改用视频，停下后再补成无损的";
 /// 需要带值的 ssh 单字母选项，见 `man ssh`。
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
@@ -70,6 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut token = None;
     let mut gpu = false;
     let mut ime: Option<PathBuf> = None;
+    let mut encoder = None;
     let mut page = Vec::new();
     while args.first().is_some_and(|arg| arg.starts_with("--")) {
         let option = args.remove(0);
@@ -78,12 +83,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "--token" if !args.is_empty() => token = Some(args.remove(0)),
             "--gpu" => gpu = true,
             "--ime" if !args.is_empty() => ime = Some(args.remove(0).into()),
+            "--encoder" if !args.is_empty() => encoder = Some(args.remove(0).into()),
             "--desktop" | "--unscaled" => page.push(option.trim_start_matches('-').to_owned()),
             _ => return Err(USAGE.into()),
         }
     }
     let page = if page.is_empty() { String::new() } else { format!("?{}", page.join("&")) };
-    let source = Source { gpu, page, ..Source::parse(&args).ok_or(USAGE)? };
+    let source = Source { gpu, page, encoder, ..Source::parse(&args).ok_or(USAGE)? };
 
     // 不知道地址里的口令，就连不上。
     let token = match token {
@@ -171,7 +177,7 @@ async fn connect(mut socket: WebSocket, source: &Source) -> std::io::Result<()> 
             }
         };
         tokio::select! {
-            result = links::run(listener, Box::pin(contents(from_page)), queue) => {
+            result = links::run(listener, Box::pin(contents(from_page)), queue, source.encoder.clone()) => {
                 result.err().map(|err| err.to_string())
             }
             err = send => Some(err.to_string()),
@@ -214,6 +220,8 @@ struct Source {
     destination: Vec<String>,
     program: Vec<String>,
     gpu: bool,
+    /// 视频编码服务的 socket
+    encoder: Option<PathBuf>,
     /// 首页网址的参数
     page: String,
 }

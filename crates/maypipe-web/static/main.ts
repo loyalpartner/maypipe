@@ -1,8 +1,9 @@
 // 入口：连上本机的转发程序，把各条 waypipe 连接交给合成器。
 import { Clipboard } from "./clipboard.ts";
-import { Compositor } from "./compositor.ts";
+import { Compositor, PLAYS_VIDEO } from "./compositor.ts";
 import { Ime, RemoteIme } from "./ime.ts";
 import { Input } from "./input.ts";
+import { canPlayVideo } from "./painting.ts";
 import { Renderer } from "./renderer.ts";
 import { Selection } from "./selection.ts";
 import { TextInputs, type TextTarget } from "./text_input.ts";
@@ -29,6 +30,7 @@ async function layout() {
 }
 
 const keyboardLayout = await layout();
+const playsVideo = await canPlayVideo();
 const keymap = await (await fetch(`${keyboardLayout}.xkb`)).text();
 const webSocketURL = (path: string) => new URL(path, location.href.replace(/^http/, "ws"));
 const compositor = new Compositor(new Renderer(canvas), keymap, {
@@ -82,7 +84,7 @@ const socket = new WebSocket(webSocketURL("connect"));
 socket.binaryType = "arraybuffer";
 const links = new Map<number, { waypipe: Waypipe; client: Client }>();
 
-// 每条消息是 4 字节的连接号加数据，没有数据表示连接关闭，见 src/links.rs。
+// 每条消息是 4 字节的连接号加数据，没有数据表示连接关闭；连接号为 0 的是控制消息。见 src/links.rs。
 function open(id: number) {
   const send = (bytes: Uint8Array) => {
     const message = new Uint8Array(4 + bytes.length);
@@ -91,7 +93,12 @@ function open(id: number) {
     if (socket.readyState === WebSocket.OPEN) socket.send(message);
   };
   const waypipe = new Waypipe(send, (view, files) => client.receive(view, files));
-  const client: Client = compositor.addClient(waypipe);
+  const control = (...words: number[]) => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(new Uint32Array([0, id, ...words]));
+  };
+  const client: Client = compositor.addClient(waypipe, control);
+  waypipe.onUpdate = (update) => compositor.update(client, update);
+  if (playsVideo) control(PLAYS_VIDEO, 1);
   const link = { waypipe, client };
   links.set(id, link);
   return link;

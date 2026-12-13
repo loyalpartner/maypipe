@@ -4,6 +4,8 @@ import { drawFrame, start } from "./setup.mjs";
 
 const size = (program, window) => program.received(window.toplevel, "configure").at(-1).slice(0, 2);
 
+const REFRESH = 3;
+
 test("一打开就最大化的窗口，还原后由程序决定大小并居中", () => {
   const { program } = start();
   const window = program.window();
@@ -111,13 +113,14 @@ test("拖放立即取消，被换掉的剪贴板内容也收到取消", () => {
   assert.deepEqual(cancelled, [1, 1, 0]);
 });
 
-test("显卡重置后重新上传所有画面", () => {
+test("显卡重置后换成空的贴图，并请求重新发送画面", () => {
   const { program, renderer } = start();
-  program.window(400, 200);
-  program.window(400, 200);
-  renderer.uploads = 0;
+  const { surface } = program.window(400, 200);
+  const before = surface.painting.texture;
   renderer.onRestore();
-  assert.equal(renderer.uploads, 2);
+  assert.notEqual(surface.painting.texture, before);
+  assert.deepEqual(surface.painting.texture, before);
+  assert.deepEqual(program.controls.at(-1), [REFRESH]);
 });
 
 test("缩放比例改变时通知程序", () => {

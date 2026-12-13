@@ -1,20 +1,38 @@
 // waypipe 的传输格式：把一条字节流还原成 Wayland 消息和共享内存，反过来也一样。
 // 远端是原版 waypipe，这里相当于它的 `waypipe client`。
+import type { Rect } from "./renderer.ts";
 import { ZSTDDecoder } from "zstddec";
 
 const zstd = new ZSTDDecoder();
 await zstd.init();
 
 const VERSION = 0x11;
-const PROTOCOL = 0, INJECT = 1, OPEN_FILE = 2, EXTEND_FILE = 3, OPEN_DMABUF = 4, FILL = 5, DIFF = 6;
+const PROTOCOL = 0, INJECT = 1, OPEN_FILE = 2, FILL = 5;
 const OPEN_READ_PIPE = 7, OPEN_WRITE_PIPE = 8, PIPE_DATA = 10, PIPE_READER_CLOSED = 11, PIPE_END = 12, ACK = 16, RESTART = 17, CLOSE = 18, VERSION_REPLY = 23;
+// 这一种是转发程序加的，不是 waypipe 的，见 src/screen.rs
+const PICTURE = 31;
+const OPAQUE = 1, VIDEO = 2, KEY = 4;
 
 const PIPE_CHUNK = 1 << 17;
 
-/** 远端的一个文件；剪贴板用的管道也算，它的内容在 `Waypipe.pipes` 里。 */
+/** 远端的一个文件。画面所在的共享内存由转发程序处理，这里只用到剪贴板的管道。 */
 export interface File {
   id: number;
-  bytes: Uint8Array;
+}
+
+/** 某个 surface 的画面有了变化。 */
+export interface Update {
+  surface: number;
+  width: number;
+  height: number;
+  opaque: boolean;
+  /** `data` 是一帧 H.264，否则是压缩过的像素 */
+  video: boolean;
+  /** 新的一路视频的第一帧 */
+  key: boolean;
+  /** 只更新这些范围 */
+  rects: Rect[];
+  data: Uint8Array;
 }
 
 /** 随消息发给程序的文件：给出内容，或者给一个函数，接收程序写进管道的全部内容。 */
@@ -23,6 +41,7 @@ export type Outgoing = Uint8Array | ((bytes: Uint8Array<ArrayBuffer>) => void);
 export class Waypipe {
   send: (bytes: Uint8Array<ArrayBuffer>) => void;
   onMessage: (view: DataView, files: File[]) => void;
+  onUpdate: (update: Update) => void = () => {};
   buffer = new Uint8Array(1 << 16);
   start = 0;
   end = 0;
@@ -30,6 +49,7 @@ export class Waypipe {
   received = 0; // 收到的消息数，旧版 waypipe 要求确认
   acknowledged = 0;
   needsAck = false;
+  /** 程序正在读的管道 */
   files = new Map<number, File>();
   /** 程序正在写的管道 */
   pipes = new Map<number, { chunks: Uint8Array<ArrayBuffer>[]; done: (bytes: Uint8Array<ArrayBuffer>) => void }>();
@@ -68,7 +88,7 @@ export class Waypipe {
       if (this.end - this.start < padded) return;
       this.handle(header & 31, this.buffer.subarray(this.start, this.start + length));
       this.start += padded;
-      if (![ACK, RESTART, CLOSE].includes(header & 31)) this.received++;
+      if (![ACK, RESTART, CLOSE, PICTURE].includes(header & 31)) this.received++;
     }
   }
 
@@ -100,32 +120,18 @@ export class Waypipe {
         }
         break;
       case INJECT:
-        for (let at = 1; at * 4 < message.length; at++) this.queue.push(this.files.get(word(at))!);
+        for (let at = 1; at * 4 < message.length; at++) this.queue.push(this.files.get(word(at)) ?? { id: word(at) });
         break;
-      case OPEN_FILE:
-      case OPEN_DMABUF: // 显卡里的画面，传过来的是逐行排列的像素，当普通文件用
-        this.files.set(word(1), { id: word(1), bytes: new Uint8Array(word(2)) });
-        break;
-      case EXTEND_FILE: {
-        const file = this.files.get(word(1))!;
-        const bytes = new Uint8Array(word(2));
-        bytes.set(file.bytes);
-        file.bytes = bytes;
-        break;
-      }
-      case FILL: {
-        const file = this.files.get(word(1));
-        if (file) file.bytes.set(decompress(message.subarray(16), word(3) - word(2)), word(2));
-        break;
-      }
-      case DIFF: {
-        const file = this.files.get(word(1));
-        if (file) applyDiff(message.subarray(16), file.bytes, word(2), word(3));
+      case PICTURE: {
+        const [surface, width, height, flags, count] = [1, 2, 3, 4, 5].map(word);
+        const rects = Array.from({ length: count }, (_, i) => [0, 1, 2, 3].map((j) => word(6 + i * 4 + j)) as Rect);
+        const [opaque, video, key] = [OPAQUE, VIDEO, KEY].map((flag) => (flags & flag) !== 0);
+        this.onUpdate({ surface, width, height, opaque, video, key, rects, data: message.slice(24 + count * 16) });
         break;
       }
       case OPEN_READ_PIPE:
       case OPEN_WRITE_PIPE:
-        this.files.set(word(1), { id: word(1), bytes: new Uint8Array() });
+        this.files.set(word(1), { id: word(1) });
         break;
       case PIPE_DATA:
         this.pipes.get(word(1))?.chunks.push(message.slice(8));
@@ -146,11 +152,6 @@ export class Waypipe {
   close() {
     for (const { done } of this.pipes.values()) done(new Uint8Array());
     this.pipes.clear();
-  }
-
-  /** 不再使用的文件，之后它的更新会被忽略。 */
-  forget(file: File) {
-    this.files.delete(file.id);
   }
 
   /** 发送 Wayland 消息。`files` 是要附带的文件。 */
@@ -199,20 +200,6 @@ export async function bytesOf(blob: Blob) {
 
 function words(...values: number[]) {
   return new Uint8Array(new Int32Array(values).buffer);
-}
-
-/** 差异由若干段组成，每段是起止位置（以 4 字节为单位）加新内容；最后是文件末尾不足一块的部分。 */
-function applyDiff(compressed: Uint8Array, target: Uint8Array, length: number, trailing: number) {
-  const diff = decompress(compressed, length + trailing);
-  const view = new DataView(diff.buffer, diff.byteOffset);
-  for (let at = 0; at < length; ) {
-    const from = view.getUint32(at, true) * 4;
-    const size = view.getUint32(at + 4, true) * 4 - from;
-    if (size <= 0) throw new Error("差异数据不对");
-    target.set(diff.subarray(at + 8, at + 8 + size), from);
-    at += 8 + size;
-  }
-  if (trailing) target.set(diff.subarray(length), target.length - trailing);
 }
 
 export function decompress(source: Uint8Array, length: number) {

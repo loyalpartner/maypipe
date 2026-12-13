@@ -91,14 +91,17 @@ class BaseResource<T extends Interface> {
 }
 
 export class Client {
-  waypipe: Pick<Waypipe, "postMessages" | "forget" | "fill">;
+  waypipe: Pick<Waypipe, "postMessages" | "fill">;
+  /** 发给转发程序而不是程序的消息 */
+  control: (...words: number[]) => void;
   handlers: Handlers;
   objects = new Map<number, Resource>();
   nextId = SERVER_IDS;
   display: Resource<"wl_display">;
 
-  constructor(waypipe: Client["waypipe"], handlers: Handlers) {
+  constructor(waypipe: Client["waypipe"], control: Client["control"], handlers: Handlers) {
     this.waypipe = waypipe;
+    this.control = control;
     this.handlers = handlers;
     this.display = this.add(1, "wl_display", 1);
   }

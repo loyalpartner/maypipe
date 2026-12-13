@@ -24,26 +24,26 @@ test("只包装不压缩的内容能解回原样", () => {
   }
 });
 
-test("数据不管怎么分段，文件内容和消息都正确", () => {
-  const content = Uint8Array.from({ length: 10 }, (_, i) => i);
-  // 差异：第 1 个 4 字节换成 9 9 9 9，末尾 2 字节换成 7 7
-  const diff = join(bytes(1, 2), [9, 9, 9, 9], [7, 7]);
+test("数据不管怎么分段，消息和画面都正确", () => {
   const message = bytes(5, 8 << 16);
   const stream = join(
     GREETING,
     frame(2, bytes(1, 10)),
-    frame(5, bytes(1, 0, 10), stored(content)),
-    frame(6, bytes(1, 12, 2), stored(diff)),
+    frame(5, bytes(1)),
     frame(1, bytes(1)),
+    frame(31, bytes(3, 20, 10, 1 + 2, 2, 0, 0, 20, 5, 0, 5, 10, 5), [7, 8, 9]),
     frame(0, message),
   );
   for (const step of [1, 7, stream.length]) {
-    const received = [];
-    const waypipe = new Waypipe(() => {}, (view, files) => received.push([view.getUint32(0, true), files.shift()]));
+    const received = [], updates = [];
+    const waypipe = new Waypipe(() => {}, (view, files) => received.push([view.getUint32(0, true), files.shift().id]));
+    waypipe.onUpdate = (update) => updates.push({ ...update, data: [...update.data] });
     for (let at = 0; at < stream.length; at += step) waypipe.receive(stream.subarray(at, at + step));
-    assert.equal(received.length, 1);
-    assert.equal(received[0][0], 5);
-    assert.deepEqual([...received[0][1].bytes], [0, 1, 2, 3, 9, 9, 9, 9, 7, 7]);
+    assert.deepEqual(received, [[5, 1]]);
+    const rects = [[0, 0, 20, 5], [0, 5, 10, 5]];
+    const flags = { opaque: true, video: true, key: false };
+    assert.deepEqual(updates, [{ surface: 3, width: 20, height: 10, ...flags, rects, data: [7, 8, 9] }]);
+    assert.equal(waypipe.received, 4); // 画面不是 waypipe 发的，不能算
   }
 });
 

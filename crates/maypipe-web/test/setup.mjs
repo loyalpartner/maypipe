@@ -20,6 +20,7 @@ class Target {
 }
 
 const { Compositor } = await import("../static/compositor.ts");
+const { stored } = await import("../static/waypipe.ts");
 const page = new Target();
 globalThis.addEventListener = page.addEventListener.bind(page);
 Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel" }, configurable: true });
@@ -32,10 +33,13 @@ export function start(options) {
   const canvas = Object.assign(new Target(), { clientWidth: 1000, clientHeight: 800, setPointerCapture() {} });
   const renderer = {
     canvas,
-    uploads: 0,
-    upload(_, { width, height }) {
-      this.uploads++;
-      return { width, height };
+    painted: [], // 画了什么：[贴图, 像素或视频的一帧, 范围]
+    create: (width, height, opaque) => ({ width, height, opaque }),
+    upload(texture, pixels, rects) {
+      this.painted.push([texture, pixels, rects]);
+    },
+    paintVideo(texture, frame, rects) {
+      this.painted.push([texture, frame, rects]);
     },
     read: ({ width, height }) => new Uint8Array(width * height * 4).fill(255),
     remove() {},
@@ -62,11 +66,11 @@ export function start(options) {
 class Program {
   constructor(compositor) {
     this.compositor = compositor;
-    this.client = compositor.addClient({
-      postMessages() {},
-      forget() {},
-      fill: (file, bytes) => (file.received = new TextDecoder().decode(bytes)),
-    });
+    this.controls = []; // 发给转发程序的消息
+    this.client = compositor.addClient(
+      { postMessages() {}, fill: (file, bytes) => (file.received = new TextDecoder().decode(bytes)) },
+      (...words) => this.controls.push(words),
+    );
     this.nextId = 2;
     this.events = []; // 收到的事件：[对象, 名称, ...参数]
     this.seat = this.add("wl_seat", 9);
@@ -120,8 +124,14 @@ class Program {
   }
 
   draw(surface, width, height) {
-    this.request(surface, "attach", Object.assign(this.add("wl_buffer"), { width, height }));
+    this.update(surface, { width, height, rects: [[0, 0, width, height]], data: stored(new Uint8Array(width * height * 4)) });
+    this.request(surface, "attach", this.add("wl_buffer"));
     this.request(surface, "commit");
+  }
+
+  /** 转发程序发来的画面。 */
+  update(surface, update) {
+    this.compositor.update(this.client, { surface: surface.id, opaque: true, video: false, key: false, ...update });
   }
 
   /** 新窗口；给了大小就立刻画出来。 */
