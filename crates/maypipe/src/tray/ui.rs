@@ -250,7 +250,9 @@ fn to_image(icon: &Icon) -> Option<Retained<NSImage>> {
                 )
             }?;
             let target = unsafe { std::slice::from_raw_parts_mut(bitmap.bitmapData(), rgba.len()) };
-            for (target, source) in target.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            for (target, source) in
+                target.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0.iter())
+            {
                 // The bitmap needs premultiplied alpha.
                 let alpha = source[3] as u16;
                 for channel in 0..3 {

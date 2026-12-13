@@ -92,7 +92,7 @@ fn draw(layers: &[(&NSImage, NSRect)]) -> Option<Retained<NSBitmapImageRep>> {
 /// Translucent shadows do not count; a fully transparent image has no bounds.
 fn opaque_bounds(rgba: &[u8], width: usize) -> Option<(usize, usize, usize, usize)> {
     let mut bounds: Option<(usize, usize, usize, usize)> = None;
-    for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+    for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
         if pixel[3] >= 128 {
             let (x, y) = (i % width, i / width);
             let (l, t, r, b) = bounds.unwrap_or((x, y, x + 1, y + 1));

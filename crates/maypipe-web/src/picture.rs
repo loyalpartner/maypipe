@@ -246,7 +246,7 @@ impl Picture {
         self.opaque
             || (area.y..area.y + area.height).all(|y| {
                 let row = &self.pixels[self.span(y, area.x, area.width)];
-                row.chunks_exact(4).fold(255, |alpha, pixel| alpha & pixel[3]) == 255
+                row.as_chunks::<4>().0.iter().fold(255, |alpha, pixel| alpha & pixel[3]) == 255
             })
     }
 }
@@ -289,7 +289,7 @@ mod tests {
     fn large_change_is_video_then_lossless_after_settling() {
         let now = Instant::now();
         let (mut picture, mut pixels) = start(now);
-        pixels.chunks_exact_mut(4).for_each(|pixel| pixel[0] = 1);
+        pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[0] = 1);
         picture.update(&pixels, WIDTH * 4, now);
         assert_eq!(picture.next(now, true), Update::Video(vec![picture.whole()]));
         assert_eq!(picture.next(now, true), Update::Later(now + SETTLE));
@@ -309,7 +309,7 @@ mod tests {
         for value in 0..4 {
             now += Duration::from_millis(30);
             fill(&mut pixels, rect, value);
-            pixels.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+            pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
             picture.update(&pixels, WIDTH * 4, now);
             video.push(matches!(picture.next(now, true), Update::Video(_)));
         }
@@ -329,7 +329,7 @@ mod tests {
         assert!(matches!(picture.next(now, true), Update::Video(_)));
         picture.video_failed(now);
         assert_eq!(picture.next(now, true), Update::Lossless(vec![picture.whole()]));
-        pixels.chunks_exact_mut(4).for_each(|pixel| pixel[0] = 1);
+        pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[0] = 1);
         picture.update(&pixels, WIDTH * 4, now + VIDEO_RETRY);
         assert!(matches!(picture.next(now + VIDEO_RETRY, true), Update::Video(_)));
     }
@@ -338,7 +338,7 @@ mod tests {
     fn busy_corner_does_not_delay_refinement() {
         let mut now = Instant::now();
         let (mut picture, mut pixels) = start(now);
-        pixels.chunks_exact_mut(4).for_each(|pixel| pixel[0] = 1);
+        pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[0] = 1);
         picture.update(&pixels, WIDTH * 4, now);
         assert!(matches!(picture.next(now, true), Update::Video(_)));
         now += SETTLE;

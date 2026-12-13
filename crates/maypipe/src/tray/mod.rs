@@ -758,7 +758,7 @@ fn pixels(properties: &Properties, name: &str) -> Option<Icon> {
     let (width, height, mut pixels) =
         usable.min_by_key(|(width, _, _)| if *width >= WANTED { *width } else { i32::MAX - width })?;
     // Network byte order ARGB to RGBA
-    pixels.chunks_exact_mut(4).for_each(|pixel| pixel.rotate_left(1));
+    pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel.rotate_left(1));
     Some(Icon::Pixels(width as usize, height as usize, pixels))
 }
 

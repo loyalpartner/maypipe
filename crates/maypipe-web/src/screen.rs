@@ -183,7 +183,7 @@ impl Screen {
         match kind {
             PROTOCOL => return self.protocol(body, output),
             INJECT => {
-                for id in body.chunks_exact(4) {
+                for id in body.as_chunks::<4>().0 {
                     self.queue.push_back(word(id, 0)? as i32);
                 }
             }
