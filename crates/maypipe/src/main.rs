@@ -19,7 +19,7 @@ use std::{
     ffi::OsString,
     os::unix::{net::UnixListener, process::ExitStatusExt},
     path::Path,
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
     sync::{
         atomic::{AtomicI32, Ordering},
         mpsc,
@@ -145,6 +145,14 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         args = args::move_ssh_options_before_host(args);
     }
     let ssh = args::ssh_destination(&args);
+    if ssh.is_none() && web.is_none() && !args::has_other_mode(&args) {
+        return Err(pick(
+            "which machine should it connect to? For example: maypipe ssh user@host\n\
+             See maypipe --help for more.",
+            "要连接哪台机器？例如: maypipe ssh user@host\n更多用法见 maypipe --help。",
+        )
+        .into());
+    }
     if daemon && ssh.is_none() {
         return Err(pick("-d only works with ssh", "-d 只能用于 ssh 方式").into());
     }
@@ -156,6 +164,18 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     if let Some(ssh) = ssh.as_ref().filter(|_| daemon) {
         shared::start(ssh).map_err(|err| err as Box<dyn std::error::Error>)?;
         if args::has_program(&args) {
+            // nothing it prints in the background is seen, so find problems first
+            if let Some(check) = args::remote_check(&args) {
+                let shared = shared::find(ssh).map(|dir| shared::ssh_options(&dir));
+                let status = Command::new("ssh")
+                    .args(shared.iter().flatten())
+                    .args(check)
+                    .stdin(Stdio::null())
+                    .status()?;
+                if !status.success() {
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+            }
             shared::launch(&args)?;
         }
         std::process::exit(0);

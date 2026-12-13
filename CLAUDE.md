@@ -50,7 +50,7 @@ Processes communicate through the session directory: sockets, plus files that di
 
 **Files.** Files are transferred over a separate connection by a shell script run on the remote side (`remote/files.rs`, `files.sh`), and only then pasted or dropped for the user (`input/files.rs`, `input/drop.rs`). Never take focus to finish a paste; leave a button in the notice instead.
 
-**Remote scripts.** `remote_ibus.sh` and `remote_tray.sh` are embedded inside single quotes and must not contain any.
+**Remote scripts.** `remote/start.sh` (checks what is missing, then starts waypipe) and `tray/remote_tray.sh` are embedded inside single quotes and must not contain any.
 
 ## Conventions
 

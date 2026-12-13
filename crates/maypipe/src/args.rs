@@ -2,6 +2,8 @@
 
 use std::{ffi::OsString, path::Path};
 
+use crate::i18n::pick;
+
 /// Single-letter ssh options that take a value, see `man ssh`.
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
@@ -30,8 +32,9 @@ pub fn add_ssh_options(args: &mut Vec<OsString>, options: [OsString; 4]) {
     }
 }
 
-/// Lets remote programs use the Mac's input method. `tray` is the tray's session name, which marks
-/// the programs it is responsible for, see `tray/mod.rs`.
+/// Starts the remote waypipe through `start.sh`, which explains what is missing and lets remote
+/// programs use the Mac's input method. `tray` is the tray's session name, which marks the programs
+/// it is responsible for, see `tray/mod.rs`.
 ///
 /// Remote machines often set variables such as `GTK_IM_MODULE=fcitx`, which makes programs use the
 /// remote input method and show its candidate window on the remote screen. Without them, programs
@@ -45,20 +48,18 @@ pub fn set_remote_environment(
     tray: Option<&str>,
 ) -> Vec<OsString> {
     let Some((start, _)) = locate_host(&args) else { return args };
-    // Leave it alone if the user specified the remote waypipe.
-    if args[..start].iter().any(|a| a.to_string_lossy().starts_with("--remote-bin")) {
+    if has_remote_bin(&args[..start]) {
         return args;
     }
-    let mut waypipe = "waypipe".to_owned();
+    let mut variables = String::new();
     if let Some(local) = ibus {
         // The local directory name is random, so reuse it to keep the remote one unique too.
         let session = local.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
         let remote = format!("/tmp/{session}-ibus");
         args.splice(start..start, ["-R".into(), format!("{remote}:{}", local.display()).into()]);
-        waypipe = format!("{} {remote}", inline_script(include_str!("input/remote_ibus.sh")));
-    } else {
-        waypipe.insert_str(0, "env -u GTK_IM_MODULE -u QT_IM_MODULE -u QT_IM_MODULES ");
+        variables = format!("ibus={remote}");
     }
+    let mut waypipe = start_script(&variables);
     if let Some(session) = tray {
         waypipe.insert_str(0, &format!("env MAYPIPE_SESSION={session} "));
     }
@@ -66,10 +67,43 @@ pub fn set_remote_environment(
     args
 }
 
+/// The ssh arguments that check whether the program can be started, and explain what is missing if
+/// not. `None` if the user specified the remote waypipe.
+pub fn remote_check(args: &[OsString]) -> Option<Vec<OsString>> {
+    let (start, host) = locate_host(args)?;
+    if has_remote_bin(&args[..start]) {
+        return None;
+    }
+    let mut check = args[start..=host].to_vec();
+    check.push(start_script("check=1").into());
+    check.extend(runs_x11(args).then(|| "--xwls".into()));
+    check.push("server".into());
+    check.extend(args[host + 1..].iter().find(|arg| *arg != "--").cloned());
+    Some(check)
+}
+
+/// Whether the user specified the remote waypipe, which is then left alone.
+fn has_remote_bin(options: &[OsString]) -> bool {
+    options.iter().any(|arg| arg.to_string_lossy().starts_with("--remote-bin"))
+}
+
+fn start_script(variables: &str) -> String {
+    let chinese = pick("", "1");
+    let script = include_str!("remote/start.sh");
+    format!("{} sh", inline_script(&format!("chinese={chinese} check= ibus= {variables}\n{script}")))
+}
+
 /// Turns a script into a single command, to be followed by `$0` and the other arguments.
 pub fn inline_script(script: &str) -> String {
-    let lines: Vec<_> = script.lines().filter(|line| !line.starts_with('#')).collect();
+    let lines: Vec<_> =
+        script.lines().filter(|line| !line.is_empty() && !line.trim_start().starts_with('#')).collect();
     format!("sh -c '{}'", lines.join("\n"))
+}
+
+/// Whether waypipe is asked for something that needs no remote machine.
+pub fn has_other_mode(args: &[OsString]) -> bool {
+    const OTHER: [&str; 7] = ["server", "client", "bench", "-h", "--help", "-V", "--version"];
+    args.iter().any(|arg| OTHER.iter().any(|other| arg == other))
 }
 
 /// Whether X11 programs will be run.
@@ -170,7 +204,7 @@ mod tests {
             let args = ["ssh", "u@h", "foot"].map(OsString::from).to_vec();
             set_remote_environment(args, None, tray)[1].to_string_lossy().into_owned()
         };
-        assert!(remote_bin(Some("maypipe-ab")).starts_with("env MAYPIPE_SESSION=maypipe-ab env -u"));
+        assert!(remote_bin(Some("maypipe-ab")).starts_with("env MAYPIPE_SESSION=maypipe-ab sh -c"));
         assert!(!remote_bin(None).contains("MAYPIPE_SESSION"));
     }
 
@@ -202,13 +236,23 @@ mod tests {
         assert!(runs_x11(&args));
         assert!(!runs_x11(&args[1..]));
         let args = set_remote_environment(args, Some(Path::new("/var/maypipe-ab/ibus")), None);
-        assert!(args[1].to_str().unwrap().ends_with("' /tmp/maypipe-ab-ibus"));
+        assert!(args[1].to_str().unwrap().contains("ibus=/tmp/maypipe-ab-ibus\n"));
         assert_eq!(args[3..7], ["ssh", "-R", "/tmp/maypipe-ab-ibus:/var/maypipe-ab/ibus", "-p"]);
     }
 
     #[test]
+    fn the_check_names_the_program() {
+        let check = |line: &str| {
+            let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+            remote_check(&args).map(|args| [&args[..3], &args[4..]].concat().join(" ".as_ref()))
+        };
+        assert_eq!(check("--xwls ssh -p 22 u@h -- xterm -x").unwrap(), "-p 22 u@h --xwls server xterm");
+        assert_eq!(check("--remote-bin x ssh -p 22 u@h foot"), None);
+    }
+
+    #[test]
     fn remote_script_can_be_quoted() {
-        assert!(!include_str!("input/remote_ibus.sh").contains('\''));
+        assert!(!include_str!("remote/start.sh").contains('\''));
     }
 
     #[test]
