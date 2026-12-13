@@ -4,7 +4,10 @@ use std::{
     cell::Cell,
     error::Error,
     ffi::{OsStr, OsString},
+    fs::OpenOptions,
     future::Future,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::pin,
     time::{Duration, SystemTime},
@@ -94,6 +97,16 @@ impl Target {
         format!("https://{host}").into()
     }
 
+    /// 传文件用的 curl 配置，见 [`Remote`](crate::remote::files::Remote)。只有自己能读。
+    pub fn save_curl_config(&self, path: &Path) -> std::io::Result<()> {
+        let url = self.url.replacen("ws", "http", 1) + "/files";
+        // curl 的引号里只有反斜杠和引号要转义
+        let quote = |text: String| text.replace('\\', r"\\").replace('"', r#"\""#);
+        let header = quote(format!("Authorization: Bearer {}", self.token));
+        let config = format!("url = \"{}\"\nheader = \"{header}\"\n", quote(url));
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(config.as_bytes())
+    }
+
     /// 给了 `session` 就接回那个会话，否则开始新的。
     async fn connect(
         &self,
@@ -128,14 +141,20 @@ impl Target {
     /// 一直试到连上为止，只有被明确拒绝时才放弃。
     async fn reconnect(&self, session: &HeaderValue) -> Result<Socket, String> {
         let mut delay = Duration::from_secs(1);
+        let mut failures = 0;
+        let mut last_failure = String::new();
         loop {
             match self.connect(Some(session)).await {
                 Ok((socket, _)) => {
-                    tracing::warn!("重新连上了");
+                    tracing::warn!("重新连上了（之前失败 {failures} 次，最后一次: {last_failure:?}）");
                     return Ok(socket);
                 }
                 Err(ConnectError::Refused(reason)) => return Err(reason),
-                Err(ConnectError::Unreachable(reason)) => tracing::info!("还没连上: {reason}"),
+                Err(ConnectError::Unreachable(reason)) => {
+                    tracing::info!("还没连上: {reason}");
+                    failures += 1;
+                    last_failure = reason;
+                }
             }
             sleep(delay).await;
             delay = (delay * 2).min(MAX_RETRY_DELAY);

@@ -1,7 +1,7 @@
 //! 用户配置：`$XDG_CONFIG_HOME/maypipe/config.toml`，默认在 `~/.config` 下。没有文件就全用默认值。
 
 use std::{
-    io,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -16,6 +16,7 @@ pub struct Config {
     pub scroll: Scroll,
     pub border: Border,
     pub watermark: Watermark,
+    pub clipboard: Clipboard,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -42,6 +43,9 @@ impl Display {
 pub struct Appearance {
     border: Border,
     watermark: Watermark,
+    /// 旧的服务端没有
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clipboard: Option<Clipboard>,
 }
 
 impl Appearance {
@@ -83,6 +87,60 @@ pub struct Watermark {
     pub enabled: bool,
     #[serde(deserialize_with = "opacity")]
     pub opacity: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Clipboard {
+    /// 一次复制的文件合计不超过它，粘贴时就直接传，否则先问。
+    pub auto_transfer_limit: ByteSize,
+    /// 传过的文件在两边的缓存目录里保留几天，过期的在下次传文件时删掉。
+    #[serde(deserialize_with = "keep_days")]
+    pub keep_days: u32,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self { auto_transfer_limit: ByteSize(2_000_000), keep_days: 7 }
+    }
+}
+
+/// 字节数，写作 `"2MB"`。和访达一样，1 KB 是 1000 字节。
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct ByteSize(pub u64);
+
+const SIZE_UNITS: [(&str, u64); 4] = [("GB", 1_000_000_000), ("MB", 1_000_000), ("KB", 1000), ("B", 1)];
+
+impl fmt::Display for ByteSize {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (unit, size) = SIZE_UNITS.into_iter().find(|(_, size)| self.0 >= *size).unwrap_or(("B", 1));
+        let tenths = self.0.saturating_mul(10) / size;
+        match tenths % 10 {
+            0 => write!(f, "{} {unit}", tenths / 10),
+            tenth => write!(f, "{}.{tenth} {unit}", tenths / 10),
+        }
+    }
+}
+
+impl Serialize for ByteSize {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}B", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let upper = text.trim().to_uppercase();
+        let (number, unit) = SIZE_UNITS
+            .iter()
+            .find_map(|(name, size)| Some((upper.strip_suffix(name)?, *size)))
+            .unwrap_or((&upper, 1));
+        match number.trim().parse::<f64>() {
+            Ok(number) if number.is_finite() && number >= 0.0 => Ok(Self((number * unit as f64) as u64)),
+            _ => Err(D::Error::custom(format!("不认识大小 \"{text}\"，可以写 \"2MB\"，\"0\" 表示每次都问"))),
+        }
+    }
 }
 
 /// 红、绿、蓝，0 到 1。
@@ -162,8 +220,16 @@ fn opacity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> 
     in_range(deserializer, 0.0, 1.0)
 }
 
-fn in_range<'de, D: Deserializer<'de>>(deserializer: D, min: f64, max: f64) -> Result<f64, D::Error> {
-    let value = f64::deserialize(deserializer)?;
+fn keep_days<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    in_range(deserializer, 1, 365)
+}
+
+fn in_range<'de, D, T>(deserializer: D, min: T, max: T) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + PartialOrd + fmt::Display + Copy,
+{
+    let value = T::deserialize(deserializer)?;
     if (min..=max).contains(&value) {
         Ok(value)
     } else {
@@ -172,8 +238,11 @@ fn in_range<'de, D: Deserializer<'de>>(deserializer: D, min: f64, max: f64) -> R
 }
 
 impl Config {
-    /// 返回是否有变化。
+    /// 返回边框或水印是否有变化。
     pub fn set_appearance(&mut self, new: Appearance) -> bool {
+        if let Some(clipboard) = new.clipboard {
+            self.clipboard = clipboard;
+        }
         let changed = self.border != new.border || self.watermark != new.watermark;
         (self.border, self.watermark) = (new.border, new.watermark);
         changed
@@ -237,6 +306,26 @@ mod tests {
         assert!(config.set_appearance(appearance));
         assert!(!config.set_appearance(copy));
         assert_eq!(config.border, Border { enabled: true, color: Color::rgb(0xff8a00), width: 4.0 });
+
+        let text = text.replacen('{', r#"{"clipboard":{"auto_transfer_limit":"5MB"},"#, 1);
+        let appearance: Appearance = serde_json::from_str(&text).unwrap();
+        let copy = serde_json::from_str(&serde_json::to_string(&appearance).unwrap()).unwrap();
+        assert!(!config.set_appearance(copy));
+        assert_eq!(config.clipboard, Clipboard { auto_transfer_limit: ByteSize(5_000_000), keep_days: 7 });
+    }
+
+    #[test]
+    fn sizes_have_units() {
+        let limit = |text: &str| {
+            parse(&format!("[clipboard]\nauto_transfer_limit = \"{text}\""))
+                .map(|c| c.clipboard.auto_transfer_limit.0)
+        };
+        assert_eq!(parse("").unwrap().clipboard.auto_transfer_limit.0, 2_000_000);
+        let sizes = ["0", "1.5 mb", "20MB", "3KB", "1GB"].map(|text| limit(text).unwrap());
+        assert_eq!(sizes, [0, 1_500_000, 20_000_000, 3000, 1_000_000_000]);
+        assert!(limit("-1MB").is_err() && limit("很大").is_err() && limit("").is_err());
+        let shown = [0, 999, 35_240_000, 2_000_000, 1_000_000_000].map(|size| ByteSize(size).to_string());
+        assert_eq!(shown, ["0 B", "999 B", "35.2 MB", "2 MB", "1 GB"]);
     }
 
     #[test]
@@ -254,6 +343,7 @@ mod tests {
             "[border]\nwidth = 0",
             "[scroll]\ntrackpad_speed = 0",
             "[watermark]\nopacity = 1.5",
+            "[clipboard]\nkeep_days = 0",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }

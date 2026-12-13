@@ -17,7 +17,7 @@ use crate::{
     config::Appearance,
     input::{
         clipboard::{Content, Version},
-        ibus, ime,
+        files, ibus, ime,
         text_input::Composition,
     },
     wayland::state::App,
@@ -39,7 +39,7 @@ pub enum Event {
     Fullscreen { win: u64, on: bool },
     AppResigned,
     LayoutChanged,
-    FetchSelection(String),
+    FetchSelection(Vec<String>), // 依次尝试这些格式
     SetPasteboard(Content, Version),
     ToggleMaximize { win: u64 },
     Compose(Composition),
@@ -48,6 +48,9 @@ pub enum Event {
     HostName(String),
     Appearance(Appearance),
     Disconnected(bool),
+    Files(files::Message),
+    PasteUploaded,
+    NoticeAnswered { id: u32, confirmed: bool },
     Tick,
     Quit,
 }

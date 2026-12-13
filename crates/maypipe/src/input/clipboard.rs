@@ -1,4 +1,4 @@
-//! 双向剪贴板，支持文本和图片。
+//! 双向剪贴板，支持文本、图片和文件。文件怎么传见 [`super::files`]。
 //!
 //! Mac 上的内容等远端真正粘贴时才读取和传输；远端的内容则在复制时就取回来。
 
@@ -6,15 +6,16 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::PathBuf,
 };
 
 use dispatch2::DispatchQueue;
-use objc2::AnyThread;
+use objc2::{runtime::ProtocolObject, AnyThread};
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardType, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use smithay::{
     delegate_data_device,
     input::Seat,
@@ -29,11 +30,16 @@ use smithay::{
 
 use crate::{
     mac::ui::{self, Event},
+    remote::files,
     wayland::state::App,
 };
 
 /// 按优先顺序排列。
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+/// 内容是文件在远端的路径
+const URI_LIST: &str = "text/uri-list";
+/// GTK 3 的文件管理器只认这个
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const PNG_MIME: &str = "image/png";
 /// PNG 不用转换，优先；其余是 Mac 也能解码的格式。
 const IMAGE_MIMES: [&str; 5] = [PNG_MIME, "image/jpeg", "image/webp", "image/tiff", "image/bmp"];
@@ -43,6 +49,10 @@ const IMAGE_MIMES: [&str; 5] = [PNG_MIME, "image/jpeg", "image/webp", "image/tif
 pub enum Content {
     Text(String),
     Png(Vec<u8>),
+    /// 远端的路径，还没取回来
+    RemoteFiles(Vec<String>),
+    /// 已经取到 Mac 上的
+    Files(Vec<PathBuf>),
 }
 
 impl Content {
@@ -50,6 +60,9 @@ impl Content {
     fn decode(mime: &str, bytes: Vec<u8>) -> Option<Self> {
         if bytes.is_empty() {
             None
+        } else if mime == URI_LIST {
+            let paths = files::paths_from_uris(&String::from_utf8_lossy(&bytes));
+            (!paths.is_empty()).then_some(Self::RemoteFiles(paths))
         } else if mime == PNG_MIME {
             Some(Self::Png(bytes))
         } else if IMAGE_MIMES.contains(&mime) {
@@ -70,15 +83,22 @@ pub struct Version {
 
 impl App {
     pub fn offer_pasteboard(&mut self) {
-        let count = pasteboard_change_count();
-        if count == self.pasteboard_seen {
-            return;
+        if pasteboard_change_count() != self.pasteboard_seen {
+            self.announce_pasteboard();
         }
+    }
+
+    /// 告诉远端 Mac 剪贴板里有哪些格式。
+    pub fn announce_pasteboard(&mut self) {
+        self.files.was_read = false;
+        let count = pasteboard_change_count();
         let mut mimes = Vec::new();
         if pasteboard_has(&[unsafe { NSPasteboardTypeString }]) {
             mimes.extend(TEXT_MIMES.map(String::from));
         }
-        if pasteboard_has(&unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] }) {
+        if self.files.remote.is_some() && pasteboard_has_files() {
+            mimes.extend([URI_LIST, GNOME_FILES].map(String::from));
+        } else if pasteboard_has(&unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] }) {
             mimes.push(PNG_MIME.into());
         }
         // 程序先清空再放内容，可能正好在中间，所以没内容时不算看过。
@@ -88,7 +108,11 @@ impl App {
         }
     }
 
-    pub fn fetch_selection(&mut self, mime: String) {
+    pub fn fetch_selection(&mut self, mut mimes: Vec<String>) {
+        if mimes.is_empty() {
+            return;
+        }
+        let mime = mimes.remove(0);
         let mut fds = [0; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return;
@@ -112,23 +136,35 @@ impl App {
                 Some(content) => {
                     DispatchQueue::main().exec_async(move || ui::post(Event::SetPasteboard(content, version)))
                 }
-                None => tracing::debug!("远端剪贴板的 {mime} 为空或无法解码"),
+                None => {
+                    tracing::debug!("远端剪贴板的 {mime} 为空或无法解码");
+                    DispatchQueue::main().exec_async(move || ui::post(Event::FetchSelection(mimes)));
+                }
             }
         });
     }
 
     /// `version` 是开始取的时候的版本。
-    pub fn store_pasteboard(&mut self, content: &Content, version: Version) {
+    pub fn store_pasteboard(&mut self, content: Content, version: Version) {
         // 图片要传几秒，这期间可能又复制了别的，不能盖掉。
         if version != self.clipboard_version() {
             return;
         }
-        set_pasteboard(content);
+        if let Content::RemoteFiles(paths) = content {
+            return self.remote_files_copied(paths, version);
+        }
+        set_pasteboard(&content);
         // 这次变化是我们自己写的，不用再通告回远端。
         self.pasteboard_seen = pasteboard_change_count();
+        self.pasteboard_written = self.pasteboard_seen;
     }
 
-    fn clipboard_version(&self) -> Version {
+    /// 剪贴板里是从远端取来的内容。
+    pub fn pasteboard_is_ours(&self) -> bool {
+        self.pasteboard_written == pasteboard_change_count()
+    }
+
+    pub fn clipboard_version(&self) -> Version {
         Version { remote: self.remote_copies, mac: pasteboard_change_count() }
     }
 }
@@ -145,12 +181,16 @@ impl SelectionHandler for App {
         self.remote_copies = self.remote_copies.wrapping_add(1);
         let offered = source.mime_types();
         // 两者都有时只取文本：多半是表格、文档之类，图片只是它的预览。
-        let wanted = TEXT_MIMES.iter().chain(&IMAGE_MIMES).find(|w| offered.iter().any(|o| o == *w));
-        if let Some(mime) = wanted {
-            // 此刻 Smithay 还没登记新的 selection，排到这一轮之后再取。
-            let mime = mime.to_string();
-            DispatchQueue::main().exec_async(move || ui::post(Event::FetchSelection(mime)));
+        let is_offered = |wanted: &&&str| offered.iter().any(|mime| mime == **wanted);
+        let mut mimes: Vec<_> = TEXT_MIMES.iter().chain(&IMAGE_MIMES).find(is_offered).into_iter().collect();
+        // 文件管理器还会给出路径的文本，所以先看是不是文件。网址也用这种格式，那就还是取文本。
+        // 只有图片时按图片取，才能贴进文档里。
+        if !mimes.iter().any(|mime| IMAGE_MIMES.contains(mime)) {
+            mimes.splice(..0, Some(&URI_LIST).filter(is_offered));
         }
+        // 此刻 Smithay 还没登记新的 selection，排到这一轮之后再取。
+        let mimes = mimes.into_iter().map(|mime| mime.to_string()).collect();
+        DispatchQueue::main().exec_async(move || ui::post(Event::FetchSelection(mimes)));
     }
 
     fn send_selection(
@@ -161,8 +201,20 @@ impl SelectionHandler for App {
         _seat: Seat<Self>,
         _data: &(),
     ) {
-        if mime != PNG_MIME {
-            if let Some(text) = pasteboard_text() {
+        if mime == URI_LIST || mime == GNOME_FILES {
+            if let Some(paths) = self.read_uploaded_files() {
+                let uris: Vec<_> = paths.iter().map(|path| files::uri(path)).collect();
+                let list = if mime == URI_LIST {
+                    uris.join("\r\n") + "\r\n"
+                } else {
+                    format!("copy\n{}", uris.join("\n"))
+                };
+                write_to_fd(fd, || Some(list.into_bytes()));
+            }
+        } else if mime != PNG_MIME {
+            // 和 Linux 的文件管理器一样，文件的文本是它的路径；没传过去就只有文件名。
+            let paths = self.uploaded_files().map(|paths| paths.join("\n"));
+            if let Some(text) = paths.or_else(pasteboard_text) {
                 write_to_fd(fd, || Some(text.into_bytes()));
             }
         } else if let Some(png) = pasteboard_data(unsafe { NSPasteboardTypePNG }) {
@@ -205,13 +257,26 @@ fn to_png(image: &[u8]) -> Option<Vec<u8>> {
     Some(png.to_vec())
 }
 
-fn pasteboard_change_count() -> isize {
+pub fn pasteboard_change_count() -> isize {
     NSPasteboard::generalPasteboard().changeCount()
 }
 
 /// 只看类型不读内容：读内容会触发系统的粘贴授权提示，留到远端真正粘贴时再读。
 fn pasteboard_has(types: &[&NSPasteboardType]) -> bool {
     NSPasteboard::generalPasteboard().availableTypeFromArray(&NSArray::from_slice(types)).is_some()
+}
+
+pub fn pasteboard_has_files() -> bool {
+    pasteboard_has(&[unsafe { NSPasteboardTypeFileURL }])
+}
+
+pub fn pasteboard_files() -> Vec<PathBuf> {
+    let items = NSPasteboard::generalPasteboard().pasteboardItems();
+    let urls = items.iter().flatten().filter_map(|item| {
+        let url = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+        NSURL::URLWithString(&url)?.path().map(|path| PathBuf::from(path.to_string()))
+    });
+    urls.collect()
 }
 
 fn pasteboard_text() -> Option<String> {
@@ -229,6 +294,12 @@ fn set_pasteboard(content: &Content) {
         Content::Text(text) => {
             pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
         }
+        Content::Files(paths) => {
+            let urls = paths.iter().filter_map(NSURL::from_file_path);
+            let urls: Vec<_> = urls.map(ProtocolObject::from_retained).collect();
+            pb.writeObjects(&NSArray::from_retained_slice(&urls))
+        }
+        Content::RemoteFiles(_) => unreachable!("要先取回来"),
         Content::Png(png) => {
             pb.setData_forType(Some(&NSData::with_bytes(png)), unsafe { NSPasteboardTypePNG })
         }

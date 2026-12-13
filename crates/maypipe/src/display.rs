@@ -25,6 +25,7 @@ use crate::{
     config::{Appearance, Config},
     input::ibus,
     mac::{dock::Dock, ui},
+    remote::files::Remote,
     wayland::state::{App, ClientState},
 };
 
@@ -114,6 +115,7 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
         Config::default()
     });
     let appearance = PathBuf::from(std::env::var_os(APPEARANCE).ok_or("缺少窗口外观的路径")?);
+    let remote = appearance.parent().and_then(|session_dir| Remote::new(&ssh, session_dir));
     if let Some(new) = Appearance::load(&appearance) {
         config.set_appearance(new);
     }
@@ -121,6 +123,7 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     let mut app = App::new(&display.handle(), mtm, dock, config)?;
     app.text_inputs.ibus = connect_ibus()?;
     app.request_host_name();
+    app.files.remote = remote;
     display.handle().insert_client(stream, Arc::new(ClientState::default()))?;
 
     let fd = display.backend().poll_fd().as_raw_fd();

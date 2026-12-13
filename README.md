@@ -40,6 +40,8 @@ maypipe -c zstd=6 https://令牌@主机
 | Cmd+C / V | 转成 Ctrl+C / V，终端里是 Ctrl+Shift+C / V |
 | Cmd+A / X / Z | 转成 Ctrl+A / X / Z（终端里不转换） |
 
+可以复制粘贴文件：在访达里复制，到远端程序里按 Cmd+V（终端里会粘贴出文件在远端的路径）；或者在远端程序里复制，到访达里粘贴。用右键菜单粘贴文件时，要先按过一次 Cmd+V 传好。较大的文件会先问一下，传的时候也可以取消，进度显示在窗口顶部和 Dock 图标上，传好后自动粘贴；传的时候打了字、点了别处或切走了，就不再自动粘贴，提示会让你再按一次 Cmd+V；合计不能超过 1 GB。ssh 要输密码的主机，先用 `maypipe -d` 连上才能传。传过的文件留在远端的 `~/.cache/maypipe/files` 和 Mac 的 `~/Library/Caches/maypipe/files`，默认保留 7 天，过期的在下次传文件时删掉。
+
 Mac 顶部的「窗口」菜单可以最小化、最大化、全屏和关闭当前窗口；自绘标题栏的程序（如 GTK），在标题栏上点右键也会弹出它。
 
 一条连接里可以同时开多个程序，每个程序在 Dock 和 Cmd+Tab 里都有自己的名称和图标，图标右下角的粉色小「m」表示它来自远端。图标按远端正在用的图标主题来找。第一次启动某个程序要先取名称和图标，会慢一两秒；之后先用缓存，同时在后台更新。
@@ -77,6 +79,10 @@ width = 3            # 1 到 20，默认 3；盖在窗口最外圈的内容上�
 [watermark]
 enabled = true       # 默认 false
 opacity = 0.6        # 0 到 1，默认 0.6
+
+[clipboard]
+auto_transfer_limit = "2MB"   # 默认 2MB；一次复制的文件合计不超过它就直接传，否则先问；"0" 表示每次都问
+keep_days = 7        # 1 到 365，默认 7；传过的文件在两边的缓存目录里保留几天
 ```
 
 ## 限制
@@ -84,7 +90,7 @@ opacity = 0.6        # 0 到 1，默认 0.6
 - 输入法要求程序支持 Wayland 的 text-input-v3；X11 程序要有 IBus 模块，只支持 XIM 的（如 xterm）不行。
 - 画面走共享内存，不适合视频和 3D。
 - 托盘图标只支持 StatusNotifierItem 协议，老式的 X11 托盘图标不行。
-- 剪贴板支持文本和图片，不支持文件和带格式的文本。
+- 剪贴板支持文本、图片和文件，不支持文件夹和带格式的文本。
 
 ## 代码结构
 
@@ -105,6 +111,7 @@ remote/          连接远端
   websocket.rs   不用 ssh，经 WebSocket 连接远端
   shared.rs      多路复用：后台保持共用的 ssh 连接
   app_info.rs    到远端查询程序名称、图标（带缓存）和主机名
+  files.rs       和远端互传文件
 
 wayland/         Wayland 服务端
   state.rs       Smithay 协议回调、画面节奏、键盘焦点
@@ -115,6 +122,7 @@ mac/             窗口、绘制和 Dock
   window.rs      surface 与 NSWindow 的对应、尺寸同步、弹窗定位
   metal.rs       纹理增量上传与合成
   decoration.rs  窗口边框和主机名水印
+  notice.rs      窗口顶部带按钮的提示条
   dock.rs        在 Dock 里的名称和图标
   icon.rs        调整图标大小、加角标
   cursor.rs      光标
@@ -126,7 +134,8 @@ input/           输入和剪贴板
   ibus.rs        冒充远端的 IBus 输入法，供 X11 程序输入
   keymap.rs      Mac 键码 → evdev 键码
   layout.rs      Mac 键盘布局 → XKB keymap
-  clipboard.rs   文本和图片剪贴板
+  clipboard.rs   文本、图片和文件剪贴板
+  files.rs       粘贴文件的流程：先传再粘贴，大文件先问
 
 tray/            托盘
   mod.rs         托盘进程：在远端总线上接收托盘图标

@@ -52,6 +52,7 @@ use smithay::{
 
 use crate::{
     config::Config,
+    input::files::Files,
     input::{layout::Layout, text_input::TextInputs},
     mac::{
         dock::Dock,
@@ -98,8 +99,11 @@ pub struct App {
     pub pressed_buttons: Vec<u32>,
     pub cursor: CursorImageStatus,
     pub pasteboard_seen: isize,
+    /// 最后一次由我们写入时的版本
+    pub pasteboard_written: isize,
     /// 远端程序第几次复制
     pub remote_copies: u32,
+    pub files: Files,
     pub layout: Option<Layout>,
     pub dock: Dock,
     pub config: Config,
@@ -181,12 +185,14 @@ impl App {
             pressed_buttons: Vec::new(),
             cursor: CursorImageStatus::default_named(),
             pasteboard_seen: -1,
+            pasteboard_written: -1,
             remote_copies: 0,
             layout: None,
             dock,
             config,
             host_name: None,
             disconnected: false,
+            files: Files::default(),
             text_inputs: TextInputs::default(),
             quitting: false,
             start: now,

@@ -1,6 +1,7 @@
 //! 把 Mac 的输入和窗口事件转成 Wayland 事件。
 
 pub mod clipboard;
+pub mod files;
 pub mod ibus;
 pub mod ime;
 pub mod keymap;
@@ -27,6 +28,9 @@ use crate::{
     wayland::state::App,
 };
 
+/// evdev 的编号
+const BTN_RIGHT: u32 = 0x111;
+
 /// 不含窗口操作和退出，断线时它们仍然有效。
 fn is_user_input(event: &Event) -> bool {
     matches!(
@@ -46,6 +50,9 @@ impl App {
         if self.disconnected && is_user_input(&event) {
             return;
         }
+        if matches!(event, Event::Button { pressed: true, .. } | Event::Key { pressed: true, .. }) {
+            self.user_went_on();
+        }
         match event {
             Event::Motion { win, x, y } => self.motion(win, x, y),
             Event::Leave { win } => self.leave(win),
@@ -58,6 +65,9 @@ impl App {
                 }
                 self.motion(win, x, y);
                 self.button(button, pressed);
+                if pressed && button == BTN_RIGHT {
+                    self.hint_how_to_paste();
+                }
             }
             Event::Scroll { dx, dy, precise, ended } => self.scroll(dx, dy, precise, ended),
             Event::Key { code, pressed, cmd } => self.mac_key(code, pressed, cmd),
@@ -92,12 +102,15 @@ impl App {
             }
             Event::LayoutChanged => self.follow_mac_layout(),
             Event::AppResigned => self.dismiss_popups(None),
-            Event::FetchSelection(mime) => self.fetch_selection(mime),
-            Event::SetPasteboard(content, version) => self.store_pasteboard(&content, version),
+            Event::FetchSelection(mimes) => self.fetch_selection(mimes),
+            Event::SetPasteboard(content, version) => self.store_pasteboard(content, version),
             Event::AppInfoLoaded => self.app_info_loaded(),
             Event::HostName(host) => self.host_name_known(host),
             Event::Appearance(new) => self.change_appearance(new),
             Event::Disconnected(on) => self.set_disconnected(on),
+            Event::Files(message) => self.handle_files(message),
+            Event::PasteUploaded => self.paste_into_window(),
+            Event::NoticeAnswered { id, confirmed } => self.notice_answered(id, confirmed),
             Event::Tick => self.timer_fired(),
             Event::Quit => self.quit(),
         }
@@ -186,8 +199,10 @@ impl App {
             self.sync_caps_lock(NSEvent::modifierFlags_class());
             self.update_dock();
             self.offer_pasteboard();
+            self.user_is_back();
         } else {
             self.release_all_keys();
+            self.paste_later();
             if self.key_window == Some(id) {
                 self.key_window = None;
             }
@@ -335,7 +350,16 @@ impl App {
         if pressed && cmd.is_some_and(|c| self.cmd_shortcut(c)) {
             return;
         }
+        // 照 Linux 的习惯按 Ctrl+V 也行；终端里它不是粘贴。
+        let ctrl_v = pressed && self.keyboard().modifier_state().ctrl && Some(evdev) == self.evdev_for('v');
+        if ctrl_v && !self.in_terminal(self.key_window) && self.paste_files_first() {
+            return;
+        }
         self.key(evdev, pressed);
+    }
+
+    fn evdev_for(&self, c: char) -> Option<u32> {
+        self.layout.as_ref()?.key_for(c).and_then(to_evdev)
     }
 
     /// Cmd+C/V 等按 Mac 习惯转成 Ctrl；终端里 Ctrl+C 是中断，改用 Ctrl+Shift。
@@ -345,8 +369,10 @@ impl App {
         if !allowed.contains(c) {
             return false;
         }
-        let key = self.layout.as_ref().and_then(|l| l.key_for(c)).and_then(to_evdev);
-        let Some(key) = key else { return false };
+        if c == 'v' && self.paste_files_first() {
+            return true;
+        }
+        let Some(key) = self.evdev_for(c) else { return false };
         self.key(LEFTMETA, false);
         self.key(RIGHTMETA, false);
         self.key(LEFTCTRL, true);
@@ -360,6 +386,11 @@ impl App {
         }
         self.key(LEFTCTRL, false);
         true
+    }
+
+    /// 文件传好了，补上用户按过的粘贴。
+    pub fn paste_shortcut(&mut self) {
+        self.cmd_shortcut('v');
     }
 
     fn flags(&mut self, code: u16, flags: NSEventModifierFlags) {

@@ -27,7 +27,7 @@ use std::{
 };
 
 use input::ibus;
-use remote::{shared, websocket};
+use remote::{files, shared, websocket};
 
 const USAGE: &str = "\
 maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
@@ -138,6 +138,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     let remote = match &web {
         Some(target) => {
             args = target.waypipe_args(&waypipe_socket);
+            target.save_curl_config(&dir.path().join(files::CURL_CONFIG))?;
             Some(vec![target.address()])
         }
         None => args::ssh_destination(&args),

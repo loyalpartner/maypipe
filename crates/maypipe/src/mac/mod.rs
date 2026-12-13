@@ -5,5 +5,6 @@ pub mod decoration;
 pub mod dock;
 pub mod icon;
 pub mod metal;
+pub mod notice;
 pub mod ui;
 pub mod window;
