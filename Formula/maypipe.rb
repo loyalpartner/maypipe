@@ -1,13 +1,13 @@
 class Maypipe < Formula
   desc "Show remote Linux Wayland apps as native macOS windows"
   homepage "https://github.com/loyalpartner/maypipe"
-  url "https://github.com/loyalpartner/maypipe/releases/download/v0.2.0/maypipe-0.2.0.arm64_sonoma.bottle.tar.gz"
-  sha256 "2b55d469a0925535fdb8543376f400d153c7b22c82bfd87cc9a01dc0818cc98b"
+  url "https://github.com/loyalpartner/maypipe/releases/download/v0.2.1/maypipe-0.2.1.arm64_sonoma.bottle.tar.gz"
+  sha256 "a958f5fff326f243a6f4b53b5ed311231bf5c22837fee6977c42d32d2cfe65b0"
   license all_of: ["MIT", "GPL-3.0-or-later", "MPL-2.0"]
 
   bottle do
-    root_url "https://github.com/loyalpartner/maypipe/releases/download/v0.2.0"
-    sha256 cellar: "/opt/homebrew/Cellar", arm64_sonoma: "2b55d469a0925535fdb8543376f400d153c7b22c82bfd87cc9a01dc0818cc98b"
+    root_url "https://github.com/loyalpartner/maypipe/releases/download/v0.2.1"
+    sha256 cellar: "/opt/homebrew/Cellar", arm64_sonoma: "a958f5fff326f243a6f4b53b5ed311231bf5c22837fee6977c42d32d2cfe65b0"
   end
 
   depends_on arch: :arm64
