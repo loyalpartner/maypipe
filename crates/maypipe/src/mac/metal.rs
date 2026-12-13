@@ -1,8 +1,15 @@
 //! Uploads the shared-memory pictures of Wayland surfaces to GPU textures and composites them into
 //! the window's CAMetalLayer.
 
-use std::{collections::HashMap, ptr::NonNull};
+use std::{
+    collections::HashMap,
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
+use block2::RcBlock;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::NSString;
@@ -52,6 +59,52 @@ struct Quad {
 }
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+/// How long an unused staging buffer is kept.
+const STAGING_IDLE: Duration = Duration::from_secs(1);
+
+/// Keeps a staging buffer for the next upload, because the system takes longer to provide the memory
+/// for a new one than we take to fill it. The GPU puts it here when it is done, so whatever is here
+/// can be overwritten.
+#[derive(Clone, Default)]
+struct Staging(Arc<Mutex<Option<Kept>>>);
+
+struct Kept {
+    buffer: Buffer,
+    since: Instant,
+}
+
+// Metal objects can be used and released on any thread; the bindings just do not say so.
+unsafe impl Send for Kept {}
+
+impl Staging {
+    fn take(&self, device: &ProtocolObject<dyn MTLDevice>, len: usize) -> Option<Buffer> {
+        // Small uploads do not use a large buffer, so that it is released once only they are left.
+        let fits = |kept: &mut Kept| (len..=len * 8).contains(&kept.buffer.length());
+        let kept = self.0.lock().unwrap().take_if(fits);
+        kept.map(|kept| kept.buffer)
+            .or_else(|| device.newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared))
+    }
+
+    fn put_back_after(&self, cmd: &ProtocolObject<dyn MTLCommandBuffer>, buffer: Buffer) {
+        let staging = self.clone();
+        let done = RcBlock::new(move |_| {
+            let mut kept = staging.0.lock().unwrap();
+            if kept.as_ref().is_some_and(|kept| kept.buffer.length() >= buffer.length()) {
+                return;
+            }
+            *kept = Some(Kept { buffer: buffer.clone(), since: Instant::now() });
+            let staging = staging.clone();
+            let queue =
+                DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility));
+            let _ = queue.after(DispatchTime::NOW.time(STAGING_IDLE.as_nanos() as i64), move || {
+                staging.0.lock().unwrap().take_if(|kept| kept.since.elapsed() >= STAGING_IDLE);
+            });
+        });
+        unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };
+    }
+}
 
 struct Cached {
     texture: Texture,
@@ -65,6 +118,7 @@ pub struct Renderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     textures: HashMap<ObjectId, Cached>,
+    staging: Staging,
 }
 
 pub struct Frame {
@@ -102,7 +156,7 @@ impl Renderer {
             .newRenderPipelineStateWithDescriptor_error(&desc)
             .map_err(|e| format!("failed to create the render pipeline: {e}"))?;
 
-        Ok(Self { device, queue, pipeline, textures: HashMap::new() })
+        Ok(Self { device, queue, pipeline, textures: HashMap::new(), staging: Staging::default() })
     }
 
     pub fn new_layer(&self) -> Retained<CAMetalLayer> {
@@ -243,7 +297,7 @@ impl Renderer {
                     .iter()
                     .filter_map(|r| Rect::clipped(r.loc.x, r.loc.y, r.size.w, r.size.h, size.0, size.1))
                     .collect();
-                copy_to_texture(&device, cmd, pixels, &rects, &texture)?;
+                copy_to_texture(&device, &self.staging, cmd, pixels, &rects, &texture)?;
             }
             self.textures.insert(id, Cached { texture: texture.clone(), size, format, commit });
             Some((texture, opaque))
@@ -271,6 +325,7 @@ fn new_texture(
 /// previous frame is still reading.
 fn copy_to_texture(
     device: &ProtocolObject<dyn MTLDevice>,
+    staging: &Staging,
     cmd: &ProtocolObject<dyn MTLCommandBuffer>,
     pixels: &Pixels,
     rects: &[Rect],
@@ -280,16 +335,16 @@ fn copy_to_texture(
     if total == 0 {
         return Some(());
     }
-    let staging = device.newBufferWithLength_options(total, MTLResourceOptions::StorageModeShared)?;
-    // The buffer is new, and the GPU only reads it once the commands are committed.
-    let memory = unsafe { std::slice::from_raw_parts_mut(staging.contents().as_ptr().cast::<u8>(), total) };
+    let buffer = staging.take(device, total)?;
+    // Nobody else uses the buffer, and the GPU only reads it once the commands are committed.
+    let memory = unsafe { std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u8>(), total) };
     let blit = cmd.blitCommandEncoder()?;
     let mut offset = 0;
     for rect in rects {
         let written = pixels.copy_rect(*rect, &mut memory[offset..]);
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                &staging,
+                &buffer,
                 offset,
                 rect.width * 4,
                 written,
@@ -303,6 +358,7 @@ fn copy_to_texture(
         offset += written;
     }
     blit.endEncoding();
+    staging.put_back_after(cmd, buffer);
     Some(())
 }
 
@@ -315,4 +371,40 @@ fn pixel_format(format: wl_shm::Format) -> Option<(MTLPixelFormat, bool)> {
         wl_shm::Format::Xbgr8888 => (MTLPixelFormat::RGBA8Unorm, true),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_is_reused_only_after_the_gpu_is_done() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let queue = device.newCommandQueue().unwrap();
+        let staging = Staging::default();
+        let cmd = queue.commandBuffer().unwrap();
+        let first = staging.take(&device, 100).unwrap();
+        let address = first.contents();
+        staging.put_back_after(&cmd, first);
+        assert!(staging.0.lock().unwrap().is_none());
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert!(staging.take(&device, 101).unwrap().contents() != address);
+        assert!(staging.take(&device, 1).unwrap().contents() != address);
+        assert_eq!(staging.take(&device, 50).unwrap().contents(), address);
+    }
+
+    #[test]
+    fn unused_staging_is_released() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let staging = Staging::default();
+        let cmd = device.newCommandQueue().unwrap().commandBuffer().unwrap();
+        staging.put_back_after(&cmd, staging.take(&device, 100).unwrap());
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert!(staging.0.lock().unwrap().is_some());
+        std::thread::sleep(STAGING_IDLE * 3 / 2);
+        assert!(staging.0.lock().unwrap().is_none());
+    }
 }
