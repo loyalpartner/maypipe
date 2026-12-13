@@ -41,6 +41,8 @@ export class Input {
   buttons = 0;
   modifiers = 0;
   locked = MAC ? NUM : 0;
+  /** 最近一次按的是 Cmd+Shift+V */
+  pasteWithShift = false;
   /** 正在移动或缩放的窗口，开始时鼠标的位置，以及窗口当时的位置和大小 */
   grab: { window: AppWindow; edge: number; start: Point; from: [...Point, ...Point] } | null = null;
   onKey = () => {};
@@ -241,6 +243,15 @@ export class Input {
 
   key(event: KeyboardEvent, down: boolean) {
     const { desktop } = this.compositor;
+    if (MAC && down && event.metaKey && event.key.toLowerCase() === "v") {
+      // Cmd 在桌面里是 Alt。中间夹一个 Ctrl 再松开，否则有的程序以为是单按 Alt，会打开菜单。
+      this.sendKey(event.timeStamp, KEYCODES.ControlLeft, true);
+      this.releaseKeys();
+      this.sendKey(event.timeStamp, KEYCODES.ControlLeft, false);
+      this.pasteWithShift = event.shiftKey;
+      // 交给浏览器，它随后发出 paste 事件；有的浏览器要求焦点在输入框上。
+      return this.ime.box.focus({ preventScroll: true });
+    }
     // macOS 上按着 Cmd 时收不到其他键的松开，所以先松开已按下的键。
     if (down && event.key === "Meta") this.releaseKeys((code) => !MODIFIER_KEYCODES.has(code));
     const code = (desktop ? DESKTOP_KEYCODES : KEYCODES)[event.code];
@@ -260,6 +271,17 @@ export class Input {
     if (modifier) this.updateModifiers(event);
     // 同上，之后按下的键立即松开。
     if (down && event.metaKey && !modifier) this.key(event, false);
+  }
+
+  /** 内容已经准备好，替用户按下程序的粘贴快捷键；`code` 是当前布局里 V 的位置。终端要的 Shift 照旧。 */
+  paste(code: string) {
+    const modifiers = this.pasteWithShift ? ["ControlLeft", "ShiftLeft"] : ["ControlLeft"];
+    const send = (down: boolean, ...codes: string[]) => codes.forEach((code) => this.sendKey(performance.now(), KEYCODES[code], down));
+    send(true, ...modifiers);
+    this.setModifiers(CONTROL | (this.pasteWithShift ? SHIFT : 0), this.locked);
+    send(true, code);
+    send(false, code, ...modifiers);
+    this.setModifiers(0, this.locked);
   }
 
   sendKey(time: number, code: number, down: boolean) {

@@ -4,7 +4,7 @@ import { start } from "./setup.mjs";
 
 const { Clipboard } = await import("../static/clipboard.ts");
 const TEXT = "text/plain;charset=utf-8";
-const settle = () => new Promise((done) => setTimeout(done, 20));
+const settle = () => new Promise((done) => setTimeout(done, 80));
 const decode = ({ bytes }) => new TextDecoder().decode(bytes);
 
 /** 模拟电脑的剪贴板。 */
@@ -19,10 +19,11 @@ async function sync({ state = "granted", text = "开始" } = {}) {
   navigator.clipboard = {
     async read() {
       if (mac.state === "prompt") mac.asked++;
+      if (!mac.text) return [];
       return [{ types: ["text/plain"], getType: async () => new Blob([mac.text]) }];
     },
     async write([item]) {
-      if (mac.refuse) throw new Error("没有用户操作");
+      if (mac.refuse) throw new DOMException("没有用户操作", "NotAllowedError");
       mac.text = await (await item.content["text/plain"]).text();
     },
   };
@@ -31,19 +32,20 @@ async function sync({ state = "granted", text = "开始" } = {}) {
   globalThis.document.hasFocus = () => true;
   const original = globalThis.addEventListener;
   globalThis.addEventListener = (name, listener) => (listeners[name] = listener);
-  new Clipboard(selection);
+  const clipboard = new Clipboard(selection);
   globalThis.addEventListener = original;
   await settle();
-  const fire = async (name) => {
-    listeners[name]();
+  const fire = async (name, event) => {
+    listeners[name](event);
     await settle();
   };
   const copy = async (value) => {
-    selection.replace(null, []);
-    selection.onCopy({ mime: TEXT, bytes: new TextEncoder().encode(value) });
+    const content = { mime: TEXT, bytes: new TextEncoder().encode(value) };
+    selection.replace(null, [content]);
+    selection.onCopy(content);
     await settle();
   };
-  return { mac, selection, fire, copy };
+  return { mac, selection, clipboard, fire, copy };
 }
 
 test("切回网页时，电脑上的内容变了才提供给远端", async () => {
@@ -89,4 +91,38 @@ test("浏览器暂时不准写，就等用户操作时再写；离开过网页�
   await fire("blur");
   await fire("keydown");
   assert.equal(mac.text, "电脑上新复制的");
+});
+
+test("第一次操作时先写入远端复制的内容，再读，旧内容不会盖掉它", async () => {
+  const { mac, selection, fire, copy } = await sync({ state: "prompt", text: "旧" });
+  mac.refuse = true;
+  await copy("远端");
+  mac.refuse = false;
+  await fire("pointerdown");
+  assert.equal(mac.text, "远端");
+  assert.deepEqual(selection.contents.map(decode), ["远端"]);
+});
+
+test("电脑上清空后，远端也不能再粘贴从电脑来的内容", async () => {
+  const { mac, selection, fire } = await sync({ text: "密码" });
+  mac.text = "";
+  await fire("focus");
+  assert.deepEqual(selection.contents, []);
+});
+
+test("按 Cmd+V 时不用授权；内容和远端的一样就不换", async () => {
+  const { selection, clipboard, fire } = await sync({ state: "denied" });
+  let pastes = 0;
+  clipboard.onPaste = () => pastes++;
+  const paste = (text) => fire("paste", { preventDefault() {}, clipboardData: { getData: () => text, files: [] } });
+  await paste("新的");
+  assert.deepEqual(selection.contents.map(decode), ["新的"]);
+  assert.equal(pastes, 0); // 等新内容先到
+  await new Promise((done) => setTimeout(done, 100));
+  assert.equal(pastes, 1);
+  const { version } = selection;
+  await paste("新的");
+  await paste("");
+  assert.equal(selection.version, version);
+  assert.equal(pastes, 2);
 });

@@ -83,3 +83,10 @@ test("管道两个方向的内容都完整", async () => {
   waypipe.fill(closed, large);
   assert.equal(sent.length, 0);
 });
+
+test("连接断开时，正在等内容的一方收到空内容", async () => {
+  const waypipe = new Waypipe(() => {}, () => {});
+  const content = new Promise((done) => waypipe.postMessages(new Uint8Array(), [done]));
+  waypipe.close();
+  assert.equal((await content).length, 0);
+});

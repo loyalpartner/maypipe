@@ -83,6 +83,22 @@ test("按着字母再按 Cmd，字母会松开", () => {
   assert.deepEqual(log().at(-1), [36, 0]);
 });
 
+test("Cmd+V 等浏览器给出内容后，换成 Ctrl+V；单按的 Alt 不会打开菜单", () => {
+  const { log, press, input } = typing({ desktop: true });
+  const keys = () => log().filter(([name]) => name !== "modifiers");
+  press("keydown", "MetaLeft", { metaKey: true });
+  press("keydown", "Period", { key: "v", metaKey: true });
+  assert.deepEqual(keys(), [[56, 1], [29, 1], [56, 0], [29, 0]]);
+  input.paste("Period");
+  press("keyup", "MetaLeft");
+  assert.deepEqual(keys().slice(4), [[29, 1], [52, 1], [52, 0], [29, 0]]);
+  assert.deepEqual(log().at(-1), ["modifiers", 0, 16]);
+
+  press("keydown", "Period", { key: "V", metaKey: true, shiftKey: true });
+  input.paste("Period");
+  assert.deepEqual(keys().slice(10), [[29, 1], [42, 1], [52, 1], [52, 0], [29, 0], [42, 0]]);
+});
+
 test("桌面模式下 Cmd 组合键按下后立即松开，Cmd 当作 Alt", () => {
   const { log, press } = typing({ desktop: true });
   const before = log().length;

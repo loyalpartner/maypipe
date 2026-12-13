@@ -142,6 +142,7 @@ export class Compositor {
   onLayout = () => {};
   onActivate: (surface: Surface | null) => void = () => {};
   onDestroy: (surface: Surface) => void = () => {};
+  onDisconnect: (client: Client) => void = () => {};
   onGrab: (window: AppWindow, edge: number) => void = () => {};
   onDevice: (device: Resource<"wl_pointer"> | Resource<"wl_keyboard">) => void = () => {};
 
@@ -164,6 +165,7 @@ export class Compositor {
     this.clients.delete(client);
     for (const surface of client.all("wl_surface")) this.destroySurface(surface);
     client.objects.clear();
+    this.onDisconnect(client);
   }
 
   nextSerial() {

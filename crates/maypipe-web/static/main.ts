@@ -36,12 +36,13 @@ const compositor = new Compositor(new Renderer(canvas), keymap, {
   unscaled: options.has("unscaled"),
 });
 const selection = new Selection(compositor);
-new Clipboard(selection);
+const clipboard = new Clipboard(selection);
 const textInputs = new TextInputs(compositor);
 const targets: TextTarget[] = [textInputs];
 if (compositor.desktop) targets.push(new RemoteIme(compositor, webSocketURL("ime"), keyboardLayout));
 const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
 const input = new Input(compositor, canvas, selection, textInputs, ime);
+clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
 new ResizeObserver(() => compositor.resize()).observe(canvas);
 // 拖到缩放比例不同的显示器上时，网页大小不变，要另外监听。
 (function watchScale() {
@@ -104,7 +105,10 @@ socket.onmessage = ({ data }) => {
   if (data.byteLength === 4) {
     const link = links.get(id);
     links.delete(id);
-    if (link) compositor.removeClient(link.client);
+    if (link) {
+      compositor.removeClient(link.client);
+      link.waypipe.close();
+    }
   } else {
     const { waypipe } = links.get(id) ?? open(id);
     waypipe.receive(new Uint8Array(data, 4));

@@ -129,13 +129,19 @@ export class Waypipe {
       case PIPE_END: {
         const pipe = this.pipes.get(word(1));
         this.pipes.delete(word(1));
-        if (pipe) void new Blob(pipe.chunks).bytes().then(pipe.done);
+        if (pipe) void bytesOf(new Blob(pipe.chunks)).then(pipe.done);
         break;
       }
       case PIPE_READER_CLOSED:
         this.files.delete(word(1));
         break;
     }
+  }
+
+  /** 连接断了，没传完的内容不要了，但要让等着的一方知道。 */
+  close() {
+    for (const { done } of this.pipes.values()) done(new Uint8Array());
+    this.pipes.clear();
   }
 
   /** 不再使用的文件，之后它的更新会被忽略。 */
@@ -180,6 +186,11 @@ export class Waypipe {
     }
     this.send(message);
   }
+}
+
+/** `Blob.bytes()` 要很新的浏览器才有。 */
+export async function bytesOf(blob: Blob) {
+  return new Uint8Array(await blob.arrayBuffer());
 }
 
 function words(...values: number[]) {

@@ -22,9 +22,9 @@ function programs() {
       program.request(offer(), "receive", mime, file);
       return file;
     };
-    const copy = (mimes) => {
+    const copy = (mimes, serial = 1) => {
       const source = program.copied(mimes);
-      program.request(device, "set_selection", source);
+      program.request(device, "set_selection", source, serial);
       return source;
     };
     return { program, device, offer, paste, copy };
@@ -86,4 +86,36 @@ test("浏览器给的内容换掉程序复制的，切换窗口后也能粘贴",
   assert.equal(second.paste("image/png").received, "");
   compositor.activate(compositor.windows[0]);
   assert.equal(first.paste(TEXT).received, "来自 Mac");
+});
+
+test("复制的程序断开后，别的程序只看到还能给出的格式", () => {
+  const { first, second, compositor } = programs();
+  const source = first.copy(["text/html", TEXT]);
+  first.program.received(source, "send")[0][1](bytes("留下"));
+  compositor.removeClient(first.program.client);
+  assert.equal(second.offer().mimes.includes("text/html"), false);
+  assert.equal(second.paste(TEXT).received, "留下");
+});
+
+test("程序主动清空剪贴板后，别的程序不能再粘贴；清空别人的不算", () => {
+  const { first, second } = programs();
+  const source = first.copy([TEXT]);
+  first.program.received(source, "send")[0][1](bytes("密码"));
+  second.program.request(second.device, "set_selection", null);
+  assert.ok(second.offer());
+  first.program.request(first.device, "set_selection", null);
+  assert.equal(second.offer(), null);
+});
+
+test("不是用户复制的内容不写进电脑，也不换掉从电脑来的", () => {
+  const { first, second, selection } = programs();
+  const copies = [];
+  selection.onCopy = (content) => copies.push(content);
+  first.program.received(first.copy([TEXT], 0), "send")[0][1](bytes("以前的"));
+  assert.deepEqual(copies, []);
+
+  selection.replace(null, [{ mime: TEXT, bytes: bytes("来自 Mac") }]);
+  const stale = first.copy([TEXT], 0);
+  assert.equal(first.program.received(stale, "cancelled").length, 1);
+  assert.equal(second.paste(TEXT).received, "来自 Mac");
 });
