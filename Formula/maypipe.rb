@@ -3,6 +3,7 @@ class Maypipe < Formula
   homepage "https://github.com/loyalpartner/maypipe"
   url "https://github.com/loyalpartner/maypipe/releases/download/v0.1.0/maypipe-0.1.0.arm64_sonoma.bottle.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  license all_of: ["MIT", "GPL-3.0-or-later"]
 
   bottle do
     root_url "https://github.com/loyalpartner/maypipe/releases/download/v0.1.0"

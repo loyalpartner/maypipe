@@ -64,7 +64,7 @@ cp "$CARGO_TARGET_DIR/release/"{maypipe,waypipe} "$keg/libexec/"
 strip "$keg/libexec/"{maypipe,waypipe}
 "$keg/libexec/maypipe" --version
 "$keg/libexec/waypipe" --version
-cp "$waypipe/LICENSE.GPLv3" "$keg/"
+cp LICENSE "$waypipe/LICENSE.GPLv3" "$keg/"
 { licenses; (cd "$waypipe" && licenses); } > "$keg/THIRD-PARTY-LICENSES"
 echo "waypipe 的源码: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT" > "$keg/WAYPIPE-SOURCE"
 # 用自带的 waypipe，不影响用户自己装的；仍可用同名环境变量换掉。

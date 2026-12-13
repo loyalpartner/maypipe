@@ -2,6 +2,7 @@
 name = "tunnel"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Carries several unix socket connections over one message stream"
 
 [dependencies]

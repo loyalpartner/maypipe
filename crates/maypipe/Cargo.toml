@@ -2,6 +2,7 @@
 name = "maypipe"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Run remote Linux Wayland apps as native macOS windows, waypipe-style"
 
 [dependencies]

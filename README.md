@@ -147,3 +147,12 @@ tray/            托盘
 ```
 
 显示进程里，协议状态和窗口都只在主线程访问；后台线程只负责等数据。AppKit 回调一律先入队，避免重入。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。显示窗口时另外启动的 waypipe 是独立的程序，以 GPLv3 授权。
+
+`crates/maypipe-web/static/` 里有两处和别的项目有关：
+
+- `waypipe.ts` 是自己写的，传输格式参考了 [waypipe](https://gitlab.freedesktop.org/mstoeckl/waypipe) 的源码；这套格式的大部分也见于它以 MIT 授权的 C 版本，声明见 `waypipe.COPYING`。
+- `us.xkb` 和 `dvorak.xkb` 由 `xkbcli compile-keymap` 从 xkeyboard-config 导出，许可证见 `xkb.COPYING`。
