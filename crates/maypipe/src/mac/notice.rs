@@ -1,4 +1,5 @@
-//! 窗口顶部的提示条，可以带按钮。盖在画面上，其他地方照常能用。
+//! The notice at the top of a window, optionally with buttons. It covers part of the picture;
+//! everything else keeps working.
 
 use objc2::{
     define_class, msg_send, rc::Retained, runtime::AnyObject, sel, ClassType, DefinedClass, MainThreadMarker,
@@ -8,12 +9,15 @@ use objc2_app_kit::*;
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
-use crate::mac::ui::{self, Event};
+use crate::{
+    i18n::pick,
+    mac::ui::{self, Event},
+};
 
 const PADDING: f64 = 12.0;
 const SPACING: f64 = 8.0;
 const HEIGHT: f64 = 40.0;
-/// 离窗口上边的距离，让开自绘标题栏。
+/// Distance from the top of the window, clear of title bars drawn by programs.
 const TOP: f64 = 48.0;
 
 define_class!(
@@ -38,7 +42,8 @@ define_class!(
 );
 
 define_class!(
-    /// 窗口在后台时，点一下就生效，不用先点一下让窗口到前面。
+    /// Takes effect with one click even when the window is in the background, without clicking once
+    /// to bring it forward.
     #[unsafe(super(NSButton))]
     #[thread_kind = MainThreadOnly]
     #[name = "MaypipeNoticeButton"]
@@ -50,15 +55,15 @@ define_class!(
     }
 );
 
-/// 按钮点了会收到 [`Event::NoticeAnswered`]。
+/// Clicking a button sends [`Event::NoticeAnswered`].
 pub enum Buttons<'a> {
     None,
     Cancel,
-    /// 这个按钮和「取消」
+    /// This button plus "Cancel"
     Confirm(&'a str),
 }
 
-/// 丢弃时消失。
+/// Disappears when dropped.
 pub struct Notice {
     pub id: u32,
     bar: Retained<NSVisualEffectView>,
@@ -99,13 +104,13 @@ impl Notice {
             bar.addSubview(&button);
             button
         };
-        let cancel = || button("取消", sel!(dismiss:));
+        let cancel = || button(pick("Cancel", "取消"), sel!(dismiss:));
         let buttons = match buttons {
             Buttons::None => Vec::new(),
             Buttons::Cancel => vec![cancel()],
             Buttons::Confirm(confirm) => vec![button(confirm, sel!(confirm:)), cancel()],
         };
-        // 左右的距离可变，于是始终居中。
+        // The left and right margins are flexible, so it stays centered.
         bar.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxXMargin,
         );
@@ -120,7 +125,8 @@ impl Notice {
         self.arrange();
     }
 
-    /// 文字和按钮从左到右排开；窗口太窄时截短文字。
+    /// Lays out text and buttons from left to right, truncating the text if the window is too
+    /// narrow.
     fn arrange(&self) {
         let Some(window) = (unsafe { self.bar.superview() }) else { return };
         let available = window.bounds().size.width - PADDING * 2.0;

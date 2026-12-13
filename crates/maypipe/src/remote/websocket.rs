@@ -1,4 +1,4 @@
-//! 不经 ssh，用 WebSocket 连接远端。
+//! Connects to the remote side over WebSocket instead of ssh.
 
 use std::{
     cell::Cell,
@@ -35,20 +35,26 @@ use tunnel::Tunnel;
 
 use crate::{config::Appearance, remote::app_info};
 
+use crate::i18n::{pick, tr};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// 远端每 5 秒至少发一次 ping，这么久没动静就是断了。
+/// The remote side sends a ping at least every 5 seconds; silence for this long means the
+/// connection is gone.
 const LOST: Duration = Duration::from_secs(15);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 const GOODBYE: Duration = Duration::from_secs(1);
 const GOING: CloseFrame = CloseFrame { code: CloseCode::Normal, reason: Utf8Bytes::from_static("") };
 
-/// 远端用它表示会话结束了，并附上给用户看的原因。其他关闭码来自中间的网关，可以重连。
+/// The remote side uses this to say that the session has ended, with a reason for the user. Other
+/// close codes come from gateways in between, and reconnecting is fine.
 const FAILED: CloseCode = CloseCode::Library(4000);
 
-/// 会话编号的请求头和响应头：第一次连上时由服务端给出，重连时带回去。
+/// Request and response header for the session number: given by the server on the first connection
+/// and sent back when reconnecting.
 const SESSION: &str = "maypipe-session";
 
-const USAGE: &str = "用法: maypipe [--tray] [-c 压缩方式] https://令牌@主机";
+const USAGE: &str = "Usage: maypipe [--tray] [-c COMPRESSION] https://TOKEN@HOST";
+const USAGE_ZH: &str = "用法: maypipe [--tray] [-c 压缩方式] https://令牌@主机";
 
 #[derive(Debug, PartialEq)]
 pub struct Target {
@@ -58,7 +64,8 @@ pub struct Target {
 }
 
 impl Target {
-    /// 最后一个参数是网址时返回连接目标，否则按 waypipe 的参数处理。
+    /// Returns the connection target if the last argument is a web address; otherwise the arguments
+    /// are for waypipe.
     pub fn parse(args: &[OsString]) -> Result<Option<Self>, String> {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
         let Some((address, options)) = args.split_last() else { return Ok(None) };
@@ -70,19 +77,25 @@ impl Target {
             return Ok(None);
         };
         if options.iter().any(|option| option == "ssh") {
-            return Ok(None); // 网址是远端程序的参数，如 `ssh host firefox https://...`
+            // the address is an argument of the remote program, as in `ssh host firefox
+            // https://...`
+            return Ok(None);
         }
         let compress = match options.iter().map(AsRef::as_ref).collect::<Vec<&str>>()[..] {
             [] => "lz4",
             ["-c" | "--compress", value] => value,
-            _ => return Err(USAGE.into()),
+            _ => return Err(pick(USAGE, USAGE_ZH).into()),
         };
-        let (token, host) = rest.trim_end_matches('/').split_once('@').ok_or(USAGE)?;
+        let (token, host) = rest.trim_end_matches('/').split_once('@').ok_or(pick(USAGE, USAGE_ZH))?;
         if token.is_empty() || host.is_empty() || host.contains('/') {
-            return Err(USAGE.into());
+            return Err(pick(USAGE, USAGE_ZH).into());
         }
         if scheme == "ws" && !matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")) {
-            return Err("令牌不能明文传输，请使用 https://".into());
+            return Err(pick(
+                "the token must not be sent unencrypted; use https://",
+                "令牌不能明文传输，请使用 https://",
+            )
+            .into());
         }
         Ok(Some(Self {
             url: format!("{scheme}://{host}/connect"),
@@ -91,31 +104,35 @@ impl Target {
         }))
     }
 
-    /// 远端的网址，不含令牌，交给显示进程用来标识是哪台机器。
+    /// The remote address without the token, which display processes use to identify the machine.
     pub fn address(&self) -> OsString {
         let host = self.url.split('/').nth(2).unwrap_or_default();
         format!("https://{host}").into()
     }
 
-    /// 传文件用的 curl 配置，见 [`Remote`](crate::remote::files::Remote)。只有自己能读。
+    /// The curl configuration for sending files, see [`Remote`](crate::remote::files::Remote). Only
+    /// readable by the user.
     pub fn save_curl_config(&self, path: &Path) -> std::io::Result<()> {
         let url = self.url.replacen("ws", "http", 1) + "/files";
-        // curl 的引号里只有反斜杠和引号要转义
+        // inside curl's quotes only backslashes and quotes need escaping
         let quote = |text: String| text.replace('\\', r"\\").replace('"', r#"\""#);
         let header = quote(format!("Authorization: Bearer {}", self.token));
         let config = format!("url = \"{}\"\nheader = \"{header}\"\n", quote(url));
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(config.as_bytes())
     }
 
-    /// 给了 `session` 就接回那个会话，否则开始新的。
+    /// With `session`, resumes that session; otherwise starts a new one.
     async fn connect(
         &self,
         session: Option<&HeaderValue>,
     ) -> Result<(Socket, Option<HeaderValue>), ConnectError> {
         use ConnectError::{Refused, Unreachable};
         let header = |value: &str| HeaderValue::from_str(value).map_err(|err| Refused(err.to_string()));
-        let mut request =
-            self.url.as_str().into_client_request().map_err(|err| Refused(format!("网址不对: {err}")))?;
+        let mut request = self
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| Refused(tr!("invalid address: {err}", "网址不对: {err}")))?;
         let headers = request.headers_mut();
         headers.insert("authorization", header(&format!("Bearer {}", self.token))?);
         headers.insert("maypipe-compress", header(&self.compress)?);
@@ -127,18 +144,23 @@ impl Target {
             Ok(Ok((socket, response))) => Ok((socket, response.headers().get(SESSION).cloned())),
             Ok(Err(tungstenite::Error::Http(response))) => {
                 let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-                let reason = format!("远端拒绝连接（{}）{body}", response.status());
-                // 5xx 多半是网关或应用还没准备好；408、429 是让过会儿再来。
+                let reason = tr!(
+                    "the remote side refused the connection ({}) {body}",
+                    "远端拒绝连接（{}）{body}",
+                    response.status()
+                );
+                // 5xx mostly means the gateway or application is not ready yet; 408 and 429 ask us
+                // to come back later.
                 let status = response.status();
                 let refused = status.is_client_error() && !matches!(status.as_u16(), 408 | 429);
                 Err(if refused { Refused(reason) } else { Unreachable(reason) })
             }
-            Ok(Err(err)) => Err(Unreachable(format!("连接失败: {err}"))),
-            Err(_) => Err(Unreachable("连接超时".into())),
+            Ok(Err(err)) => Err(Unreachable(tr!("failed to connect: {err}", "连接失败: {err}"))),
+            Err(_) => Err(Unreachable(pick("connecting timed out", "连接超时").into())),
         }
     }
 
-    /// 一直试到连上为止，只有被明确拒绝时才放弃。
+    /// Keeps trying until connected, and gives up only when clearly refused.
     async fn reconnect(&self, session: &HeaderValue) -> Result<Socket, String> {
         let mut delay = Duration::from_secs(1);
         let mut failures = 0;
@@ -146,12 +168,12 @@ impl Target {
         loop {
             match self.connect(Some(session)).await {
                 Ok((socket, _)) => {
-                    tracing::warn!("重新连上了（之前失败 {failures} 次，最后一次: {last_failure:?}）");
+                    tracing::warn!("reconnected (after {failures} failures, the last one: {last_failure:?})");
                     return Ok(socket);
                 }
                 Err(ConnectError::Refused(reason)) => return Err(reason),
                 Err(ConnectError::Unreachable(reason)) => {
-                    tracing::info!("还没连上: {reason}");
+                    tracing::info!("not connected yet: {reason}");
                     failures += 1;
                     last_failure = reason;
                 }
@@ -166,23 +188,23 @@ impl Target {
     }
 }
 
-/// 远端发来的文本消息，是 JSON。
+/// Text messages from the remote side, as JSON.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Notice {
-    /// 程序的名称和图标，内容在紧接着的二进制消息里。
+    /// The program's name and icon; the content is in the binary message that follows.
     AppInfo { app_id: String },
-    /// 用户在网页上改的窗口外观。
+    /// The window appearance the user changed on the web page.
     Appearance(Appearance),
 }
 
-/// 转发到本机的哪里。
+/// Where to forward to on this machine.
 pub struct Local {
     pub waypipe: PathBuf,
     pub ibus: PathBuf,
-    /// 不用托盘时没有
+    /// Absent when the tray is not used
     pub tray: Option<PathBuf>,
-    /// 窗口外观写到这个文件，显示进程盯着它。
+    /// The window appearance is written to this file, which display processes watch.
     pub appearance: PathBuf,
 }
 
@@ -192,25 +214,26 @@ pub struct Connection {
     runtime: Runtime,
     target: Target,
     socket: Socket,
-    /// 重连时用它接回原来的会话。服务端没给就不能重连。
+    /// Used to resume the session when reconnecting. If the server gave none, reconnecting is
+    /// impossible.
     session: Option<HeaderValue>,
 }
 
-/// 连不上的原因
+/// Why connecting failed
 enum ConnectError {
-    /// 服务端明确拒绝，再试也没用
+    /// The server clearly refused; trying again is pointless
     Refused(String),
     Unreachable(String),
 }
 
-/// 转发停下来的原因
+/// Why forwarding stopped
 #[derive(Debug, PartialEq)]
 enum End {
-    /// 远端程序正常退出
+    /// The remote program exited normally
     Exited,
-    /// 会话结束了，重连也没用
+    /// The session has ended; reconnecting is pointless
     Closed(String),
-    /// 网络断了
+    /// The network connection was lost
     Lost(String),
 }
 
@@ -229,12 +252,15 @@ impl Connection {
         }
     }
 
-    /// 把远端的连接转给本机的 waypipe、IBus 服务和托盘，断线了就重连，直到会话结束或 `stop` 完成。
-    /// 远端程序正常退出时返回 `Ok`。断线和重新连上时调用 `disconnected`。
+    /// Forwards the remote side's connections to waypipe, the IBus service and the tray on this
+    /// machine, reconnecting when needed, until the session ends or `stop` completes. Returns `Ok`
+    /// if the remote program exited normally. Calls `disconnected` on losing and regaining the
+    /// connection.
     pub fn forward(self, local: Local, stop: impl Future, disconnected: impl Fn(bool)) -> Result<(), String> {
         let Self { runtime, target, mut socket, session } = self;
         let address = target.address();
-        // 顺序与远端约定好，不能变。缺了后面的，远端对应的连接会直接关闭。
+        // This order is agreed with the remote side and must not change. If later ones are missing,
+        // the matching remote connections are simply closed.
         let sockets = [local.waypipe, local.ibus].into_iter().chain(local.tray).collect();
         let mut stop = pin!(stop);
         runtime.block_on(async {
@@ -243,7 +269,8 @@ impl Connection {
                 let end = tokio::select! {
                     end = transfer(&mut tunnel, &mut socket, &address, &local.appearance) => end,
                     _ = &mut stop => {
-                        // 说一声再走，否则远端会留着程序等我们重连。
+                        // Say goodbye, or the remote side would keep the program waiting for us to
+                        // reconnect.
                         let _ = timeout(GOODBYE, socket.close(Some(GOING))).await;
                         return Ok(());
                     }
@@ -265,14 +292,14 @@ impl Connection {
     }
 }
 
-/// 在一条 WebSocket 上转发，直到它断开。
+/// Forwards over one WebSocket until it disconnects.
 async fn transfer(tunnel: &mut Tunnel, socket: &mut Socket, address: &OsStr, appearance: &Path) -> End {
-    // 用系统时间，`Instant` 不算 Mac 睡眠的时间。
+    // Use the system time; `Instant` does not count time the Mac spends asleep.
     let connected = SystemTime::now();
     let last_message = Cell::new(connected);
     let (sink, stream) = socket.split();
     let outgoing = sink
-        .sink_map_err(|err| End::Lost(format!("发送出错: {err}")))
+        .sink_map_err(|err| End::Lost(format!("sending failed: {err}")))
         .with(|data| async { Ok(Message::Binary(data)) });
     let reader = Reader { stream, address, appearance, last_message: &last_message };
     let incoming = futures_util::stream::unfold(reader, |mut reader| async move {
@@ -280,13 +307,13 @@ async fn transfer(tunnel: &mut Tunnel, socket: &mut Socket, address: &OsStr, app
         Some((data, reader))
     });
     let end = match tunnel.run(Box::pin(incoming), Box::pin(outgoing)).await {
-        Ok(()) => End::Closed("转发已停止".into()),
+        Ok(()) => End::Closed(pick("forwarding has stopped", "转发已停止").into()),
         Err(end) => end,
     };
     if let End::Closed(reason) | End::Lost(reason) = &end {
         let seconds = |since: SystemTime| since.elapsed().unwrap_or_default().as_secs();
         tracing::warn!(
-            "连接断开: {reason}（已连接 {} 秒，{} 秒前最后一次收到消息）",
+            "disconnected: {reason} (connected for {} s, last message {} s ago)",
             seconds(connected),
             seconds(last_message.get()),
         );
@@ -294,7 +321,7 @@ async fn transfer(tunnel: &mut Tunnel, socket: &mut Socket, address: &OsStr, app
     end
 }
 
-/// 从 WebSocket 里取出要转发的数据，其他消息就地处理。
+/// Takes the data to forward out of the WebSocket and handles other messages on the spot.
 struct Reader<'a> {
     stream: SplitStream<&'a mut Socket>,
     address: &'a OsStr,
@@ -308,9 +335,9 @@ impl Reader<'_> {
         loop {
             let message = timeout(LOST, self.stream.next())
                 .await
-                .map_err(|_| End::Lost(format!("{} 秒没有收到远端的消息", LOST.as_secs())))?
-                .ok_or_else(|| End::Lost("连接已结束，没有收到关闭消息".into()))?
-                .map_err(|err| End::Lost(format!("接收出错: {err}")))?;
+                .map_err(|_| End::Lost(format!("nothing received for {} s", LOST.as_secs())))?
+                .ok_or_else(|| End::Lost("the connection ended without a close message".into()))?
+                .map_err(|err| End::Lost(format!("receiving failed: {err}")))?;
             self.last_message.set(SystemTime::now());
             match message {
                 Message::Binary(data) => match app_info_for.take() {
@@ -320,15 +347,15 @@ impl Reader<'_> {
                 Message::Text(text) => match serde_json::from_str(&text) {
                     Ok(Notice::AppInfo { app_id }) => app_info_for = Some(app_id),
                     Ok(Notice::Appearance(new)) => new.save(self.appearance),
-                    Err(err) => tracing::warn!("不认识远端的消息: {err}"),
+                    Err(err) => tracing::warn!("unknown message from the remote side: {err}"),
                 },
                 Message::Close(Some(close)) if close.code == CloseCode::Normal => return Err(End::Exited),
                 Message::Close(Some(close)) if close.code == FAILED => {
                     return Err(End::Closed(close.reason.to_string()))
                 }
                 Message::Close(close) => {
-                    let code = close.map_or("没有说明原因".into(), |close| close.code.to_string());
-                    return Err(End::Lost(format!("连接被关闭（{code}）")));
+                    let code = close.map_or("no reason given".into(), |close| close.code.to_string());
+                    return Err(End::Lost(format!("the connection was closed ({code})")));
                 }
                 _ => {}
             }
@@ -352,7 +379,7 @@ mod tests {
 
     type Server = WebSocket<TcpStream>;
 
-    /// 第一次连接给出会话编号，之后的连接必须带着它。
+    /// The first connection hands out a session number, which later ones must bring back.
     fn accept(listener: &TcpListener, resuming: bool) -> Server {
         let check = |request: &Request, mut response: Response| {
             assert_eq!(request.headers().get(SESSION).is_some_and(|id| id == "s1"), resuming);
@@ -366,7 +393,8 @@ mod tests {
         socket.close(Some(CloseFrame { code, reason: reason.into() })).unwrap();
     }
 
-    /// 服务端按 `server` 行事，返回 `forward` 的结果和期间的断线状态。
+    /// The server behaves as `server` says; returns the result of `forward` and the disconnections
+    /// along the way.
     fn forward(server: fn(TcpListener), stop: impl Future) -> (Result<(), String>, Vec<bool>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://token@{}", listener.local_addr().unwrap());
@@ -389,15 +417,15 @@ mod tests {
     fn session_ends_when_the_server_says_so() {
         let exited = forward(|listener| close(accept(&listener, false), CloseCode::Normal, ""), never());
         assert_eq!(exited, (Ok(()), vec![]));
-        let crashed = |listener| close(accept(&listener, false), FAILED, "程序异常退出");
-        assert_eq!(forward(crashed, never()), (Err("程序异常退出".into()), vec![]));
+        let crashed = |listener| close(accept(&listener, false), FAILED, "the program crashed");
+        assert_eq!(forward(crashed, never()), (Err("the program crashed".into()), vec![]));
     }
 
     #[test]
     fn lost_connections_are_resumed() {
         let server = |listener| {
             drop(accept(&listener, false));
-            close(accept(&listener, true), CloseCode::Restart, "网关重启");
+            close(accept(&listener, true), CloseCode::Restart, "gateway restarting");
             close(accept(&listener, true), CloseCode::Normal, "");
         };
         assert_eq!(forward(server, never()), (Ok(()), vec![true, false, true, false]));
@@ -408,12 +436,12 @@ mod tests {
         let server = |listener: TcpListener| {
             drop(accept(&listener, false));
             let gone = |_: &Request, _: Response| {
-                Err(Response::builder().status(410).body(Some("会话已结束".into())).unwrap())
+                Err(Response::builder().status(410).body(Some("the session has ended".into())).unwrap())
             };
             assert!(tungstenite::accept_hdr(listener.accept().unwrap().0, gone).is_err());
         };
         let (result, states) = forward(server, never());
-        assert!(result.unwrap_err().contains("会话已结束"));
+        assert!(result.unwrap_err().contains("the session has ended"));
         assert_eq!(states, [true]);
     }
 
@@ -427,9 +455,9 @@ mod tests {
                     return;
                 }
             }
-            panic!("没有道别");
+            panic!("no goodbye");
         };
-        // `sleep` 要在运行时里创建
+        // `sleep` has to be created inside the runtime
         let stop = async { sleep(Duration::from_millis(100)).await };
         assert_eq!(forward(server, stop), (Ok(()), vec![]));
     }
@@ -439,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn web_address_is_recognised() {
+    fn web_address_is_recognized() {
         let target = parse("-c zstd=6 https://abc@app.example.com/").unwrap().unwrap();
         assert_eq!(target.url, "wss://app.example.com/connect");
         assert_eq!((target.token.as_str(), target.compress.as_str()), ("abc", "zstd=6"));

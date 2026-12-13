@@ -1,9 +1,11 @@
-//! 和远端互传文件：复制粘贴，或者从访达拖进来。
+//! Sends files to and from the remote side: by copy and paste, or by dragging them in from Finder.
 //!
-//! 剪贴板里是文件的路径，换一台机器就不存在，所以要先把文件传过去，再给程序新的路径。
-//! 按下 Cmd+V 时先传完，再把按键交给程序：程序读剪贴板时往往只等一两秒。
-//! 拖进来的也是先传完再交给程序，见 [`super::drop`]。从远端复制的，在复制时就传过来。
-//! 超过 [`Clipboard::auto_transfer_limit`] 的先问用户。
+//! The clipboard holds file paths, which do not exist on another machine, so the files are sent
+//! first and the program gets the new paths. On Cmd+V the files are sent before the key reaches the
+//! program, because programs usually wait only a second or two for the clipboard. Files dragged in
+//! are also sent before the program gets them, see [`super::drop`]. Files copied remotely are
+//! fetched as soon as they are copied. Anything over [`Clipboard::auto_transfer_limit`] asks the
+//! user first.
 //!
 //! [`Clipboard::auto_transfer_limit`]: crate::config::Clipboard
 
@@ -22,6 +24,7 @@ use dispatch2::DispatchQueue;
 
 use crate::{
     config::ByteSize,
+    i18n::{pick, tr},
     input::{
         clipboard::{self, Content, Version},
         drop::{Dropping, Spot},
@@ -36,21 +39,23 @@ use crate::{
     wayland::state::App,
 };
 
-/// 再大就不传，免得占满磁盘。
+/// Refuse anything larger, so as not to fill up the disk.
 const MAX_SIZE: ByteSize = ByteSize(1_000_000_000);
-/// 传过的文件在远端至少保留一天，半天之内一定还在，不用重新传。
+/// Sent files stay on the remote side for at least a day, so within half a day they are certainly
+/// still there and need not be sent again.
 const REUSE: Duration = Duration::from_secs(12 * 3600);
-/// 重新通告剪贴板后，最多等这么久让程序来读；读到后再留一点时间给它处理。
+/// After announcing the clipboard again, wait at most this long for the program to read it, then
+/// leave it a little time to process.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const READ_DELAY: Duration = Duration::from_millis(100);
 const FOCUS_DELAY: Duration = Duration::from_millis(300);
-/// 正忙的时候，隔这么久再看一次。
+/// While busy, look again after this long.
 const RETRY: Duration = Duration::from_millis(500);
 
-/// 传文件时后台线程发回来的消息。
+/// Messages from the background thread during a transfer.
 #[derive(Debug)]
 pub enum Message {
-    /// 已经传了多少
+    /// How much has been sent
     Progress {
         id: u32,
         done: u64,
@@ -59,7 +64,7 @@ pub enum Message {
         id: u32,
         result: Result<Vec<String>, String>,
     },
-    /// 要取的远端文件都有多大
+    /// The sizes of the remote files to fetch
     Offered {
         result: Result<Vec<RemoteFile>, String>,
         to: Destination,
@@ -75,27 +80,28 @@ pub enum Message {
 pub struct Files {
     pub remote: Option<Remote>,
     uploaded: Vec<Uploaded>,
-    /// 一次只处理一批
+    /// Only one batch is handled at a time
     current: Option<Job>,
-    /// 排在后面的
+    /// Waiting their turn
     queue: VecDeque<Request>,
     pub notices: Notices,
-    /// 正在往程序里放，或者放完了程序还可能来读
+    /// Being dropped into a program, or dropped but possibly still to be read
     pub dropping: Option<Dropping>,
-    /// 这次通告之后程序来读过，可能记住了读到的内容
+    /// A program has read the clipboard since it was announced and may remember the content
     pub was_read: bool,
-    /// 暂时让程序读到这些文件，而不是 Mac 剪贴板里的：用户按过粘贴之后又复制了别的
+    /// Offer these files to programs instead of the Mac clipboard's content: the user pasted and
+    /// then copied something else
     pub offered: Option<Vec<String>>,
-    /// 等程序读到新内容后，替用户在这个窗口里粘贴
+    /// Once the program has read the new content, paste in this window for the user
     pub paste_into: Option<u64>,
-    /// 拖到 Mac 上的
+    /// Dragged out to the Mac
     pub outgoing: Vec<Outgoing>,
-    /// 对剪贴板的这个版本提示过怎么粘贴
+    /// The clipboard version for which we already explained how to paste
     hinted: Option<isize>,
 }
 
 impl Files {
-    /// 同样的文件正在传或者在排队，要放到同一个地方
+    /// The same files are already being sent or queued for the same place
     fn is_waiting(&self, request: &Request) -> bool {
         let current = match &self.current {
             Some(Job { transfer: Transfer::Upload(current), .. }) => Some(current),
@@ -105,23 +111,23 @@ impl Files {
     }
 }
 
-/// 已经传到远端的，再次复制时直接用。
+/// Files already on the remote side are reused when copied again.
 struct Uploaded {
     at: SystemTime,
     local: Local,
     paths: Vec<String>,
 }
 
-/// 传之前 Mac 上的样子，文件改过就要重新传。
+/// What they looked like on the Mac before sending; changed files must be sent again.
 #[derive(Debug, Clone, PartialEq)]
 struct Local {
     files: Vec<PathBuf>,
-    /// 大小和修改时间
+    /// Size and modification time
     states: Vec<Option<(u64, SystemTime)>>,
 }
 
 impl Local {
-    /// 剪贴板里的文件
+    /// Files on the clipboard
     fn current() -> Self {
         Self::new(clipboard::pasteboard_files())
     }
@@ -142,7 +148,7 @@ impl Uploaded {
     }
 }
 
-/// 用户要把这些文件放到哪里
+/// Where the user wants to put these files
 #[derive(Clone, PartialEq)]
 struct Request {
     local: Local,
@@ -155,21 +161,21 @@ enum Transfer {
     Download { files: Vec<RemoteFile>, to: Destination },
 }
 
-/// 从远端取来的文件给谁
+/// Who gets the files fetched from the remote side
 #[derive(Debug, Clone, Copy)]
 pub enum Destination {
-    /// 远端程序复制的。剪贴板换到别的版本就不用取了
+    /// Copied by a remote program. No longer needed if the clipboard moves on to another version
     Clipboard(Version),
-    /// 拖到 Mac 上的，值是 [`Outgoing`] 的编号
+    /// Dragged out to the Mac; the value is the number of the [`Outgoing`]
     Drag(u32),
 }
 
-/// 文件要放到哪里
+/// Where to put the files
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Target {
-    /// 在这个窗口里粘贴，它有焦点时才行
+    /// Paste in this window, which requires it to have focus
     Paste(u64),
-    /// 拖到这里放下。不需要焦点，传好就放
+    /// Drop here. Needs no focus, so do it as soon as the files arrive
     Drop(Spot),
 }
 
@@ -182,9 +188,9 @@ impl Target {
     }
 }
 
-/// 正在处理的一批文件
+/// The batch of files being handled
 struct Job {
-    /// 也是它的提示的编号，开始传时会换
+    /// Also the number of its notice; it changes when sending starts
     id: u32,
     transfer: Transfer,
     total: ByteSize,
@@ -192,13 +198,13 @@ struct Job {
 }
 
 enum Stage {
-    /// 等用户确认
+    /// Waiting for the user's approval
     Asking,
     Running {
-        /// 大文件在 Dock 图标上也显示进度
+        /// Large files also show progress on the Dock icon
         large: bool,
         done: u64,
-        /// 用户取消了，后台线程看到就停下
+        /// Set when the user cancels; the background thread stops when it sees it
         cancelled: Arc<AtomicBool>,
     },
 }
@@ -206,13 +212,13 @@ enum Stage {
 impl Job {
     fn buttons(&self) -> Buttons<'static> {
         match self.stage {
-            Stage::Asking if self.transfer.is_upload() => Buttons::Confirm("仍要发送"),
-            Stage::Asking => Buttons::Confirm("下载"),
+            Stage::Asking if self.transfer.is_upload() => Buttons::Confirm(pick("Send Anyway", "仍要发送")),
+            Stage::Asking => Buttons::Confirm(pick("Download", "下载")),
             Stage::Running { .. } => Buttons::Cancel,
         }
     }
 
-    /// 还没开始传的没有进度。
+    /// There is no progress before sending starts.
     fn percent(&self) -> Option<u64> {
         let Stage::Running { done, .. } = self.stage else { return None };
         Some((done * 100).checked_div(self.total.0).unwrap_or(100))
@@ -220,10 +226,11 @@ impl Job {
 }
 
 impl App {
-    /// 要粘贴的是文件、还没传到远端时，返回 true，表示传完再粘贴，现在不要把按键交给程序。
+    /// Returns true if files are being pasted that are not on the remote side yet: the paste
+    /// happens after sending, so do not pass the key to the program now.
     pub fn paste_files_first(&mut self) -> bool {
         if self.files.paste_into.is_some() {
-            return true; // 马上就要替用户粘贴了
+            return true; // about to paste for the user
         }
         let Some(window) = self.key_window else { return false };
         if self.upload_is_needed() {
@@ -232,23 +239,24 @@ impl App {
         }
         self.files.notices.close_ready();
         if self.files.offered.is_some() {
-            self.announce_pasteboard(); // 这次要粘贴的是 Mac 剪贴板里的
+            self.announce_pasteboard(); // this paste is for what is on the Mac's clipboard
         }
         false
     }
 
-    /// 用户从访达拖来文件，在这里松手了。
+    /// The user dropped files from Finder here.
     pub fn files_dropped(&mut self, files: Vec<PathBuf>, spot: Spot) {
         self.send_files(Local::new(files), Target::Drop(spot));
     }
 
-    /// 用户要把文件放到 `target`：传过的直接放，没传的先传，正忙就排队。
+    /// The user wants the files at `target`: put them there if already sent, otherwise send them
+    /// first, or queue them while busy.
     fn send_files(&mut self, local: Local, target: Target) {
         self.files.notices.close_message();
         self.files.notices.window = Some(target.window());
         let request = Request { local, target };
         if self.uploaded(&request.local).is_none() && self.files.current.is_some() {
-            // 等得不耐烦又按一次 Cmd+V 的，不用粘贴两遍。
+            // An impatient second Cmd+V must not paste twice.
             let repeated = matches!(target, Target::Paste(_)) && self.files.is_waiting(&request);
             if !repeated {
                 self.files.queue.push_back(request);
@@ -266,19 +274,20 @@ impl App {
         }
     }
 
-    /// 文件已经在远端了。能直接放就放，不能就留一个按钮。
+    /// The files are on the remote side. Put them in place if possible, otherwise leave a button.
     fn deliver(&mut self, paths: Vec<String>, request: &Request) {
         let (name, target) = (name_of(&request.local.files), request.target);
         if self.win(target.window()).is_none() {
-            self.tell(&format!("{name}已传好，但窗口已经关了"));
+            self.tell(&tr!("{name} sent, but the window has closed", "{name}已传好，但窗口已经关了"));
         } else if self.can_put(target) {
             self.put(paths, target);
         } else {
-            self.offer_files(&format!("{name}已传好"), paths, target);
+            self.offer_files(&tr!("{name} sent", "{name}已传好"), paths, target);
         }
     }
 
-    /// 粘贴要窗口有焦点，不会为此把焦点切过去，那会打断用户。
+    /// Pasting needs the window to have focus. Do not move the focus for this, as it would
+    /// interrupt the user.
     fn can_put(&self, target: Target) -> bool {
         match target {
             Target::Paste(window) => self.key_window == Some(window),
@@ -293,25 +302,28 @@ impl App {
         }
     }
 
-    /// 手上这批处理完了，接着做下一批。
+    /// This batch is done; go on with the next.
     fn next_job(&mut self) {
-        // 等上一批粘贴完，不然剪贴板会被这一批换掉
+        // wait until the previous batch has been pasted, or this one would replace it on the
+        // clipboard
         while self.files.current.is_none() && self.files.paste_into.is_none() {
             let Some(request) = self.files.queue.pop_front() else { return };
             self.upload_or_deliver(request);
         }
     }
 
-    /// 用右键菜单粘贴时，程序来读也不会传，所以先说明。
+    /// Pasting from a context menu does not send files even though the program reads the clipboard,
+    /// so explain this in advance.
     pub fn hint_how_to_paste(&mut self) {
         let version = clipboard::pasteboard_change_count();
         if self.files.hinted != Some(version) && self.files.current.is_none() && self.upload_is_needed() {
             self.files.hinted = Some(version);
-            self.tell("要粘贴文件，请按 Cmd+V");
+            self.tell(pick("To paste files, press Cmd+V", "要粘贴文件，请按 Cmd+V"));
         }
     }
 
-    /// 已经传到远端的文件的路径。没传的不会因为程序来读就传：有的程序在剪贴板变化时就自动读，不是用户要粘贴。
+    /// Paths of files already on the remote side. A program reading the clipboard never triggers
+    /// sending: some read it automatically whenever it changes, without the user pasting.
     pub fn uploaded_files(&self) -> Option<&[String]> {
         if self.files.uploaded.is_empty() {
             return None;
@@ -333,17 +345,24 @@ impl App {
 
     fn upload(&mut self, request: Request) {
         if request.local.files.is_empty() {
-            return self.tell("读不到复制的文件");
+            return self.tell(pick("Cannot read the copied files", "读不到复制的文件"));
         }
         let mut total = 0;
         for path in &request.local.files {
             match path.metadata() {
                 Ok(meta) if meta.is_file() => total += meta.len(),
                 Ok(_) => {
-                    return self.tell("还不能发送文件夹，可以先压缩");
+                    return self.tell(pick(
+                        "Folders cannot be sent yet; compress them first",
+                        "还不能发送文件夹，可以先压缩",
+                    ));
                 }
                 Err(err) => {
-                    return self.tell(&format!("读取 {} 失败: {err}", path.display()));
+                    return self.tell(&tr!(
+                        "Failed to read {}: {err}",
+                        "读取 {} 失败: {err}",
+                        path.display()
+                    ));
                 }
             }
         }
@@ -352,12 +371,17 @@ impl App {
 
     fn ask_or_start(&mut self, transfer: Transfer, total: ByteSize) {
         if total > MAX_SIZE {
-            self.tell(&format!("{}有 {total}，超过 {MAX_SIZE}，不能传", transfer.name()));
+            self.tell(&tr!(
+                "{} is {total}, over the limit of {MAX_SIZE}, and cannot be sent",
+                "{}有 {total}，超过 {MAX_SIZE}，不能传",
+                transfer.name()
+            ));
             self.give_up(&transfer);
             return;
         }
         let large = total > self.config.clipboard.auto_transfer_limit;
-        // 拖到访达的不问：松手就是要，而且用户正看着访达，看不到这里的提示。
+        // Do not ask for files dragged to Finder: letting go means yes, and the user is looking at
+        // Finder and would not see a notice here.
         let dragged = matches!(transfer, Transfer::Download { to: Destination::Drag(_), .. });
         if !large || dragged {
             self.start(transfer, total, large);
@@ -384,7 +408,7 @@ impl App {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            // 每多百分之一才报一次
+            // Report only once per additional percent
             if (done - reported) * 100 >= total.0 {
                 reported = done;
                 send(Message::Progress { id, done });
@@ -403,7 +427,7 @@ impl App {
         });
     }
 
-    /// 把远端的文件取过来。先问清楚大小。
+    /// Fetches remote files, asking for their sizes first.
     pub fn fetch_remote_files(&mut self, paths: Vec<String>, to: Destination) {
         let Some(remote) = self.files.remote.clone() else { return };
         std::thread::spawn(move || {
@@ -412,7 +436,13 @@ impl App {
                 files
                     .map(|(path, size)| Some(RemoteFile { path, size: size? }))
                     .collect::<Option<_>>()
-                    .ok_or_else(|| "还不能取文件夹，可以先压缩".into())
+                    .ok_or_else(|| {
+                        pick(
+                            "folders are not supported yet; compress them first",
+                            "还不能取文件夹，可以先压缩",
+                        )
+                        .into()
+                    })
             });
             send(Message::Offered { result, to });
         });
@@ -441,7 +471,11 @@ impl App {
                         self.files.uploaded.push(uploaded);
                         self.deliver(paths, &request);
                     }
-                    Err(err) => self.tell(&format!("发送{}失败: {err}", name_of(&request.local.files))),
+                    Err(err) => self.tell(&tr!(
+                        "Failed to send {}: {err}",
+                        "发送{}失败: {err}",
+                        name_of(&request.local.files)
+                    )),
                 }
                 self.next_job();
             }
@@ -454,22 +488,27 @@ impl App {
                 self.ask_or_start(Transfer::Download { files, to }, ByteSize(total));
             }
             Message::Offered { result: Err(err), to } => {
-                self.tell(&format!("取不到文件: {err}"));
+                self.tell(&tr!("Cannot get the files: {err}", "取不到文件: {err}"));
                 self.give_up(&Transfer::Download { files: Vec::new(), to });
             }
             Message::Downloaded { id, result, to } => {
                 let Some(job) = self.finish_job(id) else { return };
                 match (result, to) {
-                    (Ok(_), _) if !self.is_wanted(to) => {
-                        self.tell("文件已取回，但剪贴板已经换了内容，请重新复制")
-                    }
+                    (Ok(_), _) if !self.is_wanted(to) => self.tell(pick(
+                        "Files downloaded, but the clipboard has changed. Please copy them again",
+                        "文件已取回，但剪贴板已经换了内容，请重新复制",
+                    )),
                     (Ok(files), Destination::Clipboard(version)) => {
                         self.store_pasteboard(Content::Files(files), version);
-                        self.tell_ready(&format!("{}已取回，可以在 Mac 上粘贴了", job.transfer.name()));
+                        self.tell_ready(&tr!(
+                            "{} downloaded and ready to paste on the Mac",
+                            "{}已取回，可以在 Mac 上粘贴了",
+                            job.transfer.name()
+                        ));
                     }
                     (Ok(files), Destination::Drag(id)) => self.dragged_files_fetched(id, Some(files)),
                     (Err(err), _) => {
-                        self.tell(&format!("取回文件失败: {err}"));
+                        self.tell(&tr!("Failed to download the files: {err}", "取回文件失败: {err}"));
                         self.give_up(&job.transfer);
                     }
                 }
@@ -478,9 +517,10 @@ impl App {
         }
     }
 
-    /// 替用户在窗口里粘贴。
+    /// Pastes in a window for the user.
     fn paste_uploaded(&mut self, paths: Vec<String>, window: u64) {
-        // Qt 和 Nemo 会记住读到过的内容（没传好时是空的，文件改过时是旧的），重新通告才会再来读。
+        // Qt and Nemo remember what they read before (empty before the files were sent, outdated
+        // after they changed) and only read again after a new announcement.
         let was_read = self.files.was_read;
         if self.uploaded_files() != Some(&paths) {
             self.announce_files(paths);
@@ -488,16 +528,18 @@ impl App {
             self.announce_pasteboard();
         }
         self.files.paste_into = Some(window);
-        // Nemo 收到通告后要先读过，才接受粘贴；不来读的程序等一会儿就行。
+        // Nemo only accepts a paste after reading the announced content; for programs that do not
+        // read it, a short wait is enough.
         let wait = match self.key_window == Some(window) {
             _ if was_read => READ_TIMEOUT,
             true => Duration::ZERO,
-            false => FOCUS_DELAY, // 用户刚点了按钮，窗口还没到前面
+            // the user just clicked the button and the window is not in front yet
+            false => FOCUS_DELAY,
         };
         post_after(wait, Event::PasteUploaded);
     }
 
-    /// 程序来读文件的路径。
+    /// A program is reading the file paths.
     pub fn read_uploaded_files(&mut self) -> Option<Vec<String>> {
         self.files.was_read = true;
         let paths = self.files.offered.clone().or_else(|| Some(self.uploaded_files()?.to_vec()));
@@ -514,7 +556,7 @@ impl App {
         } else if let Some(paths) =
             self.files.offered.clone().or_else(|| Some(self.uploaded_files()?.to_vec()))
         {
-            self.offer_files("文件已传好", paths, Target::Paste(window));
+            self.offer_files(pick("Files sent", "文件已传好"), paths, Target::Paste(window));
         }
         self.next_job();
     }
@@ -526,14 +568,14 @@ impl App {
         }
     }
 
-    /// 不取了，访达还在等的话要告诉它。
+    /// The files will not be fetched; tell Finder if it is still waiting.
     fn give_up(&mut self, transfer: &Transfer) {
         if let Transfer::Download { to: Destination::Drag(id), .. } = transfer {
             self.dragged_files_fetched(*id, None);
         }
     }
 
-    /// 这一批结束了。已经取消的返回 `None`。
+    /// This batch is over. Returns `None` if it was cancelled.
     fn finish_job(&mut self, id: u32) -> Option<Job> {
         let job = self.files.current.take_if(|job| job.id == id)?;
         self.files.notices.close(id);
@@ -541,7 +583,8 @@ impl App {
         Some(job)
     }
 
-    /// 显示正在处理的这一批。有消息时先让用户看完，但要他确认的不等。
+    /// Shows the batch being handled. Let the user finish reading any message first, unless this
+    /// needs an answer.
     fn show_job(&mut self) {
         let Some(job) = &self.files.current else { return };
         if self.files.notices.has_message() {
@@ -551,41 +594,61 @@ impl App {
         self.show_notice(id, &text, buttons);
     }
 
-    /// 除了进度，还要说清传好之后会怎样。
+    /// Besides progress, say what will happen once the files have arrived.
     fn job_text(&self, job: &Job) -> String {
         let (name, total) = (job.transfer.name(), job.total);
         let Some(percent) = job.percent() else {
             let limit = self.config.clipboard.auto_transfer_limit;
-            let over = if limit.0 > 0 { format!("，超过 {limit}") } else { String::new() };
-            return format!("{name}有 {total}{over}");
+            let over = if limit.0 > 0 { tr!(", over {limit}", "，超过 {limit}") } else { String::new() };
+            return tr!("{name}: {total}{over}", "{name}有 {total}{over}");
         };
         let (verb, then) = match &job.transfer {
-            Transfer::Download { to: Destination::Clipboard(_), .. } => ("下载", "才能在 Mac 上粘贴"),
-            Transfer::Download { to: Destination::Drag(_), .. } => ("下载", "放进你选的文件夹"),
+            Transfer::Download { to: Destination::Clipboard(_), .. } => (
+                pick("Downloading", "正在下载"),
+                pick("then ready to paste on the Mac", "传好后才能在 Mac 上粘贴"),
+            ),
+            Transfer::Download { to: Destination::Drag(_), .. } => (
+                pick("Downloading", "正在下载"),
+                pick("then goes into the folder you chose", "传好后放进你选的文件夹"),
+            ),
             Transfer::Upload(request) => match request.target {
-                target if !self.can_put(target) => ("发送", "会留一个「粘贴」按钮"),
-                Target::Paste(_) => ("发送", "自动粘贴到这里"),
-                Target::Drop(_) => ("发送", "自动放进去，可以先做别的"),
+                target if !self.can_put(target) => (
+                    pick("Sending", "正在发送"),
+                    pick("then leaves a “Paste” button", "传好后会留一个「粘贴」按钮"),
+                ),
+                Target::Paste(_) => (
+                    pick("Sending", "正在发送"),
+                    pick("then pastes here automatically", "传好后自动粘贴到这里"),
+                ),
+                Target::Drop(_) => (
+                    pick("Sending", "正在发送"),
+                    pick(
+                        "then drops here automatically; feel free to do something else",
+                        "传好后自动放进去，可以先做别的",
+                    ),
+                ),
             },
         };
         let queue = match self.files.queue.len() {
             0 => String::new(),
-            waiting => format!("（后面还有 {waiting} 批）"),
+            waiting => tr!(" ({waiting} more queued)", "（后面还有 {waiting} 批）"),
         };
-        format!("正在{verb}{name} {percent}%，传好后{then}{queue}")
+        tr!("{verb} {name} {percent}%, {then}{queue}", "{verb}{name} {percent}%，{then}{queue}")
     }
 
-    /// 传好后能不能自动粘贴，要看焦点在哪里，所以焦点变了也要更新。
+    /// Whether files can be pasted automatically depends on the focus, so update this when the
+    /// focus changes too.
     pub fn update_progress(&self) {
         let Some(job) = &self.files.current else { return };
         self.files.notices.set_text(job.id, &self.job_text(job));
-        // 窗口可能被挡住，所以 Dock 图标上也显示。小文件一闪而过，就不显示了。
+        // The window may be covered, so show this on the Dock icon as well. Small files are over in
+        // a flash and are not shown.
         if let (Stage::Running { large: true, .. }, Some(percent)) = (&job.stage, job.percent()) {
             self.set_dock_badge(Some(&format!("{percent}%")));
         }
     }
 
-    /// 用户点了提示上的按钮，或者提示到时间了。
+    /// The user clicked a button on the notice, or it timed out.
     pub fn notice_answered(&mut self, id: u32, confirmed: bool) {
         let Some(job) = self.finish_job(id) else {
             if let Some((paths, target)) = self.files.notices.take_offer(id).filter(|_| confirmed) {
@@ -605,7 +668,7 @@ impl App {
             Stage::Asking => {}
             Stage::Running { cancelled, .. } => {
                 cancelled.store(true, Ordering::Relaxed);
-                self.tell("已取消");
+                self.tell(pick("Cancelled", "已取消"));
                 self.give_up(&job.transfer);
             }
         }
@@ -618,7 +681,7 @@ impl Transfer {
         matches!(self, Self::Upload(_))
     }
 
-    /// 给用户看的名称
+    /// The name shown to the user
     fn name(&self) -> String {
         match self {
             Self::Upload(request) => name_of(&request.local.files),
@@ -631,8 +694,8 @@ fn name_of(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> String {
     let names: Vec<_> =
         paths.into_iter().map(|path| path.as_ref().file_name().unwrap_or_default().to_owned()).collect();
     match &names[..] {
-        [name] => format!("「{}」", name.to_string_lossy()),
-        names => format!(" {} 个文件", names.len()),
+        [name] => tr!("“{}”", "「{}」", name.to_string_lossy()),
+        names => tr!("{} files", " {} 个文件", names.len()),
     }
 }
 

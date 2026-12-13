@@ -1,4 +1,5 @@
-//! 传文件时的提示。同时只显示一条：临时的消息盖住正在处理的那一批，消失后再露出来。
+//! Notices about file transfers. Only one is shown at a time: temporary messages cover the batch
+//! being handled, which reappears once they are gone.
 
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
 use objc2_foundation::NSString;
 
 use crate::{
+    i18n::pick,
     input::files::Target,
     mac::{
         notice::{Buttons, Notice},
@@ -16,20 +18,20 @@ use crate::{
 };
 
 const TELLING: Duration = Duration::from_secs(5);
-/// 等用户操作的提示留久一点。
+/// Notices that wait for the user stay a little longer.
 pub const ASKING: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Notices {
     notice: Option<Notice>,
     last_id: u32,
-    /// 临时消息的编号，其他的提示属于正在处理的那一批
+    /// The number of a temporary message; other notices belong to the batch being handled
     message: Option<u32>,
-    /// 消息在说文件可以粘贴了
+    /// The message says that files can be pasted now
     ready: bool,
-    /// 消息上的按钮要把哪些文件放到哪里
+    /// Which files the message's button puts where
     offer: Option<(Vec<String>, Target)>,
-    /// 提示显示在这个窗口里
+    /// The window the notice is shown in
     pub window: Option<u64>,
 }
 
@@ -39,7 +41,7 @@ impl Notices {
         self.last_id
     }
 
-    /// 正在显示 `id` 的话，改它的文字。
+    /// If `id` is being shown, changes its text.
     pub fn set_text(&self, id: u32, text: &str) {
         if let Some(notice) = self.notice.as_ref().filter(|notice| notice.id == id) {
             notice.set_text(text);
@@ -51,7 +53,7 @@ impl Notices {
         self.message.take_if(|message| *message == id);
     }
 
-    /// 用户点了消息上的按钮。
+    /// The user clicked the message's button.
     pub fn take_offer(&mut self, id: u32) -> Option<(Vec<String>, Target)> {
         self.offer.take().filter(|_| self.message == Some(id))
     }
@@ -66,7 +68,7 @@ impl Notices {
         }
     }
 
-    /// 用户已经去粘贴了，不用再提示他。
+    /// The user has gone to paste, so there is no need for the reminder.
     pub fn close_ready(&mut self) {
         if self.ready {
             self.close_message();
@@ -79,7 +81,7 @@ impl App {
         self.show_message(text, Buttons::None, Some(TELLING));
     }
 
-    /// 可以在 Mac 上粘贴了。提示留到用户回来。
+    /// The files can be pasted on the Mac. The notice stays until the user comes back.
     pub fn tell_ready(&mut self, text: &str) {
         let here = self.key_window.is_some();
         self.show_message(text, Buttons::None, here.then_some(ASKING));
@@ -87,11 +89,11 @@ impl App {
         self.bounce_if_away();
     }
 
-    /// 不能自动放进去，留一个按钮，直到用户处理。
+    /// The files cannot be put in place automatically; leave a button until the user deals with it.
     pub fn offer_files(&mut self, text: &str, paths: Vec<String>, target: Target) {
         let button = match target {
-            Target::Paste(_) => "粘贴",
-            Target::Drop(_) => "放进去",
+            Target::Paste(_) => pick("Paste", "粘贴"),
+            Target::Drop(_) => pick("Drop", "放进去"),
         };
         self.files.notices.window = Some(target.window());
         self.show_message(text, Buttons::Confirm(button), None);
@@ -107,7 +109,7 @@ impl App {
         }
     }
 
-    /// 用户回到了窗口，没有按钮的提示再留一会儿。
+    /// The user came back to the window; notices without buttons stay a little longer.
     pub fn user_is_back(&mut self) {
         let Notices { message: Some(id), ready: true, offer: None, .. } = self.files.notices else { return };
         post_after(ASKING, Event::NoticeAnswered { id, confirmed: false });
@@ -122,7 +124,7 @@ impl App {
         }
     }
 
-    /// 换掉正在显示的。显示在文件要去的窗口里。
+    /// Replaces what is shown. It appears in the window the files are for.
     pub fn show_notice(&mut self, id: u32, text: &str, buttons: Buttons) {
         let toplevel = |id| self.win(id).filter(|win| win.toplevel().is_some());
         let window = self.files.notices.window.and_then(toplevel);

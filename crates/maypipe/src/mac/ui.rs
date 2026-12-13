@@ -1,4 +1,5 @@
-//! AppKit 一侧：应用、窗口、视图。只把系统事件翻译成 [`Event`] 入队，不直接碰协议状态。
+//! The AppKit side: application, windows and views. Only turns system events into queued [`Event`]s
+//! and never touches protocol state directly.
 
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf};
 
@@ -15,6 +16,7 @@ use smithay::reexports::wayland_server::{backend::ObjectId, Display};
 
 use crate::{
     config::Appearance,
+    i18n::pick,
     input::{
         clipboard::{self, Content, Version},
         drop::Spot,
@@ -41,7 +43,7 @@ pub enum Event {
     Fullscreen { win: u64, on: bool },
     AppResigned,
     LayoutChanged,
-    FetchSelection(Vec<String>), // 依次尝试这些格式
+    FetchSelection(Vec<String>), // try these formats in turn
     SetPasteboard(Content, Version),
     ToggleMaximize { win: u64 },
     Compose(Composition),
@@ -52,12 +54,12 @@ pub enum Event {
     Disconnected(bool),
     Files(files::Message),
     PasteUploaded,
-    FilesDropped(Vec<PathBuf>, Spot), // 从访达拖进来
-    FilesReady(Vec<String>, Spot),    // 拖进来的已经传到远端
+    FilesDropped(Vec<PathBuf>, Spot), // dragged in from Finder
+    FilesReady(Vec<String>, Spot),    // the files dragged in are on the remote side
     DropStep,
-    DraggedFiles(ObjectId, Vec<String>), // 正从远端程序里拖出来的文件
+    DraggedFiles(ObjectId, Vec<String>), // files being dragged out of a remote program
     DragCancelled,
-    FilePromised(Promise), // 拖到访达了，要写到那里
+    FilePromised(Promise), // dropped in Finder; to be written there
     NoticeAnswered { id: u32, confirmed: bool },
     Tick,
     Quit,
@@ -79,7 +81,8 @@ pub fn install(display: Display<App>, app: App) {
     CTX.with(|c| *c.borrow_mut() = Some(Ctx { display, app }));
 }
 
-/// 事件入队并立刻处理。若正处在协议处理当中（AppKit 会同步回调），就排到这一轮之后。
+/// Queues an event and handles it right away. If protocol handling is in progress (AppKit calls
+/// back synchronously), it waits until after this round.
 pub fn post(event: Event) {
     QUEUE.with(|q| q.borrow_mut().push_back(event));
     if !pump() {
@@ -89,21 +92,21 @@ pub fn post(event: Event) {
     }
 }
 
-/// 处理所有待办：客户端请求、窗口事件。重入时返回 false。
+/// Handles everything pending: client requests and window events. Returns false when re-entered.
 pub fn pump() -> bool {
     CTX.with(|ctx| {
         let Ok(mut guard) = ctx.try_borrow_mut() else { return false };
         let Some(Ctx { display, app }) = guard.as_mut() else { return true };
 
         if let Err(err) = display.dispatch_clients(app) {
-            tracing::warn!("处理客户端请求失败: {err}");
+            tracing::warn!("failed to handle client requests: {err}");
         }
         while let Some(event) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
             app.handle_event(event);
         }
         app.maybe_tick();
         if let Err(err) = display.flush_clients() {
-            tracing::debug!("flush 失败: {err}");
+            tracing::debug!("flush failed: {err}");
         }
         true
     })
@@ -118,9 +121,9 @@ pub fn set_cursor(cursor: Retained<NSCursor>) {
     CURSOR.with(|c| *c.borrow_mut() = Some(cursor));
 }
 
-// ---- 视图 ----
+// ---- Views ----
 
-/// 视图和窗口代理都只记自己属于哪个窗口。
+/// Views and window delegates only remember which window they belong to.
 pub struct WindowId {
     win: u64,
 }
@@ -133,7 +136,7 @@ define_class!(
     pub struct WaylandView;
 
     impl WaylandView {
-        /// Wayland 的原点在左上角。
+        /// Wayland's origin is the top-left corner.
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool { true }
 
@@ -155,7 +158,8 @@ define_class!(
         fn mouse_entered(&self, e: &NSEvent) { self.motion(e) }
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _e: &NSEvent) {
-            NSCursor::arrowCursor().set(); // 否则标题栏上会留着程序的光标
+            // otherwise the program's cursor would stay over the title bar
+            NSCursor::arrowCursor().set();
             post(Event::Leave { win: self.ivars().win });
         }
 
@@ -177,7 +181,8 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, e: &NSEvent) {
-            // 只在惯性也结束后才报告停止；手指一离开就报，GTK 会再叠加一层自己的惯性。
+            // Only report the end once momentum has ended too. If it were reported when the fingers
+            // lift, GTK would add momentum of its own.
             let done = NSEventPhase::Ended | NSEventPhase::Cancelled;
             post(Event::Scroll {
                 dx: e.scrollingDeltaX(),
@@ -189,7 +194,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, e: &NSEvent) {
-            // 长按重复由远端程序自己产生。
+            // Remote programs generate key repeat themselves.
             if !ime::key_down(self, e) && !e.isARepeat() {
                 self.key(e, true);
             }
@@ -199,7 +204,7 @@ define_class!(
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, e: &NSEvent) {
-            // 有的输入法用单按 Shift 切换中英文。
+            // Some input methods switch between Chinese and English with Shift alone.
             if ime::is_active() {
                 if let Some(context) = self.inputContext() {
                     context.handleEvent(e);
@@ -208,19 +213,22 @@ define_class!(
             post(Event::Flags { code: e.keyCode(), flags: e.modifierFlags() });
         }
 
-        /// 不用系统的 performClose:，它要求关闭按钮可见，对自绘标题栏的窗口无效。
+        /// Do not use the system's performClose:, which needs a visible close button and does
+        /// nothing for windows that draw their own title bar.
         #[unsafe(method(closeRemoteWindow:))]
         fn close_remote_window(&self, _sender: Option<&AnyObject>) {
             post(Event::Close { win: self.ivars().win });
         }
 
-        /// 不用系统的 zoom:，远端程序自己发起的最大化它还原不了。
+        /// Do not use the system's zoom:, which cannot restore windows maximized by the remote
+        /// program itself.
         #[unsafe(method(maximizeRemoteWindow:))]
         fn maximize_remote_window(&self, _sender: Option<&AnyObject>) {
             post(Event::ToggleMaximize { win: self.ivars().win });
         }
 
-        /// 菜单项直接用 toggleFullScreen: 的话，标题会被系统改成英文。
+        /// If a menu item used toggleFullScreen: directly, the system would replace its title with
+        /// English.
         #[unsafe(method(fullscreenRemoteWindow:))]
         fn fullscreen_remote_window(&self, sender: Option<&AnyObject>) {
             if let Some(window) = self.window() {
@@ -228,10 +236,11 @@ define_class!(
             }
         }
 
-        /// 见 [`pop_up_window_menu`]。
+        /// See [`pop_up_window_menu`].
         #[unsafe(method(popUpWindowMenu:))]
         fn pop_up_menu(&self, at: &NSValue) {
-            // 菜单的动作发给有键盘焦点的窗口，而右键点击不会让窗口得到焦点。
+            // Menu actions go to the window with keyboard focus, and a right click does not give it
+            // focus.
             if let Some(window) = self.window() {
                 window.makeKeyAndOrderFront(None);
             }
@@ -241,7 +250,7 @@ define_class!(
 
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, _drag: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            NSDragOperation::Copy // 只登记了文件，别的不会进来
+            NSDragOperation::Copy // only files are registered, nothing else can get here
         }
 
         #[unsafe(method(performDragOperation:))]
@@ -250,7 +259,9 @@ define_class!(
             let at = self.convertPoint_fromView(drag.draggingLocation(), None);
             let dropped = !files.is_empty();
             if dropped {
-                // 接下来多半要在这里操作：回答要不要传，或者按发送。传好时不再切，免得打断别的事。
+                // The user will most likely continue here: answering whether to send, or pressing
+                // send. Do not switch again when the files arrive, so as not to interrupt anything
+                // else.
                 bring_to_front(self);
                 post(Event::FilesDropped(files, Spot { win: self.ivars().win, x: at.x, y: at.y }));
             }
@@ -266,7 +277,8 @@ define_class!(
         }
     }
 
-    /// 输入法的回调，含义见 `ime`。我们没有远端的正文，和正文有关的查询一律答“没有”。
+    /// Input method callbacks; for what they mean see `ime`. We do not have the remote text, so
+    /// every query about it is answered with "none".
     unsafe impl NSTextInputClient for WaylandView {
         #[unsafe(method(insertText:replacementRange:))]
         fn insert_text(&self, text: &AnyObject, _replace: NSRange) {
@@ -308,7 +320,7 @@ define_class!(
         #[unsafe(method(characterIndexForPoint:))]
         fn character_index(&self, _point: NSPoint) -> usize { NSNotFound as usize }
 
-        /// 候选框的位置，屏幕坐标。
+        /// Where the candidate window goes, in screen coordinates.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
             ime::cursor_on_screen()
@@ -316,7 +328,7 @@ define_class!(
     }
 );
 
-/// 输入法给的可能是 NSString，也可能是带样式的 NSAttributedString。
+/// The input method may pass an NSString or a styled NSAttributedString.
 fn plain_text(text: &AnyObject) -> String {
     if let Some(text) = text.downcast_ref::<NSAttributedString>() {
         return text.string().to_string();
@@ -371,7 +383,7 @@ impl WaylandView {
     }
 
     fn key(&self, e: &NSEvent, pressed: bool) {
-        // 快捷键按字符认，不按键位：Dvorak 的 Cmd+C 和 QWERTY 不在同一个键上。
+        // Shortcuts go by character, not position: Cmd+C is on different keys in Dvorak and QWERTY.
         let cmd = e
             .modifierFlags()
             .contains(NSEventModifierFlags::Command)
@@ -381,7 +393,7 @@ impl WaylandView {
     }
 }
 
-// ---- 窗口代理 ----
+// ---- Window delegate ----
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -393,7 +405,7 @@ define_class!(
     unsafe impl NSObjectProtocol for WindowDelegate {}
 
     unsafe impl NSWindowDelegate for WindowDelegate {
-        /// 关不关由远端程序决定（它可能要先弹保存提示）。
+        /// The remote program decides whether to close (it may want to offer saving first).
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _sender: &NSWindow) -> bool {
             post(Event::Close { win: self.ivars().win });
@@ -441,15 +453,17 @@ impl WindowDelegate {
     }
 }
 
-// ---- 应用 ----
+// ---- Application ----
 
-/// 把本程序带到最前面。
+/// Brings this program to the front.
 pub fn activate(mtm: MainThreadMarker) {
-    #[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效，在后台时则完全无效
+    // The newer activate() does not always work for processes started from a terminal, and never
+    // from the background.
+    #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 }
 
-/// 把视图所在的窗口带到最前面，让它得到焦点。
+/// Brings the view's window to the front and gives it focus.
 pub fn bring_to_front(view: &NSView) {
     activate(view.mtm());
     if let Some(window) = view.window() {
@@ -457,7 +471,7 @@ pub fn bring_to_front(view: &NSView) {
     }
 }
 
-/// 托盘图标被点击：带到最前面，并还原最小化的窗口。
+/// The tray icon was clicked: come to the front and restore minimized windows.
 pub fn come_forward(mtm: MainThreadMarker) {
     for window in NSApplication::sharedApplication(mtm).windows() {
         if window.isMiniaturized() {
@@ -484,13 +498,15 @@ define_class!(
         #[unsafe(method(applicationDidResignActive:))]
         fn did_resign_active(&self, _n: &NSNotification) { post(Event::AppResigned) }
 
-        /// 主循环开始之前请求激活会被忽略，窗口就拿不到焦点。
+        /// Activation requests made before the main loop starts are ignored, and the window would
+        /// not get focus.
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
             activate(self.mtm());
         }
 
-        /// Cmd+Q：不直接退出，先请远端程序关闭窗口；它断开连接后进程自然结束。
+        /// Cmd+Q: instead of exiting, ask the remote program to close its windows; the process ends
+        /// once it disconnects.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             post(Event::Quit);
@@ -507,7 +523,7 @@ pub fn app_kit_started() -> bool {
     DELEGATE.with(|d| d.borrow().is_some())
 }
 
-/// 启动 AppKit，从这时起出现在 Dock 里。
+/// Starts AppKit; from here on the program appears in the Dock.
 pub fn init_app(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -525,31 +541,39 @@ pub fn init_app(mtm: MainThreadMarker) {
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
 
     let bar = NSMenu::new(mtm);
-    add_menu(&bar, new_menu(mtm, "maypipe", &[("隐藏", sel!(hide:), "h"), ("退出", sel!(terminate:), "q")]));
+    add_menu(
+        &bar,
+        new_menu(
+            mtm,
+            "maypipe",
+            &[(pick("Hide", "隐藏"), sel!(hide:), "h"), (pick("Quit", "退出"), sel!(terminate:), "q")],
+        ),
+    );
     add_menu(&bar, new_window_menu(mtm));
     app.setMainMenu(Some(&bar));
 }
 
 fn new_window_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let items = [
-        ("最小化", sel!(miniaturize:), "m"),
-        ("最大化 / 还原", sel!(maximizeRemoteWindow:), ""),
-        ("进入 / 退出全屏", sel!(fullscreenRemoteWindow:), ""),
-        ("关闭", sel!(closeRemoteWindow:), "w"),
+        (pick("Minimize", "最小化"), sel!(miniaturize:), "m"),
+        (pick("Maximize / Restore", "最大化 / 还原"), sel!(maximizeRemoteWindow:), ""),
+        (pick("Enter / Exit Full Screen", "进入 / 退出全屏"), sel!(fullscreenRemoteWindow:), ""),
+        (pick("Close", "关闭"), sel!(closeRemoteWindow:), "w"),
     ];
-    new_menu(mtm, "窗口", &items)
+    new_menu(mtm, pick("Window", "窗口"), &items)
 }
 
-/// 在窗口里弹出和菜单栏一样的窗口菜单，`at` 是视图坐标。
+/// Pops up the same window menu in the window as in the menu bar. `at` is in view coordinates.
 ///
-/// 菜单关闭之前不会返回，所以由事件循环稍后触发，不能在处理协议时直接弹；
-/// 也不能放进主队列，那样菜单开着时队列里的画面更新都会卡住。
+/// This does not return until the menu closes, so the event loop triggers it later rather than
+/// while handling the protocol. It must not go on the main queue either, or picture updates waiting
+/// there would be stuck while the menu is open.
 pub fn pop_up_window_menu(view: &WaylandView, at: NSPoint) {
     let at = NSValue::new(at);
     unsafe { view.performSelector_withObject_afterDelay(sel!(popUpWindowMenu:), Some(&at), 0.0) };
 }
 
-/// `items`：标题、动作、Cmd 快捷键。
+/// `items`: title, action, Cmd shortcut.
 fn new_menu(mtm: MainThreadMarker, title: &str, items: &[(&str, Sel, &str)]) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
     for (label, action, key) in items {

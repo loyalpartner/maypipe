@@ -1,4 +1,5 @@
-//! 到远端查询：程序的名称和图标（来自它的 .desktop 文件），以及主机名。
+//! Asks the remote side for a program's name and icon (from its .desktop file) and for the host
+//! name.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -10,7 +11,7 @@ use std::{
 
 const FIND_APP: &str = include_str!("find_app.sh");
 
-/// 没找到的部分为空。
+/// Parts that were not found are empty.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppInfo {
     pub name: String,
@@ -18,7 +19,7 @@ pub struct AppInfo {
 }
 
 impl AppInfo {
-    /// 格式见 `find_app.sh`，缓存文件也是这个格式。
+    /// For the format see `find_app.sh`; cache files use it too.
     fn parse(data: &[u8]) -> Self {
         let end = data.iter().position(|&b| b == b'\n').unwrap_or(data.len());
         let name = String::from_utf8_lossy(&data[..end]).trim().to_owned();
@@ -26,51 +27,52 @@ impl AppInfo {
     }
 }
 
-/// 上次取到的，用来立刻显示，之后还要用 [`fetch`] 更新。
+/// What was fetched last time, for showing immediately; update it with [`fetch`] afterwards.
 pub fn cached(ssh: &[OsString], app_id: &str) -> Option<AppInfo> {
     let data = fs::read(cache_path(ssh, app_id)?).ok()?;
     Some(AppInfo::parse(&data))
 }
 
-/// 到远端去取，并存下来。会阻塞，在后台线程调用。
+/// Fetches it from the remote side and stores it. Blocks, so call it on a background thread.
 pub fn fetch(ssh: &[OsString], app_id: &str) -> Option<AppInfo> {
-    // 脚本只要跑成了，至少会输出一个换行。
+    // If the script ran at all, it prints at least a newline.
     let Some(data) = run_script(ssh, FIND_APP, app_id).filter(|data| !data.is_empty()) else {
-        tracing::debug!("连接远端查询 {app_id} 失败");
+        tracing::debug!("failed to ask the remote side about {app_id}");
         return None;
     };
     if let Some(Err(err)) = cache_path(ssh, app_id).map(|path| save(&path, &data)) {
-        tracing::debug!("缓存 {app_id} 失败: {err}");
+        tracing::debug!("failed to cache {app_id}: {err}");
     }
     Some(AppInfo::parse(&data))
 }
 
-/// 存下远端主动发来的信息，之后 [`cached`] 直接用。
+/// Stores information sent by the remote side, for [`cached`] to use later.
 pub fn store(address: &OsStr, app_id: &str, data: &[u8]) {
     let Some(path) = cache_path(&[address.to_owned()], app_id) else { return };
     if let Err(err) = save(&path, data) {
-        tracing::debug!("缓存 {app_id} 失败: {err}");
+        tracing::debug!("failed to cache {app_id}: {err}");
     }
 }
 
-/// 问远端自己叫什么。会阻塞，在后台线程调用。
+/// Asks the remote machine for its name. Blocks, so call it on a background thread.
 ///
-/// 不缓存：同一个地址不同端口、不同时候都可能是另一台机器，标错比不标更糟。
+/// Not cached: the same address with another port, or at another time, may be a different machine,
+/// and a wrong label is worse than none.
 pub fn host_name(ssh: &[OsString]) -> Option<String> {
     let output = run_script(ssh, "uname -n", "")?;
     last_line(&output)
 }
 
-/// 远端的 shell 启动文件可能先打印别的内容，结果在最后一行。
+/// The remote shell's startup files may print something first; the result is on the last line.
 fn last_line(output: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(output);
     let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
     Some(line.to_owned())
 }
 
-/// 先写临时文件再改名，别的进程不会读到写了一半的内容。
+/// Write to a temporary file and rename it, so that other processes never read half the content.
 pub fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().expect("缓存路径总有上级目录");
+    let dir = path.parent().expect("cache paths always have a parent");
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(data)?;
@@ -78,7 +80,7 @@ pub fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// app_id 由远端决定，不能让它指到别的目录去。
+/// The remote side chooses the app_id, so it must not point to another directory.
 fn cache_path(ssh: &[OsString], app_id: &str) -> Option<PathBuf> {
     if app_id.is_empty() || app_id.starts_with('.') || app_id.contains('/') {
         return None;
@@ -88,7 +90,7 @@ fn cache_path(ssh: &[OsString], app_id: &str) -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Caches/maypipe/apps").join(host).join(app_id))
 }
 
-/// 另开一条 ssh 连接执行脚本。
+/// Runs a script over a separate ssh connection.
 fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
     let mut child = ssh_command(ssh)?
         .args(["sh", "-s", "--", arg])
@@ -99,22 +101,26 @@ fn run_script(ssh: &[OsString], script: &str, arg: &str) -> Option<Vec<u8>> {
         .ok()?;
     child.stdin.take()?.write_all(script.as_bytes()).ok()?;
     let output = child.wait_with_output().ok()?;
-    // 255 是 ssh 自己出错，比如中途断线，输出不完整。
+    // 255 is an error of ssh itself, such as a dropped connection, so the output is incomplete.
     (output.status.code() != Some(255)).then_some(output.stdout)
 }
 
-/// 另开一条 ssh 连接，后面接着加要执行的命令。需要输密码的主机会直接失败，不打扰用户。
+/// A separate ssh connection; append the command to run. Hosts that need a password simply fail,
+/// without bothering the user.
 pub fn ssh_command(ssh: &[OsString]) -> Option<Command> {
     let (host, options) = ssh.split_last()?;
     if host.to_string_lossy().starts_with("https://") {
-        return None; // 不是经 ssh 连的，见 websocket.rs
+        return None; // not connected over ssh, see websocket.rs
     }
     let mut command = Command::new("ssh");
     command
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"])
-        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]) // 断网时不要一直等
+        // do not wait forever when the network is down
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
         .args(options)
-        .arg("-T") // 放在用户选项之后，盖过可能有的 -t；分配了终端会弄坏二进制输出
+        // after the user's options to override a possible -t; allocating a terminal would corrupt
+        // binary output
+        .arg("-T")
         .arg(host);
     Some(command)
 }

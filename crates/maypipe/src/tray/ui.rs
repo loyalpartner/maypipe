@@ -1,4 +1,5 @@
-//! Mac 菜单栏上的图标和菜单。界面都在主线程；点击交给 [`tray`](crate::tray) 处理。
+//! Icons and menus in the Mac menu bar. The interface runs on the main thread; clicks are passed to
+//! [`tray`](crate::tray).
 
 use std::{
     cell::RefCell,
@@ -23,14 +24,15 @@ use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSObject, NSPoint, N
 
 use crate::{
     display,
+    i18n::{pick, tr},
     mac::icon,
     remote::shared,
     tray::{Event, Icon, Key, MenuEntry},
 };
 
-/// 菜单栏图标的高度。
+/// The height of menu bar icons.
 const HEIGHT: f64 = 18.0;
-/// maypipe 自己的图标。程序的图标都带有对象路径，不会和它重名。
+/// maypipe's own icon. Program icons all include an object path, so they cannot have the same name.
 const CONNECTION: &str = "maypipe";
 
 struct Context {
@@ -54,7 +56,7 @@ define_class!(
     struct Clicks;
 
     impl Clicks {
-        /// 左键打开窗口，右键或按住 Control 点击打开菜单。
+        /// A left click opens the window; a right click or Control-click opens the menu.
         #[unsafe(method(click:))]
         fn click(&self, _sender: &AnyObject) {
             let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
@@ -68,7 +70,7 @@ define_class!(
         #[unsafe(method(pick:))]
         fn pick(&self, sender: &NSMenuItem) {
             if self.ivars() == CONNECTION {
-                shared::disconnect(); // 这个菜单只有一项可选
+                shared::disconnect(); // this menu has only one selectable item
             }
             send(Event::Pick { key: self.ivars().clone(), id: sender.tag() as i32 });
         }
@@ -81,16 +83,16 @@ fn send(event: Event) {
     }
 }
 
-/// 之前排队的图标在启动之后显示。
+/// Icons queued earlier are shown after starting.
 pub fn run(mtm: MainThreadMarker, events: Sender<Event>, session_dir: PathBuf) -> ! {
     let _ = CONTEXT.set(Context { events, session_dir });
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.run();
-    unreachable!("NSApplication.run 不会返回")
+    unreachable!("NSApplication.run never returns")
 }
 
-/// 显示或更新图标。没有图标的程序用小怪兽代替。
+/// Shows or updates an icon. Programs without one get the little monster.
 pub fn show(key: Key, title: String, icon: Option<Icon>) {
     on_main(move |mtm| {
         let Some(image) = icon.as_ref().and_then(to_image).or_else(icon::mascot) else { return };
@@ -106,9 +108,9 @@ pub fn show(key: Key, title: String, icon: Option<Icon>) {
     });
 }
 
-/// 多路复用时一直显示的图标，提醒程序在共用一条连接。
+/// An icon that is always shown with multiplexing, as a reminder that programs share a connection.
 pub fn show_connection(address: &str) {
-    let title = format!("maypipe 多路复用：{address}");
+    let title = tr!("maypipe sharing: {address}", "maypipe 多路复用：{address}");
     let entry = |label: Option<&str>, enabled| MenuEntry {
         id: 0,
         label: label.map(str::to_owned),
@@ -116,8 +118,11 @@ pub fn show_connection(address: &str) {
         checked: false,
         children: Vec::new(),
     };
-    let entries =
-        [entry(Some(&title), false), entry(None, false), entry(Some("断开连接并关闭所有程序"), true)];
+    let entries = [
+        entry(Some(&title), false),
+        entry(None, false),
+        entry(Some(pick("Disconnect and Close All Programs", "断开连接并关闭所有程序")), true),
+    ];
     on_main(move |mtm| {
         let key = CONNECTION.to_owned();
         let (item, clicks) = new_item(mtm, &key);
@@ -137,7 +142,7 @@ pub fn remove(key: Key) {
 
 pub fn show_menu(key: Key, entries: Vec<MenuEntry>) {
     on_main(move |mtm| {
-        // 菜单打开期间还会处理别的更新，不能一直借着 ITEMS。
+        // Other updates are handled while the menu is open, so ITEMS must not stay borrowed.
         let Some((item, clicks)) = ITEMS.with_borrow(|items| items.get(&key).cloned()) else { return };
         let Some(button) = item.button(mtm) else { return };
         let menu = build_menu(mtm, &entries, &clicks);
@@ -148,8 +153,8 @@ pub fn show_menu(key: Key, entries: Vec<MenuEntry>) {
     });
 }
 
-/// 程序的窗口由另一个进程显示，这里把它带到最前面。
-/// 有多个程序时按名称找，找不到就不动，免得带错。
+/// Another process shows the program's windows; bring it to the front here. With several programs,
+/// look for the name, and do nothing if it is not found rather than pick the wrong one.
 pub fn bring_program_to_front(names: Vec<String>) {
     on_main(move |_| {
         let Some(context) = CONTEXT.get() else { return };
@@ -161,7 +166,7 @@ pub fn bring_program_to_front(names: Vec<String>) {
             .filter_map(|pid| Some((pid, executable(pid)?)))
             .filter(|(_, path)| path.starts_with(&session_dir))
             .collect();
-        // 显示进程的文件名就是程序的名称，见 `display::set_app_name`。
+        // A display process's file name is the program's name, see `display::set_app_name`.
         let named = |(_, path): &&(libc::pid_t, PathBuf)| {
             let file = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
             names.iter().any(|name| name.to_lowercase() == file)
@@ -173,7 +178,8 @@ pub fn bring_program_to_front(names: Vec<String>) {
     });
 }
 
-/// 进程的可执行文件现在的路径。`NSRunningApplication` 给的是改名之前的。
+/// Where the process's executable is now. `NSRunningApplication` gives the path from before
+/// renaming.
 fn executable(pid: libc::pid_t) -> Option<PathBuf> {
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
@@ -182,7 +188,7 @@ fn executable(pid: libc::pid_t) -> Option<PathBuf> {
 }
 
 fn on_main(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
-    DispatchQueue::main().exec_async(move || work(MainThreadMarker::new().expect("在主队列上")));
+    DispatchQueue::main().exec_async(move || work(MainThreadMarker::new().expect("on the main queue")));
 }
 
 fn new_item(mtm: MainThreadMarker, key: &Key) -> Item {
@@ -245,7 +251,7 @@ fn to_image(icon: &Icon) -> Option<Retained<NSImage>> {
             }?;
             let target = unsafe { std::slice::from_raw_parts_mut(bitmap.bitmapData(), rgba.len()) };
             for (target, source) in target.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                // 位图要求颜色已乘过透明度。
+                // The bitmap needs premultiplied alpha.
                 let alpha = source[3] as u16;
                 for channel in 0..3 {
                     target[channel] = (source[channel] as u16 * alpha / 255) as u8;

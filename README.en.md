@@ -146,6 +146,7 @@ main.rs          main process: accepts connections, starts waypipe, handles sign
 display.rs       display process: one per remote program, exits when its connection closes
 args.rs          prepares the arguments passed to waypipe
 config.rs        reads the config file
+i18n.rs          shows text in Chinese or English, following the Mac
 dbus.rs          sends and receives D-Bus messages for IBus and the tray
 
 remote/          connecting to the remote machine

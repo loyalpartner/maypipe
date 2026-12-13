@@ -123,6 +123,7 @@ main.rs          主进程：监听连接、启动 waypipe、信号、退出清�
 display.rs       显示进程：每个远端程序一个，连接断开就退出
 args.rs          整理交给 waypipe 的参数
 config.rs        读取配置文件
+i18n.rs          按 Mac 的语言选择中文或英文提示
 dbus.rs          IBus 和托盘用的 D-Bus 消息收发
 
 remote/          连接远端

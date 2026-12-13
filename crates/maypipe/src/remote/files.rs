@@ -1,6 +1,8 @@
-//! 和远端互传文件，另开一条连接，不影响画面。ssh 和网址两种方式都由远端的 `files.sh` 收发。
+//! Sends files to and from the remote side over a separate connection, without affecting the
+//! picture. For both ssh and web addresses, `files.sh` does the work remotely.
 //!
-//! 都会阻塞，在后台线程调用。错误是给用户看的原因。
+//! Everything here blocks, so call it on a background thread. Errors are reasons meant for the
+//! user.
 
 use std::{
     ffi::{CString, OsString},
@@ -12,14 +14,17 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::remote::app_info;
+use crate::{
+    i18n::{pick, tr},
+    remote::app_info,
+};
 
 const SCRIPT: &str = include_str!("files.sh");
-/// 脚本输出的第一行，之后才是结果。
+/// The first line the script prints; the results follow it.
 const START: &str = "maypipe-files\n";
-/// 用网址连接时，会话目录里的 curl 配置：网址和令牌。放在文件里，免得别人从进程列表看到。
+/// The curl configuration in the session directory for web addresses: the address and the token. It
+/// is a file so that others cannot see them in the process list.
 pub const CURL_CONFIG: &str = "files.curl";
-const CHANGED: &str = "文件在传的时候变了";
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,12 +36,13 @@ pub struct RemoteFile {
 #[derive(Debug, Clone)]
 pub enum Remote {
     Ssh(Vec<OsString>),
-    /// 内容是 [`CURL_CONFIG`] 的路径
+    /// Contains the path of [`CURL_CONFIG`]
     Web(PathBuf),
 }
 
 impl Remote {
-    /// `ssh` 是显示进程收到的参数，可能是空的，那样就传不了。
+    /// `ssh` is the arguments the display process received. They may be empty, in which case no
+    /// files can be sent.
     pub fn new(ssh: &[OsString], session_dir: &Path) -> Option<Self> {
         let host = ssh.last()?;
         Some(if host.to_string_lossy().starts_with("https://") {
@@ -46,8 +52,9 @@ impl Remote {
         })
     }
 
-    /// 返回文件在远端的路径。顺便删掉以前传的、超过 `keep_days` 天的。
-    /// `progress` 的参数是已经传了多少字节，返回错误就停下。
+    /// Returns the files' paths on the remote side. Also deletes files sent more than `keep_days`
+    /// days ago. `progress` is called with the number of bytes sent so far; returning an error
+    /// stops the transfer.
     pub fn upload(
         &self,
         files: &[PathBuf],
@@ -58,12 +65,12 @@ impl Remote {
         writeln!(stdin, "{keep_days}").map_err(|err| call.failure(err))?;
         let mut sent = 0;
         for path in files {
-            let at = |err: io::Error| format!("读取 {} 失败: {err}", path.display());
+            let at = |err: io::Error| tr!("failed to read {}: {err}", "读取 {} 失败: {err}", path.display());
             let mut file = File::open(path).map_err(at)?;
             let size = file.metadata().map_err(at)?.len();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if name.contains('\n') {
-                return Err(format!("文件名不能换行: {name:?}"));
+                return Err(tr!("file names cannot contain newlines: {name:?}", "文件名不能换行: {name:?}"));
             }
             let result = writeln!(stdin, "{size} {name}").and_then(|()| {
                 copy(&mut file, &mut stdin, size, |len| {
@@ -72,7 +79,7 @@ impl Remote {
                 })
             });
             match result {
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Err(CHANGED.into()),
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Err(changed()),
                 result => result.map_err(|err| call.failure(err))?,
             }
         }
@@ -80,21 +87,23 @@ impl Remote {
         call.lines(files.len())
     }
 
-    /// 不是普通文件的没有大小。
+    /// Anything that is not a regular file has no size.
     pub fn sizes(&self, paths: &[String]) -> Result<Vec<Option<u64>>, String> {
         let (mut call, stdin) = Call::start(self, "sizes")?;
         send_lines(stdin, paths).map_err(|err| call.failure(err))?;
         Ok(call.lines(paths.len())?.iter().map(|size| size.parse().ok()).collect())
     }
 
-    /// 存到 Mac 的缓存目录，返回路径。`keep_days` 同 [`Self::upload`]。
+    /// Stores files in the Mac's cache directory and returns their paths. For `keep_days` see
+    /// [`Self::upload`].
     pub fn download(
         &self,
         files: &[RemoteFile],
         keep_days: u32,
         mut progress: impl FnMut(u64) -> io::Result<()>,
     ) -> Result<Vec<PathBuf>, String> {
-        let dir = new_download_dir(keep_days).map_err(|err| format!("建不了缓存目录: {err}"))?;
+        let dir = new_download_dir(keep_days)
+            .map_err(|err| tr!("cannot create the cache directory: {err}", "建不了缓存目录: {err}"))?;
         let (mut call, stdin) = Call::start(self, "download")?;
         let paths = files.iter().map(|file| file.path.clone()).collect::<Vec<_>>();
         send_lines(stdin, &paths).map_err(|err| call.failure(err))?;
@@ -102,15 +111,15 @@ impl Remote {
         let mut saved = Vec::new();
         for (i, file) in files.iter().enumerate() {
             let size = call.line()?;
-            // 开始之前问过大小，用户同意的也是那个大小。
+            // The size was asked for before starting, and is what the user agreed to.
             if size.parse() != Ok(file.size) {
-                return Err(CHANGED.into());
+                return Err(changed());
             }
             let dir = dir.path().join(i.to_string());
             let path = dir.join(safe_name(&file.path));
             let mut local = fs::create_dir(&dir)
                 .and_then(|()| File::create_new(&path))
-                .map_err(|err| format!("保存 {} 失败: {err}", path.display()))?;
+                .map_err(|err| tr!("failed to save {}: {err}", "保存 {} 失败: {err}", path.display()))?;
             let result = copy(&mut call.stdout, &mut local, file.size, |len| {
                 received += len;
                 progress(received)
@@ -128,7 +137,8 @@ impl Remote {
         Some(match self {
             Self::Ssh(ssh) => {
                 let mut command = app_info::ssh_command(ssh)?;
-                // 标准输入要传数据，所以脚本放在命令里，由远端的登录 shell 去掉引号。
+                // Standard input carries the data, so the script goes into the command, where the
+                // remote login shell removes the quotes.
                 let script = SCRIPT.replace('\'', r"'\''");
                 command.arg(format!("exec sh -c '{script}' files.sh {operation}"));
                 command
@@ -148,11 +158,11 @@ impl Remote {
     }
 }
 
-/// 正在远端运行的一次 `files.sh`。中途放弃就结束它。
+/// A `files.sh` running on the remote side. Dropping it early ends it.
 struct Call {
     child: Child,
     stdout: BufReader<ChildStdout>,
-    /// 读过 [`START`] 了
+    /// [`START`] has been read
     started: bool,
 }
 
@@ -160,14 +170,14 @@ impl Call {
     fn start(remote: &Remote, operation: &str) -> Result<(Self, ChildStdin), String> {
         let mut child = remote
             .command(operation)
-            .ok_or("没有连到远端")?
+            .ok_or(pick("not connected to a remote machine", "没有连到远端"))?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| format!("连接远端失败: {err}"))?;
-        let stdin = child.stdin.take().expect("上面设了管道");
-        let stdout = BufReader::with_capacity(CHUNK, child.stdout.take().expect("上面设了管道"));
+            .map_err(|err| tr!("failed to connect: {err}", "连接远端失败: {err}"))?;
+        let stdin = child.stdin.take().expect("piped above");
+        let stdout = BufReader::with_capacity(CHUNK, child.stdout.take().expect("piped above"));
         Ok((Self { child, stdout, started: false }, stdin))
     }
 
@@ -187,7 +197,7 @@ impl Call {
         }
     }
 
-    /// 读 `count` 行，并确认远端成功了。
+    /// Reads `count` lines and makes sure the remote side succeeded.
     fn lines(mut self, count: usize) -> Result<Vec<String>, String> {
         let lines = (0..count).map(|_| self.line()).collect::<Result<_, _>>()?;
         self.finish()?;
@@ -201,7 +211,8 @@ impl Call {
         }
     }
 
-    /// 换成用户看得懂的原因。远端先断开的，原因在它的错误输出里。
+    /// Turns an error into a reason the user can understand. If the remote side hung up first, its
+    /// error output has the reason.
     fn failure(&mut self, err: io::Error) -> String {
         if !matches!(err.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
             return err.to_string();
@@ -211,10 +222,11 @@ impl Call {
             let _ = stderr.read_to_string(&mut output);
         }
         if output.contains("error: 404") {
-            return "远端的版本太旧，不支持传文件".into();
+            return pick("the remote version is too old to transfer files", "远端的版本太旧，不支持传文件")
+                .into();
         }
         let reason = output.lines().map(str::trim).rfind(|line| !line.is_empty());
-        reason.map_or("连接断开了".into(), str::to_owned)
+        reason.map_or(pick("the connection was lost", "连接断开了").into(), str::to_owned)
     }
 }
 
@@ -225,7 +237,7 @@ impl Drop for Call {
     }
 }
 
-/// 复制正好 `size` 字节，每传一段就报告这一段有多长。
+/// Copies exactly `size` bytes, reporting the length of each chunk.
 fn copy(
     from: &mut impl Read,
     to: &mut impl Write,
@@ -249,7 +261,7 @@ fn send_lines(mut stdin: ChildStdin, lines: &[String]) -> io::Result<()> {
     lines.iter().try_for_each(|line| writeln!(stdin, "{line}"))
 }
 
-/// 每次下载一个新目录，顺便删掉旧的。
+/// Uses a new directory for every download, and deletes old ones.
 fn new_download_dir(keep_days: u32) -> io::Result<tempfile::TempDir> {
     let home = std::env::var_os("HOME").ok_or(io::ErrorKind::NotFound)?;
     let dir = PathBuf::from(home).join("Library/Caches/maypipe/files");
@@ -264,16 +276,17 @@ fn new_download_dir(keep_days: u32) -> io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(dir)
 }
 
-/// 路径由远端决定，只取文件名，也不留控制字符。
+/// The remote side chooses the path, so keep only the file name and no control characters.
 pub fn safe_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or_default().replace(char::is_control, "_");
     match name.as_str() {
-        "" | "." | ".." => "未命名".into(),
+        "" | "." | ".." => pick("Untitled", "未命名").into(),
         _ => name,
     }
 }
 
-/// 和浏览器下载的文件一样标上来源不明，打开时由系统检查。
+/// Mark it as coming from an unknown source, like files downloaded by browsers, so that the system
+/// checks it on opening.
 fn quarantine(path: &Path) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let value = format!("0081;{now:x};maypipe;");
@@ -282,16 +295,16 @@ fn quarantine(path: &Path) {
     let result =
         unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) };
     if result != 0 {
-        tracing::warn!("没能标记下载的文件: {}", io::Error::last_os_error());
+        tracing::warn!("failed to mark a downloaded file: {}", io::Error::last_os_error());
     }
 }
 
-/// `text/uri-list` 里本机文件的路径，其他网址忽略。
+/// The paths of local files in a `text/uri-list`; other addresses are ignored.
 pub fn paths_from_uris(list: &str) -> Vec<String> {
     list.lines().filter_map(|line| decode(line.trim().strip_prefix("file://")?)).collect()
 }
 
-/// 文件列表的 `text/uri-list` 格式。
+/// A file list in `text/uri-list` format.
 pub fn uri_list(paths: &[String]) -> String {
     paths.iter().map(|path| uri(path) + "\r\n").collect()
 }
@@ -308,7 +321,7 @@ fn uri(path: &str) -> String {
     uri
 }
 
-/// 主机名可以有也可以没有。不能有换行，否则会被当成两个路径。
+/// The host name is optional. There must be no newline, or it would be taken for two paths.
 fn decode(uri: &str) -> Option<String> {
     let path = &uri[uri.find('/')?..];
     let mut bytes = Vec::with_capacity(path.len());
@@ -326,11 +339,15 @@ fn decode(uri: &str) -> Option<String> {
     String::from_utf8(bytes).ok().filter(|path| !path.contains('\n'))
 }
 
+fn changed() -> String {
+    pick("the file changed during the transfer", "文件在传的时候变了").into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 在本机运行脚本，代替远端。
+    /// Runs the script locally in place of the remote side.
     fn run(operation: &str, home: &Path, input: &[u8]) -> (bool, Vec<u8>) {
         let mut child = Command::new("sh")
             .args(["-c", SCRIPT, "files.sh", operation])
@@ -344,7 +361,8 @@ mod tests {
         (output.status.success(), output.stdout.strip_prefix(START.as_bytes()).unwrap().to_vec())
     }
 
-    /// 一次只传一个，也不传空的：Mac 的 `head` 会多读，也不接受 0，Linux 的没有这些问题。
+    /// Send one file at a time and no empty ones: the Mac's `head` reads too far and rejects 0,
+    /// unlike the one on Linux.
     #[test]
     fn files_survive_a_round_trip() {
         let home = tempfile::tempdir().unwrap();
@@ -386,14 +404,15 @@ mod tests {
     fn uris_and_paths() {
         let path = "/tmp/报告 100%#?.pdf";
         assert!(uri(path).is_ascii());
-        let list = format!("# 注释\r\n{}\r\nfile://box/a%20b\r\nhttps://example.com/\r\n", uri(path));
+        let list = format!("# comment\r\n{}\r\nfile://box/a%20b\r\nhttps://example.com/\r\n", uri(path));
         assert_eq!(paths_from_uris(&list), [path, "/a b"]);
         assert!(paths_from_uris("file:///a%0Ab\nfile:///%zz\nfile:///%e6").is_empty());
     }
 
     #[test]
     fn remote_names_stay_in_the_directory() {
+        let untitled = pick("Untitled", "未命名");
         let names = ["/a/报告.pdf", "/a/..", "/", "/a/x\ry"].map(safe_name);
-        assert_eq!(names, ["报告.pdf", "未命名", "未命名", "x_y"]);
+        assert_eq!(names, ["报告.pdf", untitled, untitled, "x_y"]);
     }
 }

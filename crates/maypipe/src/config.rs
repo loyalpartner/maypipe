@@ -1,4 +1,5 @@
-//! 用户配置：`$XDG_CONFIG_HOME/maypipe/config.toml`，默认在 `~/.config` 下。没有文件就全用默认值。
+//! User configuration: `$XDG_CONFIG_HOME/maypipe/config.toml`, by default under `~/.config`.
+//! Without the file, defaults are used throughout.
 
 use std::{
     fmt, io,
@@ -7,7 +8,10 @@ use std::{
 
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::remote::app_info;
+use crate::{
+    i18n::{pick, tr},
+    remote::app_info,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,12 +26,13 @@ pub struct Config {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
-    /// 让远端按普通屏幕画，不用 Retina：像素只有四分之一，网络慢时更流畅，文字没那么锐利。
+    /// Has the remote side draw for a regular screen instead of Retina: a quarter of the pixels,
+    /// smoother on slow networks, with less crisp text.
     pub low_resolution: bool,
 }
 
 impl Display {
-    /// 屏幕倍率为 `screen` 时，让远端程序按几倍画。
+    /// The scale remote programs should draw at when the screen's scale is `screen`.
     pub fn remote_scale(&self, screen: f64) -> i32 {
         if self.low_resolution {
             1
@@ -37,23 +42,24 @@ impl Display {
     }
 }
 
-/// 用 WebSocket 连接时，远端可以随时改的部分，优先于配置文件。
+/// The part the remote side may change at any time on WebSocket connections. Takes precedence over
+/// the config file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Appearance {
     border: Border,
     watermark: Watermark,
-    /// 旧的服务端没有
+    /// Missing on older servers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clipboard: Option<Clipboard>,
 }
 
 impl Appearance {
-    /// 主进程写，显示进程用 [`Self::load`] 读。
+    /// Written by the main process and read by display processes with [`Self::load`].
     pub fn save(&self, path: &Path) {
-        let data = serde_json::to_vec(self).expect("都是普通字段");
+        let data = serde_json::to_vec(self).expect("only plain fields");
         if let Err(err) = app_info::save(path, &data) {
-            tracing::warn!("保存窗口外观失败: {err}");
+            tracing::warn!("failed to save the window appearance: {err}");
         }
     }
 
@@ -65,12 +71,12 @@ impl Appearance {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scroll {
-    /// 触控板滚动的倍数，1 为默认速度。
+    /// Trackpad scroll multiplier; 1 is the default speed.
     #[serde(deserialize_with = "scroll_speed")]
     pub trackpad_speed: f64,
 }
 
-/// 窗口四周的彩色边框，用来和本地窗口区分。
+/// A colored border around windows, to tell them from local ones.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Border {
@@ -80,7 +86,7 @@ pub struct Border {
     pub width: f64,
 }
 
-/// 窗口右下角的远端主机名。
+/// The remote host name in the bottom-right corner of windows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Watermark {
@@ -92,9 +98,11 @@ pub struct Watermark {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Clipboard {
-    /// 一次复制的文件合计不超过它，粘贴时就直接传，否则先问。
+    /// Files copied together are sent on paste without asking if their total size is within this
+    /// limit.
     pub auto_transfer_limit: ByteSize,
-    /// 传过的文件在两边的缓存目录里保留几天，过期的在下次传文件时删掉。
+    /// How many days sent files stay in the cache directories on both sides. Expired ones are
+    /// deleted the next time files are sent.
     #[serde(deserialize_with = "keep_days")]
     pub keep_days: u32,
 }
@@ -105,7 +113,7 @@ impl Default for Clipboard {
     }
 }
 
-/// 字节数，写作 `"2MB"`。和访达一样，1 KB 是 1000 字节。
+/// A number of bytes, written as `"2MB"`. As in Finder, 1 KB is 1000 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct ByteSize(pub u64);
 
@@ -138,12 +146,15 @@ impl<'de> Deserialize<'de> for ByteSize {
             .unwrap_or((&upper, 1));
         match number.trim().parse::<f64>() {
             Ok(number) if number.is_finite() && number >= 0.0 => Ok(Self((number * unit as f64) as u64)),
-            _ => Err(D::Error::custom(format!("不认识大小 \"{text}\"，可以写 \"2MB\"，\"0\" 表示每次都问"))),
+            _ => Err(D::Error::custom(tr!(
+                "unknown size \"{text}\"; write something like \"2MB\", or \"0\" to always ask",
+                "不认识大小 \"{text}\"，可以写 \"2MB\"，\"0\" 表示每次都问"
+            ))),
         }
     }
 }
 
-/// 红、绿、蓝，0 到 1。
+/// Red, green and blue, from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color(pub [f64; 3]);
 
@@ -172,7 +183,7 @@ impl Color {
     }
 }
 
-/// 可以直接写名字的几种醒目颜色。
+/// Vivid colors that can be given by name.
 const NAMED_COLORS: [(&str, u32); 8] = [
     ("red", 0xff2d2d),
     ("orange", 0xff8a00),
@@ -202,8 +213,11 @@ impl<'de> Deserialize<'de> for Color {
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
             .map(Self::rgb)
             .ok_or_else(|| {
-                let names = NAMED_COLORS.map(|(name, _)| name).join("、");
-                D::Error::custom(format!("不认识颜色 \"{text}\"，可以写 \"#rrggbb\" 或 {names}"))
+                let names = NAMED_COLORS.map(|(name, _)| name).join(pick(", ", "、"));
+                D::Error::custom(tr!(
+                    "unknown color \"{text}\"; use \"#rrggbb\" or one of {names}",
+                    "不认识颜色 \"{text}\"，可以写 \"#rrggbb\" 或 {names}"
+                ))
             })
     }
 }
@@ -233,12 +247,15 @@ where
     if (min..=max).contains(&value) {
         Ok(value)
     } else {
-        Err(D::Error::custom(format!("要在 {min} 到 {max} 之间，不能是 {value}")))
+        Err(D::Error::custom(tr!(
+            "must be between {min} and {max}, not {value}",
+            "要在 {min} 到 {max} 之间，不能是 {value}"
+        )))
     }
 }
 
 impl Config {
-    /// 返回边框或水印是否有变化。
+    /// Returns whether the border or the watermark changed.
     pub fn set_appearance(&mut self, new: Appearance) -> bool {
         if let Some(clipboard) = new.clipboard {
             self.clipboard = clipboard;
@@ -250,7 +267,9 @@ impl Config {
 
     pub fn load() -> Result<Self, String> {
         let Some(path) = path() else { return Ok(Self::default()) };
-        let at = |err: &dyn std::fmt::Display| format!("配置文件 {}: {err}", path.display());
+        let at = |err: &dyn std::fmt::Display| {
+            tr!("configuration file {}: {err}", "配置文件 {}: {err}", path.display())
+        };
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).map_err(|err| at(&err)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -323,7 +342,7 @@ mod tests {
         assert_eq!(parse("").unwrap().clipboard.auto_transfer_limit.0, 2_000_000);
         let sizes = ["0", "1.5 mb", "20MB", "3KB", "1GB"].map(|text| limit(text).unwrap());
         assert_eq!(sizes, [0, 1_500_000, 20_000_000, 3000, 1_000_000_000]);
-        assert!(limit("-1MB").is_err() && limit("很大").is_err() && limit("").is_err());
+        assert!(limit("-1MB").is_err() && limit("huge").is_err() && limit("").is_err());
         let shown = [0, 999, 35_240_000, 2_000_000, 1_000_000_000].map(|size| ByteSize(size).to_string());
         assert_eq!(shown, ["0 B", "999 B", "35.2 MB", "2 MB", "1 GB"]);
     }

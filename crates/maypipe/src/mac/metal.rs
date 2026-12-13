@@ -1,4 +1,5 @@
-//! 把 Wayland surface 的共享内存画面传到 GPU 纹理，再合成进窗口的 CAMetalLayer。
+//! Uploads the shared-memory pictures of Wayland surfaces to GPU textures and composites them into
+//! the window's CAMetalLayer.
 
 use std::{collections::HashMap, ptr::NonNull};
 
@@ -18,7 +19,10 @@ use smithay::{
     wayland::compositor::{with_surface_tree_upward, SurfaceData, TraversalAction},
 };
 
-use crate::wayland::shm::{with_pixels, Pixels, Rect};
+use crate::{
+    i18n::pick,
+    wayland::shm::{with_pixels, Pixels, Rect},
+};
 
 const SHADER: &str = r#"
 #include <metal_stdlib>
@@ -64,29 +68,31 @@ pub struct Renderer {
 }
 
 pub struct Frame {
-    /// 窗口左上角对应的 surface 坐标（xdg window geometry 的原点）。
+    /// The surface coordinates at the window's top-left corner (the origin of xdg window geometry).
     pub origin: Point<i32, Logical>,
-    /// 窗口内容区大小，单位是点。
+    /// The size of the window's content area, in points.
     pub size: (f64, f64),
     pub scale: f64,
-    /// 和 CoreAnimation 事务一起上屏，窗口缩放时边框与内容才不会错位。
+    /// Present together with the CoreAnimation transaction, so that border and content stay aligned
+    /// while resizing.
     pub with_transaction: bool,
 }
 
 impl Renderer {
     pub fn new() -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("这台机器没有可用的 Metal 设备")?;
-        let queue = device.newCommandQueue().ok_or("创建 Metal 命令队列失败")?;
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or(pick("this Mac has no usable Metal device", "这台机器没有可用的 Metal 设备"))?;
+        let queue = device.newCommandQueue().ok_or("failed to create a Metal command queue")?;
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
-            .map_err(|e| format!("编译着色器失败: {e}"))?;
+            .map_err(|e| format!("failed to compile the shaders: {e}"))?;
 
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(library.newFunctionWithName(&NSString::from_str("vs")).as_deref());
         desc.setFragmentFunction(library.newFunctionWithName(&NSString::from_str("fs")).as_deref());
         let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         color.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        // Wayland 的像素是预乘 alpha。
+        // Wayland pixels have premultiplied alpha.
         color.setBlendingEnabled(true);
         color.setSourceRGBBlendFactor(MTLBlendFactor::One);
         color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
@@ -94,7 +100,7 @@ impl Renderer {
         color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         let pipeline = device
             .newRenderPipelineStateWithDescriptor_error(&desc)
-            .map_err(|e| format!("创建渲染管线失败: {e}"))?;
+            .map_err(|e| format!("failed to create the render pipeline: {e}"))?;
 
         Ok(Self { device, queue, pipeline, textures: HashMap::new() })
     }
@@ -105,7 +111,8 @@ impl Renderer {
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(true);
         layer.setOpaque(false);
-        // 缩放途中旧画面保持左上角对齐，不拉伸。视图是翻转的，所以图层的 bottom 才是视觉上的顶部。
+        // While resizing, the old picture stays aligned to the top left without stretching. The
+        // view is flipped, so the layer's bottom is the visual top.
         layer.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityBottomLeft });
         layer
     }
@@ -114,7 +121,8 @@ impl Renderer {
         self.textures.remove(surface);
     }
 
-    /// 合成一棵 surface 树。返回 false 表示这次没拿到 drawable，需要重画。
+    /// Composites a tree of surfaces. Returns false if no drawable was available and it has to be
+    /// drawn again.
     pub fn render(&mut self, layer: &CAMetalLayer, root: &WlSurface, frame: &Frame) -> bool {
         let Some(cmd) = self.queue.commandBuffer() else { return false };
         let (w, h) = (frame.size.0 * frame.scale, frame.size.1 * frame.scale);
@@ -172,7 +180,7 @@ impl Renderer {
         layer.setPresentsWithTransaction(frame.with_transaction);
 
         let Some(drawable) = layer.nextDrawable() else {
-            cmd.commit(); // 纹理上传不能丢
+            cmd.commit(); // texture uploads must not be lost
             return false;
         };
         let pass = MTLRenderPassDescriptor::new();
@@ -206,7 +214,8 @@ impl Renderer {
         true
     }
 
-    /// 让 surface 的纹理跟上最新提交。返回纹理，以及是否应忽略 alpha。
+    /// Brings a surface's texture up to date with its latest commit. Returns the texture and
+    /// whether to ignore alpha.
     fn upload(
         &mut self,
         cmd: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -228,7 +237,7 @@ impl Renderer {
 
             let commit = state.current_commit();
             if since != Some(commit) {
-                // since 为 None 或太旧时，damage_since 返回整个 buffer。
+                // If since is None or too old, damage_since returns the whole buffer.
                 let rects: Vec<Rect> = state
                     .damage_since(since)
                     .iter()
@@ -257,8 +266,9 @@ fn new_texture(
     device.newTextureWithDescriptor(&desc)
 }
 
-/// 把变化的区域拷进暂存缓冲，再由 GPU 写入纹理；
-/// 走命令队列而不是直接改纹理，避免改到上一帧还在读的内容。
+/// Copies the changed area into a staging buffer and has the GPU write it to the texture. Going
+/// through the command queue instead of changing the texture directly avoids touching what the
+/// previous frame is still reading.
 fn copy_to_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     cmd: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -271,7 +281,7 @@ fn copy_to_texture(
         return Some(());
     }
     let staging = device.newBufferWithLength_options(total, MTLResourceOptions::StorageModeShared)?;
-    // 缓冲刚建好，GPU 要到命令提交后才会读它。
+    // The buffer is new, and the GPU only reads it once the commands are committed.
     let memory = unsafe { std::slice::from_raw_parts_mut(staging.contents().as_ptr().cast::<u8>(), total) };
     let blit = cmd.blitCommandEncoder()?;
     let mut offset = 0;
@@ -296,7 +306,7 @@ fn copy_to_texture(
     Some(())
 }
 
-/// 返回 Metal 像素格式，以及是否应忽略 alpha。
+/// Returns the Metal pixel format and whether to ignore alpha.
 fn pixel_format(format: wl_shm::Format) -> Option<(MTLPixelFormat, bool)> {
     Some(match format {
         wl_shm::Format::Argb8888 => (MTLPixelFormat::BGRA8Unorm, false),

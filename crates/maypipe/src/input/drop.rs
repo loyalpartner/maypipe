@@ -1,7 +1,8 @@
-//! 把拖进窗口的文件交给远端程序。
+//! Hands files dropped on a window to the remote program.
 //!
-//! 用户松手后先传文件，传好了再在松手的位置替用户重做一次拖放。拖的过程中不告诉程序：
-//! 它会立刻来读文件的路径，而那时文件还没传过去，有的程序会一直记着读到的空内容。
+//! The files are sent once the user lets go, and the drop is then replayed at the same place. The
+//! program is told nothing during the drag: it would read the file paths immediately, before the
+//! files have arrived, and some programs keep remembering the empty content they read.
 
 use std::{os::fd::OwnedFd, time::Duration};
 
@@ -13,6 +14,7 @@ use smithay::{
 };
 
 use crate::{
+    i18n::pick,
     input::{
         clipboard::{write_to_fd, URI_LIST},
         notices::post_after,
@@ -23,16 +25,18 @@ use crate::{
     wayland::state::App,
 };
 
-/// 隔这么久动一下鼠标：程序在鼠标移动时才决定接不接受。
+/// Move the mouse this often: programs decide whether to accept while it moves.
 const STEP: Duration = Duration::from_millis(50);
-/// 程序连续这么多步都愿意接受，才松手：它可能先答应，读过路径又改主意。
+/// Only let go once the program has been willing for this many steps in a row: it may agree first
+/// and change its mind after reading the paths.
 const STEADY: u32 = 5;
-/// 走了这么多步还不接受，就放弃。
+/// Give up if it has not accepted after this many steps.
 const GIVE_UP: u32 = 60;
-/// 松手之后再留这么多步让程序来读路径，然后才能放下一批。
+/// Allow this many more steps after letting go for the program to read the paths, before dropping
+/// the next batch.
 const SETTLE: u32 = 20;
 
-/// 窗口里的一个位置，坐标同 [`Event::Motion`]。
+/// A place in a window, in the coordinates of [`Event::Motion`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spot {
     pub win: u64,
@@ -40,40 +44,43 @@ pub struct Spot {
     pub y: f64,
 }
 
-/// 一次重做的拖放。放下之后还留着，因为程序这时才来读路径。
+/// A replayed drop. It is kept after letting go, because that is when the program reads the paths.
 pub struct Dropping {
     paths: Vec<String>,
     spot: Spot,
     stage: Stage,
-    /// 程序愿意接受这种格式。它不说就算愿意，Smithay 也这样判断。
+    /// The program accepts this format. If it says nothing it counts as willing, which is also how
+    /// Smithay sees it.
     accepts: bool,
-    /// 程序选好了要复制
+    /// The program chose to copy
     copies: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stage {
-    /// 等用户松开鼠标，或者等断线恢复
+    /// Waiting for the user to release the mouse, or for the connection to come back
     Waiting,
-    /// 正停在窗口上。走了几步，最近连续几步程序都愿意接受
+    /// Hovering over the window: how many steps so far, and how many in a row the program was
+    /// willing
     Hovering { steps: u32, steady: u32 },
-    /// 松手了，走了几步
+    /// Let go: how many steps since
     Released(u32),
-    /// 可以放下一批了，但程序仍可能来读
+    /// The next batch can be dropped, but the program may still come to read
     Settled,
 }
 
 impl App {
     pub fn drop_into_app(&mut self, paths: Vec<String>, spot: Spot) {
         if self.files.dropping.as_ref().is_some_and(|dropping| dropping.stage != Stage::Settled) {
-            return post_after(STEP, Event::FilesReady(paths, spot)); // 等上一批放完
+            // wait until the previous batch has been dropped
+            return post_after(STEP, Event::FilesReady(paths, spot));
         }
         self.files.dropping =
             Some(Dropping { paths, spot, stage: Stage::Waiting, accepts: true, copies: false });
         self.drop_step();
     }
 
-    /// 鼠标正用来重做拖放，用户自己的操作不能插进来。
+    /// The mouse is being used to replay a drop, so the user's own input must not interfere.
     pub fn is_dropping(&self) -> bool {
         let stage = self.files.dropping.as_ref().map(|dropping| dropping.stage);
         matches!(stage, Some(Stage::Hovering { .. }))
@@ -85,7 +92,8 @@ impl App {
         let next = match dropping.stage {
             Stage::Waiting if self.win(spot.win).is_none() => {
                 self.files.dropping = None;
-                return self.tell("文件已传好，但窗口已经关了");
+                return self
+                    .tell(pick("Files sent, but the window has closed", "文件已传好，但窗口已经关了"));
             }
             Stage::Waiting if self.disconnected || !self.pressed_buttons.is_empty() => Stage::Waiting,
             Stage::Waiting => {
@@ -107,11 +115,14 @@ impl App {
         }
         match next {
             Stage::Released(0) => {
-                // 取消抓取就是松手。
+                // Ending the grab is what lets go.
                 let time = self.now_ms();
                 self.pointer().unset_grab(self, SERIAL_COUNTER.next_serial(), time);
                 if !willing {
-                    self.tell("文件已传好，但程序不接受拖到这里，可以换个位置再拖一次");
+                    self.tell(pick(
+                        "Files sent, but the program does not accept them here. Try another place",
+                        "文件已传好，但程序不接受拖到这里，可以换个位置再拖一次",
+                    ));
                 }
             }
             Stage::Hovering { .. } => self.motion(spot.win, spot.x, spot.y),

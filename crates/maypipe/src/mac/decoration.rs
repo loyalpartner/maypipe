@@ -1,9 +1,12 @@
-//! 窗口上的彩色边框和主机名水印，按 [`Config`] 开启；还有断线时的提示。
+//! The colored border and host name watermark on windows, as enabled in [`Config`], plus the
+//! notice while disconnected.
 //!
-//! 都是叠在窗口上的图层：不改变窗口尺寸，不接收鼠标，也不进入远端程序的画面。
+//! All of them are layers on top of the window: they do not change its size, receive the mouse, or
+//! become part of the remote program's picture.
 //!
-//! 有 Mac 标题栏的窗口，边框分两半画：标题栏里画上半圈，内容视图里画其余部分。
-//! 不能用一个视图盖住整个窗口，系统发现窗口框里有不认识的视图，会把标题排到错误的位置。
+//! On windows with a Mac title bar, the border is drawn in two parts: the upper one in the title
+//! bar and the rest in the content view. A single view over the whole window will not do, because
+//! the system misplaces the title when it finds an unknown view in the window frame.
 
 use dispatch2::DispatchQueue;
 use objc2::{define_class, msg_send, rc::Retained, runtime::ProtocolObject, MainThreadOnly};
@@ -17,6 +20,7 @@ use objc2_quartz_core::{CAAction, CAAutoresizingMask, CALayer, CATextLayer};
 
 use crate::{
     config::{Appearance, Border, Color, Config},
+    i18n::pick,
     mac::{
         ui::{self, Event},
         window::{titlebar, Native, Role},
@@ -26,13 +30,13 @@ use crate::{
 };
 
 const FONT_SIZE: CGFloat = 13.0;
-/// 水印离窗口右边和下边的距离，要避开圆角。
+/// Distance of the watermark from the right and bottom edges, clear of the rounded corner.
 const MARGIN: CGFloat = 12.0;
-/// 文字到圆角底边缘的距离。
+/// Distance from the text to the edge of its rounded background.
 const PADDING: CGSize = CGSize { width: 9.0, height: 3.0 };
 
 define_class!(
-    /// 盖住标题栏的透明视图，鼠标穿过它落到下面的按钮上。
+    /// A transparent view over the title bar; the mouse passes through it to the buttons below.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "MaypipeTitlebarBorder"]
@@ -47,19 +51,21 @@ define_class!(
 pub struct Decoration {
     content: Retained<CALayer>,
     border: Option<Retained<CALayer>>,
-    /// 画在 Mac 标题栏里的另一半边框。
+    /// The other half of the border, drawn in the Mac title bar.
     titlebar_border: Option<Retained<CALayer>>,
     titlebar: Option<Retained<NSView>>,
     watermark: Option<Label>,
 }
 
 impl Decoration {
-    /// `host`：还不知道主机名时为空，之后用 [`Self::set_host`] 补上。
+    /// `host`: empty while the host name is not known yet; fill it in later with
+    /// [`Self::set_host`].
     pub fn new(native: &Native, config: &Config, host: Option<&str>) -> Option<Self> {
         if !config.border.enabled && !config.watermark.enabled {
             return None;
         }
-        // 不直接加进 Metal 图层，要有一层负责裁掉边框多画的部分。
+        // Not added to the Metal layer directly, as another layer has to clip the excess part of
+        // the border.
         let content = CALayer::new();
         disable_animations(&content);
         content.setFrame(native.layer.bounds());
@@ -73,7 +79,7 @@ impl Decoration {
         let titlebar_border =
             titlebar.as_ref().and_then(|view| Some(add_border(&*view.layer()?, &config.border)));
         let watermark = config.watermark.enabled.then(|| {
-            // 左边和上边的距离可变，于是始终贴着右下角。
+            // The left and top margins are flexible, so it stays in the bottom-right corner.
             let corner = CAAutoresizingMask::LayerMinXMargin | CAAutoresizingMask::LayerMinYMargin;
             Label::new(&content, config.watermark.opacity, corner)
         });
@@ -95,7 +101,8 @@ impl Decoration {
         }
     }
 
-    /// 全屏时没有圆角，标题栏也收起来了，由内容视图画完整的一圈。
+    /// In fullscreen there are no rounded corners and the title bar is hidden, so the content view
+    /// draws the whole border.
     pub fn set_fullscreen(&self, on: bool) {
         let radius = if on { 0.0 } else { window_corner_radius() };
         if let Some(border) = &self.border {
@@ -124,7 +131,8 @@ impl Drop for Decoration {
     }
 }
 
-/// 断线期间压暗画面并写上原因，让人知道现在操作没有用。丢弃时消失。
+/// Dims the picture while disconnected and shows the reason, so that people know their input has no
+/// effect. Disappears when dropped.
 pub struct DisconnectedNotice {
     shade: Retained<CALayer>,
     label: Label,
@@ -141,7 +149,7 @@ impl DisconnectedNotice {
         shade.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.35)));
         native.layer.addSublayer(&shade);
 
-        // 四边的距离都可变，于是始终居中。
+        // All four margins are flexible, so it stays centered.
         let centered = CAAutoresizingMask::LayerMinXMargin
             | CAAutoresizingMask::LayerMaxXMargin
             | CAAutoresizingMask::LayerMinYMargin
@@ -149,7 +157,7 @@ impl DisconnectedNotice {
         let label = Label::new(&shade, 0.95, centered);
         label.text.setContentsScale(native.window.backingScaleFactor());
         let window = shade.bounds().size;
-        label.set_text("连接已断开，正在重连…", |label| {
+        label.set_text(pick("Disconnected, reconnecting…", "连接已断开，正在重连…"), |label| {
             CGPoint::new((window.width - label.width) / 2.0, (window.height - label.height) / 2.0)
         });
         Self { shade, label }
@@ -166,7 +174,7 @@ impl Drop for DisconnectedNotice {
     }
 }
 
-/// 系统没有公开窗口圆角的大小，这是对着截图量出来的。
+/// The system does not publish the radius of window corners; this was measured from a screenshot.
 fn window_corner_radius() -> CGFloat {
     let new_design = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 26;
     if new_design {
@@ -176,7 +184,8 @@ fn window_corner_radius() -> CGFloat {
     }
 }
 
-/// 在标题栏里加一个带图层的视图。程序自绘标题栏时没有 Mac 标题栏，返回 `None`。
+/// Adds a layer-backed view to the title bar. Returns `None` if the program draws its own title
+/// bar, as there is no Mac one then.
 fn cover_titlebar(window: &NSWindow) -> Option<Retained<NSView>> {
     if window.styleMask().contains(NSWindowStyleMask::FullSizeContentView) {
         return None;
@@ -197,9 +206,10 @@ fn cover_titlebar(window: &NSWindow) -> Option<Retained<NSView>> {
     Some(view.into_super())
 }
 
-/// `joined`：要和另一半边框拼接，相接的那一边不画，办法是多伸出去一截让上级裁掉。
+/// `joined`: meets the other half of the border. The side where they meet is not drawn, by
+/// extending past the edge and letting the parent clip it.
 ///
-/// 内容视图的坐标朝下，标题栏的朝上，所以两半的相接处都在 y = 0。
+/// Content view coordinates point down and title bar coordinates up, so both halves meet at y = 0.
 fn border_frame(parent: &CALayer, joined: bool) -> CGRect {
     const OVERLAP: CGFloat = 40.0;
     let mut frame = parent.bounds();
@@ -210,7 +220,8 @@ fn border_frame(parent: &CALayer, joined: bool) -> CGRect {
     frame
 }
 
-/// 在 `parent` 里加一段边框，圆角和内容视图里那段的位置由 [`Decoration::set_fullscreen`] 决定。
+/// Adds part of the border to `parent`. Its corners, and the position of the part in the content
+/// view, are set by [`Decoration::set_fullscreen`].
 fn add_border(parent: &CALayer, config: &Border) -> Retained<CALayer> {
     parent.setMasksToBounds(true);
     let border = CALayer::new();
@@ -225,7 +236,7 @@ fn add_border(parent: &CALayer, config: &Border) -> Retained<CALayer> {
     border
 }
 
-/// 深色圆角底加白字，浅色和深色的程序上都看得清。
+/// White text on a dark rounded background, readable over both light and dark programs.
 struct Label {
     background: Retained<CALayer>,
     text: Retained<CATextLayer>,
@@ -241,7 +252,7 @@ impl Label {
         background.setBackgroundColor(Some(&CGColor::new_srgb(0.1, 0.1, 0.12, 1.0)));
         background.setOpacity(opacity as f32);
         let font = NSFont::systemFontOfSize_weight(FONT_SIZE, unsafe { NSFontWeightSemibold });
-        // NSFont 和 CTFont 可以直接互换，后者是 CFType。
+        // NSFont and CTFont are interchangeable, and the latter is a CFType.
         let font: &CFType = unsafe { &*Retained::as_ptr(&font).cast() };
         unsafe { text.setFont(Some(font)) };
         text.setFontSize(FONT_SIZE);
@@ -251,7 +262,7 @@ impl Label {
         Self { background, text }
     }
 
-    /// `place` 按标签的大小决定它的位置。
+    /// `place` decides the label's position based on its size.
     fn set_text(&self, text: &str, place: impl FnOnce(CGSize) -> CGPoint) {
         unsafe { self.text.setString(Some(&NSString::from_str(text))) };
         let size = self.text.preferredFrameSize();
@@ -262,7 +273,7 @@ impl Label {
     }
 }
 
-/// 关掉隐式动画，否则拖动窗口边缘时会慢半拍。
+/// Turns off implicit animations, or this would lag behind while dragging a window edge.
 fn disable_animations(layer: &CALayer) {
     let none = NSNull::null();
     let none: &ProtocolObject<dyn CAAction> = ProtocolObject::from_ref(&*none);
@@ -271,7 +282,8 @@ fn disable_animations(layer: &CALayer) {
 }
 
 impl App {
-    /// 水印要用主机名，在后台去问；问不到就用连接时的地址。连的不是远端时没有水印。
+    /// The watermark needs the host name. Ask for it in the background and fall back to the address
+    /// used to connect. No watermark if we are not connected to a remote machine.
     pub fn request_host_name(&self) {
         if !self.config.watermark.enabled || self.host_name.is_some() {
             return;
@@ -286,7 +298,7 @@ impl App {
         });
     }
 
-    /// 网页上改了边框或水印，换掉所有窗口上现有的。
+    /// The border or watermark was changed on the web page; replace them on all windows.
     pub fn change_appearance(&mut self, new: Appearance) {
         if !self.config.set_appearance(new) {
             return;
@@ -312,7 +324,7 @@ impl App {
     }
 }
 
-/// ssh 目标里的主机：`user@host` 或 `ssh://user@host:port`。
+/// The host in an ssh destination: `user@host` or `ssh://user@host:port`.
 fn host_part(destination: &str) -> &str {
     let uri = destination.strip_prefix("ssh://").or_else(|| destination.strip_prefix("https://"));
     let host = uri.unwrap_or(destination);

@@ -1,12 +1,13 @@
-//! maypipe：像在 Linux 上用 waypipe 一样，把远程 Wayland 程序显示成原生 Mac 窗口。
+//! maypipe: shows remote Wayland programs as native Mac windows, the way waypipe works on Linux.
 //!
-//! 主进程监听 Wayland 连接并启动 waypipe，waypipe 退出就跟着退出；
-//! 每来一个远端程序，就交给一个单独的显示进程（见 [`display`]）。
+//! The main process listens for Wayland connections and starts waypipe, and exits when waypipe
+//! does. Each remote program is handed to a display process of its own (see [`display`]).
 
 mod args;
 mod config;
 mod dbus;
 mod display;
+mod i18n;
 mod input;
 mod mac;
 mod remote;
@@ -26,10 +27,38 @@ use std::{
     time::Duration,
 };
 
+use i18n::{pick, tr};
 use input::ibus;
 use remote::{files, shared, websocket};
 
 const USAGE: &str = "\
+maypipe - show remote Linux Wayland programs as native Mac windows
+
+Usage:
+  maypipe [--tray] [waypipe options] ssh [ssh options] user@host [PROGRAM [ARGS...]]
+  maypipe [--tray] [-c COMPRESSION] https://TOKEN@HOST   connect to a remote server without ssh
+
+Examples:
+  maypipe ssh user@host                   # open a remote shell; its graphical programs show up on the Mac
+  maypipe ssh user@host foot              # start a program directly
+  maypipe -c zstd ssh -p 2222 user@host firefox
+  maypipe --xwls ssh user@host xterm      # X11 programs; needs xwayland-satellite on the remote side
+  maypipe --tray ssh user@host wechat     # put tray icons in the Mac menu bar
+  maypipe -d ssh user@host                # keep a connection and tray in the background for later commands
+  maypipe -d ssh user@host wechat         # as above, and start a program without occupying the terminal
+
+Apart from --tray and -d (--daemon), options mean the same as in waypipe; see `waypipe --help`.
+Write waypipe's own -d as --debug.
+
+~/.config/maypipe/config.toml can add borders and host name watermarks to windows, see the README.
+
+Environment variables:
+  MAYPIPE_WAYPIPE      the waypipe executable (by default waypipe is looked up in PATH)
+  MAYPIPE_LOG          log level, such as debug
+  XKB_DEFAULT_LAYOUT   force a remote keyboard layout (by default follows the Mac)
+";
+
+const USAGE_ZH: &str = "\
 maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
 
 用法:
@@ -58,7 +87,7 @@ waypipe 的 -d 请写成 --debug。
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
-/// 收到信号时转给 waypipe，等它退出后再走正常的清理流程。
+/// Pass signals on to waypipe and go through the normal cleanup once it exits.
 extern "C" fn forward_signal(sig: libc::c_int) {
     let pid = CHILD.load(Ordering::Relaxed);
     if pid > 0 {
@@ -70,7 +99,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         None | Some("-h" | "--help") => {
-            print!("{USAGE}");
+            print!("{}", pick(USAGE, USAGE_ZH));
             return ExitCode::SUCCESS;
         }
         Some("-V" | "--version") => {
@@ -80,7 +109,8 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    // keymap_file：macOS 上建 sealed keymap 必然失败，Smithay 会改用临时文件，不必报错。
+    // keymap_file: creating a sealed keymap always fails on macOS and Smithay falls back to a
+    // temporary file, so there is no need to report it.
     let filter = std::env::var("MAYPIPE_LOG").unwrap_or_else(|_| "warn".into())
         + ",smithay::input::keyboard::keymap_file=off";
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
@@ -104,7 +134,8 @@ fn main() -> ExitCode {
 }
 
 fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
-    // 显示进程自己读配置；这里先读一遍，写错了能马上看到，不用等到窗口出现。
+    // Display processes read the configuration themselves. Read it here first so that mistakes show
+    // up right away instead of when a window appears.
     config::Config::load()?;
 
     let daemon = args::take_option(&mut args, &["-d", "--daemon"]);
@@ -115,10 +146,12 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     }
     let ssh = args::ssh_destination(&args);
     if daemon && ssh.is_none() {
-        return Err("-d 只能用于 ssh 方式".into());
+        return Err(pick("-d only works with ssh", "-d 只能用于 ssh 方式").into());
     }
     if tray && ssh.is_none() && web.is_none() {
-        return Err("--tray 只能用于 ssh 方式或网址".into());
+        return Err(
+            pick("--tray only works with ssh or a web address", "--tray 只能用于 ssh 方式或网址").into()
+        );
     }
     if let Some(ssh) = ssh.as_ref().filter(|_| daemon) {
         shared::start(ssh).map_err(|err| err as Box<dyn std::error::Error>)?;
@@ -152,7 +185,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     let ibus = (connection.is_some() || args::runs_x11(&args))
         .then(|| ibus::Server::start(&ibus_path))
         .transpose()?;
-    // 共用连接时，托盘由后台进程负责。
+    // With a shared connection, the background process is responsible for the tray.
     let tray_dir = shared.as_deref().or(tray.then_some(dir.path()));
     let tray_session = tray_dir.and_then(Path::file_name).map(|name| name.to_string_lossy());
     let args =
@@ -165,11 +198,12 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         .env_remove("WAYLAND_SOCKET")
         .spawn()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!(
+            std::io::ErrorKind::NotFound => tr!(
+                "{} not found; install it first: brew install J-x-Z/tap/waypipe-darwin",
                 "找不到 {}，请先安装: brew install J-x-Z/tap/waypipe-darwin",
                 waypipe.to_string_lossy()
             ),
-            _ => format!("启动 {} 失败: {e}", waypipe.to_string_lossy()),
+            _ => tr!("failed to start {}: {e}", "启动 {} 失败: {e}", waypipe.to_string_lossy()),
         })?;
 
     CHILD.store(child.id() as i32, Ordering::Relaxed);
@@ -180,7 +214,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
 
     if let Some(ssh) = ssh.filter(|_| tray && shared.is_none()) {
         if let Err(err) = tray::spawn(dir.path(), &ssh, None) {
-            tracing::error!("启动托盘进程失败: {err}");
+            tracing::error!("failed to start the tray process: {err}");
         }
     }
 
@@ -207,7 +241,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         forwarding = Some((stop, outcome));
         let session_dir = dir.path().to_owned();
         std::thread::spawn(move || {
-            // 等 waypipe 准备好，否则远端的第一条连接会扑空。
+            // Wait until waypipe is ready, or the first remote connection would find nothing.
             for _ in 0..100 {
                 if local.waypipe.exists() {
                     break;
@@ -216,7 +250,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
             }
             let _ = finished.send(connection.forward(local, stopped, |disconnected| {
                 if let Err(err) = display::set_disconnected(&session_dir, disconnected) {
-                    tracing::warn!("没能让窗口显示连接状态: {err}");
+                    tracing::warn!("failed to show the connection state in windows: {err}");
                 }
             }));
             forward_signal(libc::SIGTERM);
@@ -225,21 +259,21 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
 
     let status = child.wait()?;
     CHILD.store(0, Ordering::Relaxed);
-    // waypipe 退出后各条连接随之断开，显示进程会自己退出。
+    // When waypipe exits its connections close, and the display processes exit by themselves.
     drop(dir);
     if let Some((stop, outcome)) = forwarding {
         if let Ok(outcome) = outcome.try_recv() {
             outcome?;
             std::process::exit(0);
         }
-        // 是这边先退出的，要告诉远端。
+        // This side is leaving first, so tell the remote side.
         drop(stop);
         let _ = outcome.recv_timeout(Duration::from_secs(2));
     }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
-/// waypipe 为每个远端程序各建一条连接，每条交给一个显示进程。
+/// waypipe opens one connection per remote program; each goes to its own display process.
 fn accept_clients(
     listener: UnixListener,
     session_dir: &Path,
@@ -254,11 +288,11 @@ fn accept_clients(
         match spawned {
             Ok((mut display, dir)) => {
                 std::thread::spawn(move || {
-                    let _ = display.wait(); // 回收，避免留下僵尸进程
+                    let _ = display.wait(); // reap it so that no zombie is left behind
                     drop(dir);
                 });
             }
-            Err(err) => tracing::error!("启动显示进程失败: {err}"),
+            Err(err) => tracing::error!("failed to start a display process: {err}"),
         }
     }
 }

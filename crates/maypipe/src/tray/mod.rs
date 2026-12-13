@@ -1,12 +1,15 @@
-//! 把远端程序的托盘图标放进 Mac 菜单栏。
+//! Puts remote programs' tray icons in the Mac menu bar.
 //!
-//! Linux 程序在会话总线上找「托盘管理者」（StatusNotifierWatcher）登记图标。每次连接都有一个单独的进程
-//! （多路复用时是共用的后台进程，见 `shared.rs`），经 ssh 连上远端的总线来当管理者；
-//! 已经有别人在当时，就只从它那里读取。
+//! Linux programs look for a tray manager (StatusNotifierWatcher) on the session bus and register
+//! their icons there. Each connection has a process of its own (with multiplexing, the shared
+//! background process, see `shared.rs`) that joins the remote bus over ssh to be that manager. If
+//! there already is one, it only reads from it.
 //!
-//! 不经 ssh 时，远端的服务端把程序专用的总线转发过来，上面都是自己的程序，也没有脚本可问。
+//! Without ssh, the remote server forwards a bus used only by our programs, so everything on it is
+//! ours, and there is no script to ask.
 //!
-//! 经 ssh 时，远端自己的桌面用的是同一条总线，所以只显示由本次连接启动的程序，靠环境变量 `MAYPIPE_SESSION` 辨认。
+//! With ssh, the remote desktop uses the same bus, so only programs started through this connection
+//! are shown, recognized by the environment variable `MAYPIPE_SESSION`.
 
 mod ui;
 
@@ -34,7 +37,8 @@ use crate::{
     remote::{app_info, shared},
 };
 
-/// 主进程以此为第一个参数启动托盘进程，后面是会话目录和 ssh 参数。
+/// The main process starts the tray process with this as the first argument, followed by the
+/// session directory and the ssh arguments.
 pub const SUBCOMMAND: &str = "__tray";
 
 const WATCHER: Target = Target {
@@ -46,27 +50,27 @@ const ITEM: &str = "org.kde.StatusNotifierItem";
 const DEFAULT_ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU: &str = "com.canonical.dbusmenu";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-/// 允许桌面自己的托盘启动后接手，不和它抢。
+/// Lets the desktop's own tray take over once it starts, instead of competing with it.
 const ALLOW_REPLACEMENT: u32 = 1;
 const NAME_ACQUIRED: u32 = 1;
 
 type Properties = HashMap<String, OwnedValue>;
 
-/// 图标的身份：总线名称加对象路径，如 `:1.5/StatusNotifierItem`。
+/// An icon's identity: bus name plus object path, such as `:1.5/StatusNotifierItem`.
 pub type Key = String;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Icon {
-    /// 宽、高和 RGBA 像素
+    /// Width, height and RGBA pixels
     Pixels(usize, usize, Vec<u8>),
-    /// 图标文件的内容，base64 编码
+    /// The content of the icon file, encoded as base64
     File(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MenuEntry {
     pub id: i32,
-    /// 分隔线没有文字
+    /// Separators have no text
     pub label: Option<String>,
     pub enabled: bool,
     pub checked: bool,
@@ -75,7 +79,7 @@ pub struct MenuEntry {
 
 pub enum Event {
     Bus(Message),
-    /// 远端脚本的一行回答，见 `remote_tray.sh`
+    /// One line of the remote script's answer, see `remote_tray.sh`
     Answer(String),
     Click {
         key: Key,
@@ -88,7 +92,7 @@ pub enum Event {
     Disconnected,
 }
 
-/// 等待总线回答的调用。
+/// Calls waiting for the bus to answer.
 enum Call {
     RequestName,
     ListItems,
@@ -100,29 +104,30 @@ enum Call {
     Menu(Key),
 }
 
-/// 查程序是从哪里启动的，为了什么。
+/// Asking where a program was started from, and what for.
 enum Question {
     ShowItem(Key),
-    /// 程序来问有没有托盘可用
+    /// A program asked whether there is a tray
     HasTray(Message),
 }
 
-/// 等待远端脚本回答的提问。
+/// Questions waiting for the remote script to answer.
 enum Request {
     Session(Question),
     Icon(Key),
 }
 
 struct Item {
-    /// 信号里只有这个名称
+    /// The signal only contains this name
     owner: String,
-    /// 程序给自己的各种名称，第一个用来显示
+    /// The names the program gives itself; the first is shown
     names: Vec<String>,
     menu: Option<String>,
     only_menu: bool,
-    /// 正在取属性或图标文件。一次只取一遍，免得迟到的回答盖掉新的
+    /// Fetching properties or the icon file. Only once at a time, so that a late answer does not
+    /// replace a newer one
     loading: bool,
-    /// 取的时候又有变化，取完要再取一遍
+    /// Something changed while fetching, so fetch again afterwards
     stale: bool,
 }
 
@@ -138,25 +143,26 @@ impl Item {
 
 struct Tray {
     bus: Client,
-    /// 运行着 `remote_tray.sh`，不经 ssh 时没有
+    /// Running `remote_tray.sh`; absent without ssh
     script: Option<UnixStream>,
     session: String,
-    /// 有图标要显示了，通知主线程启动 AppKit
+    /// There is an icon to show; tells the main thread to start AppKit
     shown: Sender<()>,
-    /// 自己在总线上的名称
+    /// Our own name on the bus
     name: String,
     calls: HashMap<u32, Call>,
     requests: VecDeque<Request>,
-    /// 自己是不是管理者
+    /// Whether we are the manager
     watching: bool,
-    /// 所有登记过的图标，包括别处启动的程序的。接手当管理者时，有的程序不会重新登记，所以一直留着
+    /// All icons ever registered, including those of programs started elsewhere. Some programs do
+    /// not register again when we take over as manager, so these are always kept
     registered: Vec<Key>,
     other_hosts: HashSet<String>,
     items: HashMap<Key, Item>,
 }
 
-/// 启动托盘进程。没有程序使用托盘时，它只是在后台等着。
-/// 不经 ssh 时 `ssh` 为空，`bus` 是接到总线的 socket。
+/// Starts the tray process. If no program uses the tray, it just waits in the background. Without
+/// ssh, `ssh` is empty and `bus` is a socket connected to the bus.
 pub fn spawn(session_dir: &Path, ssh: &[OsString], bus: Option<UnixStream>) -> io::Result<Child> {
     Command::new(std::env::current_exe()?)
         .arg(SUBCOMMAND)
@@ -167,23 +173,24 @@ pub fn spawn(session_dir: &Path, ssh: &[OsString], bus: Option<UnixStream>) -> i
         .spawn()
 }
 
-/// 不经 ssh 时，远端每转发来一条总线连接，就启动一个托盘进程。
+/// Without ssh, starts a tray process for every bus connection the remote side forwards.
 ///
-/// 远端的服务端只向总线请求认证，总线的回答和之后的消息都原样转发。
-/// 必须由远端先发数据：隧道收到第一段数据才会建立连接。
+/// The remote server only requests authentication from the bus; the bus's answer and everything
+/// after it is passed on unchanged. The remote side has to send first: the tunnel only opens a
+/// connection when its first data arrives.
 pub fn accept_buses(listener: UnixListener, session_dir: &Path) {
     for stream in listener.incoming() {
         match stream.and_then(|stream| spawn(session_dir, &[], Some(stream))) {
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-            Err(err) => tracing::error!("启动托盘进程失败: {err}"),
+            Err(err) => tracing::error!("failed to start the tray process: {err}"),
         }
     }
 }
 
-/// 托盘进程的入口。
+/// Entry point of the tray process.
 pub fn run(args: Vec<OsString>) -> Result<Infallible, AnyError> {
-    let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
-    let [session_dir, ssh @ ..] = &args[..] else { return Err("缺少会话目录".into()) };
+    let mtm = MainThreadMarker::new().expect("main runs on the main thread");
+    let [session_dir, ssh @ ..] = &args[..] else { return Err("missing session directory".into()) };
     std::thread::spawn(display::exit_with_parent);
 
     let (events, inbox) = mpsc::channel();
@@ -191,8 +198,8 @@ pub fn run(args: Vec<OsString>) -> Result<Infallible, AnyError> {
     let tray = match Tray::connect(Path::new(session_dir), ssh, &events, shown) {
         Ok(tray) => tray,
         Err(err) => {
-            // 没有 systemd、没有会话总线或要输密码的主机，不显示托盘就是了。
-            tracing::error!("连不上远端的会话总线，不显示托盘图标: {err}");
+            // Hosts without systemd or a session bus, or that need a password, simply get no tray.
+            tracing::error!("cannot reach the remote session bus, so no tray icons are shown: {err}");
             std::process::exit(0);
         }
     };
@@ -200,22 +207,25 @@ pub fn run(args: Vec<OsString>) -> Result<Infallible, AnyError> {
         tray.run(&inbox);
         std::process::exit(0);
     });
-    // 有图标要显示了才启动 AppKit。
+    // Start AppKit only when there is an icon to show.
     let _ = first_item.recv();
     ui::run(mtm, events, session_dir.into())
 }
 
-/// 多路复用时由后台进程负责托盘，另外一直显示一个 maypipe 自己的图标。
+/// With multiplexing the background process is responsible for the tray, and also always shows an
+/// icon of maypipe's own.
 pub fn run_shared(session_dir: PathBuf, address: &str, ssh: &[OsString]) -> Result<Infallible, AnyError> {
-    let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
+    let mtm = MainThreadMarker::new().expect("main runs on the main thread");
     let (events, inbox) = mpsc::channel();
     let (dir, ssh, sender) = (session_dir.clone(), ssh.to_vec(), events.clone());
     std::thread::spawn(move || {
         match Tray::connect(&dir, &ssh, &sender, mpsc::channel().0) {
             Ok(tray) => tray.run(&inbox),
-            Err(err) => tracing::debug!("连不上远端的会话总线，不显示程序的托盘图标: {err}"),
+            Err(err) => {
+                tracing::debug!("cannot reach the remote session bus, so no program icons are shown: {err}")
+            }
         }
-        // 没有托盘也能共用连接。
+        // The connection can be shared without a tray too.
         shared::wait_until_disconnected();
         std::process::exit(0);
     });
@@ -225,7 +235,7 @@ pub fn run_shared(session_dir: PathBuf, address: &str, ssh: &[OsString]) -> Resu
 
 fn start_bus(ssh: &[OsString], events: Sender<Event>) -> Result<Client, AnyError> {
     let stream = if ssh.is_empty() {
-        // 由远端的服务端请求认证，见 `accept_buses`。
+        // The remote server requests authentication, see `accept_buses`.
         UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?)
     } else {
         let stream = start_ssh(ssh, "systemd-stdio-bridge --user")?;
@@ -250,7 +260,7 @@ fn start_script(ssh: &[OsString], events: Sender<Event>) -> io::Result<UnixStrea
     let stream = start_ssh(ssh, &script)?;
     let lines = BufReader::new(stream.try_clone()?).lines().map_while(Result::ok);
     std::thread::spawn(move || {
-        // 远端的 shell 启动文件可能先打印别的内容。
+        // The remote shell's startup files may print something first.
         for line in lines.skip_while(|line| line != READY).skip(1) {
             let _ = events.send(Event::Answer(line));
         }
@@ -259,7 +269,7 @@ fn start_script(ssh: &[OsString], events: Sender<Event>) -> io::Result<UnixStrea
     Ok(stream)
 }
 
-/// 在远端运行命令，返回接着它的输入和输出的 socket。
+/// Runs a command on the remote side and returns a socket connected to its input and output.
 fn start_ssh(ssh: &[OsString], command: &str) -> io::Result<UnixStream> {
     let (ours, theirs) = UnixStream::pair()?;
     let mut child = app_info::ssh_command(ssh)
@@ -302,14 +312,15 @@ impl Tray {
         }
     }
 
-    /// 处理各种事件，直到连接断开。
+    /// Handles events until the connection closes.
     fn run(mut self, inbox: &Receiver<Event>) {
         if let Err(err) = self.watch() {
-            tracing::debug!("当不了托盘管理者: {err}");
+            tracing::debug!("cannot become the tray manager: {err}");
             return;
         }
         for event in inbox {
-            // 一条消息处理不了，不影响其他图标；连接断了会另外收到通知。
+            // A message that cannot be handled does not affect other icons; a lost connection is
+            // reported separately.
             let result = match event {
                 Event::Bus(message) => self.receive(message),
                 Event::Answer(line) => self.answered(line),
@@ -318,7 +329,7 @@ impl Tray {
                 Event::Disconnected => break,
             };
             if let Err(err) = result {
-                tracing::debug!("托盘消息处理失败: {err}");
+                tracing::debug!("failed to handle a tray message: {err}");
             }
         }
         self.items.keys().for_each(|key| ui::remove(key.clone()));
@@ -349,7 +360,7 @@ impl Tray {
 
     fn ask(&mut self, line: &str, request: Request) -> Result<(), AnyError> {
         let Some(script) = &mut self.script else {
-            // 总线上都是自己的程序，图标文件则无从去找。
+            // Everything on the bus is ours, but there is no way to look up icon files.
             let answer = match request {
                 Request::Session(_) => self.session.clone(),
                 Request::Icon(_) => String::new(),
@@ -363,7 +374,8 @@ impl Tray {
 
     fn receive(&mut self, message: Message) -> Result<(), AnyError> {
         if self.name.is_empty() {
-            self.name.clone_from(&message.destination); // 总线的第一条回答就是发给自己的
+            // the bus's first answer is the one addressed to us
+            self.name.clone_from(&message.destination);
         }
         match message.kind {
             dbus::METHOD_CALL => self.serve(message),
@@ -376,9 +388,9 @@ impl Tray {
         }
     }
 
-    // ---- 当管理者 ----
+    // ---- Being the manager ----
 
-    /// 程序来登记图标，或询问托盘的情况。
+    /// A program registers an icon or asks about the tray.
     fn serve(&mut self, call: Message) -> Result<(), AnyError> {
         match call.member.as_str() {
             "RegisterStatusNotifierItem" => {
@@ -404,7 +416,8 @@ impl Tray {
         }
     }
 
-    /// `has_tray`：登记之后有没有地方显示。程序据此决定关窗口时是退出还是藏进托盘。
+    /// `has_tray`: whether a registered icon will be shown anywhere. Programs use this to decide
+    /// whether closing the window quits or hides in the tray.
     fn describe(&self, call: &Message, has_tray: bool) -> Result<(), AnyError> {
         let mut properties = HashMap::from([
             ("IsStatusNotifierHostRegistered", Value::from(has_tray)),
@@ -425,7 +438,7 @@ impl Tray {
         self.bus.signal(None, &ObjectPath::try_from(WATCHER.path)?, WATCHER.interface, member, &(key,))
     }
 
-    // ---- 收到信号和回答 ----
+    // ---- Signals and answers ----
 
     fn signalled(&mut self, signal: &Message) -> Result<(), AnyError> {
         match signal.member.as_str() {
@@ -471,7 +484,7 @@ impl Tray {
         Ok(())
     }
 
-    /// 别人是管理者，从它那里读取图标。
+    /// Someone else is the manager; read the icons from it.
     fn follow_watcher(&mut self) -> Result<(), AnyError> {
         self.bus.call(&WATCHER, "RegisterStatusNotifierHost", &(&self.name,))?;
         let properties = Target { interface: PROPERTIES, ..WATCHER };
@@ -513,7 +526,7 @@ impl Tray {
                 Ok(())
             }
             Call::Properties(key) => self.loaded(key, reply.body::<(Properties,)>()?.0),
-            // 有的程序只有菜单，没有「打开窗口」。
+            // Some programs only have a menu and nothing to open a window with.
             Call::Activate(key) if failed => self.open_menu(key),
             Call::Activate(key) => {
                 let names = self.items.get(&key).map(|item| item.names.clone()).unwrap_or_default();
@@ -555,7 +568,7 @@ impl Tray {
         }
     }
 
-    // ---- 图标 ----
+    // ---- Icons ----
 
     fn add_item(&mut self, key: Key) -> Result<(), AnyError> {
         if !self.registered.contains(&key) {
@@ -603,7 +616,7 @@ impl Tray {
         let mut names = kinds.iter().map(|kind| text(&properties, &format!("{kind}IconName")));
         let name = names.find(|name| !name.is_empty()).unwrap_or_default();
         let dir = text(&properties, "IconThemePath");
-        // 每次提问占一行，名称和目录以空格隔开。
+        // Each question is one line, with the name and directory separated by a space.
         let valid = !name.contains(char::is_whitespace) && !dir.contains(char::is_control);
         let line = if valid { format!("icon {name} {dir}\n") } else { "icon  \n".into() };
         self.ask(&line, Request::Icon(key))
@@ -631,7 +644,7 @@ impl Tray {
         }
     }
 
-    /// 总线上的 `name` 不在了，它登记的图标也去掉。
+    /// `name` left the bus, so remove the icons it registered.
     fn remove_items(&mut self, name: &str) -> Result<(), AnyError> {
         let gone = |key: &Key, item: Option<&Item>| {
             service_of(key) == name || item.is_some_and(|item| item.owner == name)
@@ -652,7 +665,7 @@ impl Tray {
         Ok(())
     }
 
-    // ---- 点击和菜单 ----
+    // ---- Clicks and menus ----
 
     fn click(&mut self, key: Key, wants_menu: bool) -> Result<(), AnyError> {
         let Some(item) = self.items.get(&key) else { return Ok(()) };
@@ -665,12 +678,12 @@ impl Tray {
 
     fn open_menu(&mut self, key: Key) -> Result<(), AnyError> {
         let Some(menu) = self.menu_of(&key) else {
-            // 菜单由程序自己画。
+            // The program draws the menu itself.
             let target = Target { service: service_of(&key), path: path_of(&key), interface: ITEM };
             self.bus.call(&target, "ContextMenu", &(0i32, 0i32))?;
             return Ok(());
         };
-        // 先让程序更新菜单的内容。
+        // Let the program update the menu's content first.
         let target = Target { service: service_of(&key), path: &menu, interface: MENU };
         self.call(&target, "AboutToShow", &(0i32,), Call::PrepareMenu(key.clone()))
     }
@@ -687,7 +700,7 @@ impl Tray {
     }
 }
 
-/// 程序登记时给的可能是总线名称、对象路径，或者两者连着。
+/// Programs may register with a bus name, an object path, or both joined together.
 fn item_key(name: &str, sender: &str) -> Key {
     if name.starts_with('/') {
         format!("{sender}{name}")
@@ -716,7 +729,7 @@ fn text(properties: &Properties, name: &str) -> String {
 
 fn tooltip(properties: &Properties) -> String {
     match properties.get("ToolTip").map(|value| &**value) {
-        // 图标名称、图标、标题、正文
+        // Icon name, icon, title, text
         Some(Value::Structure(parts)) => match parts.fields() {
             [_, _, Value::Str(title), _] => title.to_string(),
             _ => String::new(),
@@ -732,7 +745,8 @@ fn flag(properties: &Properties, name: &str, default: bool) -> bool {
     }
 }
 
-/// 程序会给出几种大小，取刚好够用的：菜单栏图标高 18 个点，Retina 屏上是 36 像素。
+/// Programs offer several sizes. Take the smallest that is large enough: menu bar icons are 18
+/// points high, or 36 pixels on Retina.
 fn pixels(properties: &Properties, name: &str) -> Option<Icon> {
     const WANTED: i32 = 36;
     let sizes: Vec<(i32, i32, Vec<u8>)> = properties.get(name)?.try_clone().ok()?.try_into().ok()?;
@@ -743,12 +757,12 @@ fn pixels(properties: &Properties, name: &str) -> Option<Icon> {
     });
     let (width, height, mut pixels) =
         usable.min_by_key(|(width, _, _)| if *width >= WANTED { *width } else { i32::MAX - width })?;
-    // 网络字节序的 ARGB 转成 RGBA
+    // Network byte order ARGB to RGBA
     pixels.chunks_exact_mut(4).for_each(|pixel| pixel.rotate_left(1));
     Some(Icon::Pixels(width as usize, height as usize, pixels))
 }
 
-/// 隐藏的菜单项返回 `None`。
+/// Returns `None` for hidden menu items.
 fn menu_entry(node: &Value) -> Option<MenuEntry> {
     let Value::Structure(node) = node else { return None };
     let [Value::I32(id), Value::Dict(properties), Value::Array(children)] = node.fields() else {
@@ -772,7 +786,8 @@ fn menu_entry(node: &Value) -> Option<MenuEntry> {
     })
 }
 
-/// `_` 标出快捷字母，Mac 不用；两个连写才是下划线本身。中文菜单把字母写在末尾的括号里，整个去掉。
+/// `_` marks the shortcut letter, which the Mac does not use; two in a row stand for an underscore.
+/// Chinese menus put the letter in parentheses at the end, which are removed entirely.
 fn without_mnemonic(label: &str) -> String {
     let label = match label.rsplit_once("(_") {
         Some((name, letter)) if letter.ends_with(')') && letter.chars().count() == 2 => name.trim_end(),
@@ -811,7 +826,7 @@ mod tests {
             pixels(&properties(vec![("IconPixmap", sizes.into())]), "IconPixmap")
         };
         for (sizes, wanted) in [(&[16, 64, 48, 22][..], 48), (&[16, 22], 22)] {
-            let Some(Icon::Pixels(width, height, rgba)) = icon(sizes) else { panic!("没有图标") };
+            let Some(Icon::Pixels(width, height, rgba)) = icon(sizes) else { panic!("no icon") };
             assert_eq!((width, height, &rgba[..4]), (wanted, wanted, &[2, 3, 4, 1][..]));
         }
         assert_eq!(icon(&[]), None);
@@ -866,7 +881,7 @@ mod tests {
             tray.loaded(key.clone(), properties(values)).unwrap();
             if status == "Active" {
                 assert_eq!(asked.next().unwrap().unwrap(), "icon firefox ");
-                // 图标还没取回来时又有变化：先等着，取完再取一遍。
+                // Something changed before the icon arrived: wait, then fetch once more.
                 let calls = tray.calls.len();
                 tray.load(key.clone()).unwrap();
                 assert_eq!(tray.calls.len(), calls);
@@ -886,7 +901,7 @@ mod tests {
         tray.ask("session 7\n", Request::Session(Question::ShowItem(key.clone()))).unwrap();
         assert!(matches!(tray.calls.values().next(), Some(Call::Properties(_))));
 
-        // 只给图标名称的程序也能显示完，不会一直等着。
+        // Programs that only give an icon name are shown properly too, without waiting forever.
         tray.loaded(key.clone(), properties(vec![("IconName", "firefox".into())])).unwrap();
         assert!(!tray.items[&key].loading && tray.requests.is_empty());
     }
