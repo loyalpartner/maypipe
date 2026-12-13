@@ -1,6 +1,10 @@
 # maypipe
 
+中文 | [English](README.en.md)
+
 像在 Linux 上用 waypipe 一样，把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口。没有常驻程序和主界面，一条命令启动，退出即清理。
+
+![演示：远程 Linux 上的程序显示成 Mac 窗口](docs/demo-zh.webp)
 
 ## 安装
 
