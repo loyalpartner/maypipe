@@ -1,11 +1,13 @@
-//! 冒充远端的 IBus 输入法，让 X11 程序也能用 Mac 输入法。
+//! Poses as the remote IBus input method so that X11 programs can use the Mac's input method.
 //!
-//! X11 程序没有 Wayland 的输入法协议，较老的 Qt 在 Wayland 下也可能不用它。
-//! 但 GTK、Qt 都带 IBus 客户端，且能用环境变量指定地址。
-//! 主进程在本地监听，ssh 把远端的 socket 转发过来（见 `args.rs`），程序就把这里当成 ibus-daemon。
+//! X11 programs lack Wayland's input method protocol, and older versions of Qt may not use it on
+//! Wayland either. But GTK and Qt both include an IBus client whose address can be set with an
+//! environment variable. The main process listens locally and ssh forwards the remote socket to it
+//! (see `args.rs`), so programs take it for ibus-daemon.
 //!
-//! 一条 IBus 连接属于哪个显示进程无从得知，所以把输入框的状态告诉所有显示进程，
-//! 有键盘焦点的那个把输入法的结果发回来。
+//! There is no way to tell which display process an IBus connection belongs to, so all of them are
+//! told about the text field, and the one with keyboard focus sends back the input method's
+//! results.
 
 use std::{
     collections::HashMap,
@@ -23,10 +25,11 @@ use crate::{
     input::text_input::Composition,
 };
 
-/// 程序正在接收文字的输入框。
+/// The text field receiving text in a program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Input {
-    /// 光标的位置（像素），从窗口左上角算起：x、y、宽、高。程序还没说时为空。
+    /// The cursor's position in pixels from the window's top-left corner: x, y, width, height.
+    /// Empty until the program reports it.
     pub cursor: Option<(i32, i32, i32, i32)>,
 }
 
@@ -34,13 +37,13 @@ const SERVICE: &str = "org.freedesktop.IBus";
 const INPUT_CONTEXT: &str = "org.freedesktop.IBus.InputContext";
 const CONTEXT_PATH: &str = "/org/freedesktop/IBus/InputContext_";
 
-/// 主进程里的 IBus 服务。
+/// The IBus service in the main process.
 #[derive(Clone, Default)]
 pub struct Server(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
-    /// 到各显示进程的连接
+    /// Connections to the display processes
     displays: Vec<UnixStream>,
     last_context: u32,
     contexts: HashMap<u32, InputContext>,
@@ -51,12 +54,13 @@ struct InputContext {
     client: Arc<Client>,
     input: Input,
     password: bool,
-    /// 程序要求用带模式的拼写信号；只认其中一种，发错就不显示。
+    /// The program wants the composition signal that includes a mode. It only recognizes one of the
+    /// two, and shows nothing for the other.
     preedit_mode: bool,
 }
 
 impl State {
-    /// 正在接收文字的输入框。密码框不经过输入法。
+    /// The text field receiving text. Password fields bypass the input method.
     fn active(&self) -> Option<(u32, &InputContext)> {
         let id = self.focused?;
         self.contexts.get(&id).filter(|c| !c.password).map(|c| (id, c))
@@ -74,7 +78,7 @@ impl State {
         self.last_context
     }
 
-    /// 修改输入框，状态变了才通知显示进程。
+    /// Changes a text field, and notifies display processes only if its state changed.
     fn update(&mut self, change: impl FnOnce(&mut Self)) {
         let before = self.input();
         change(self);
@@ -86,7 +90,7 @@ impl State {
 }
 
 impl Server {
-    /// 在 `path` 上等程序来连。
+    /// Waits for programs to connect at `path`.
     pub fn start(path: &Path) -> io::Result<Self> {
         let server = Self::default();
         let listener = UnixListener::bind(path)?;
@@ -96,7 +100,7 @@ impl Server {
                 let this = this.clone();
                 std::thread::spawn(move || {
                     if let Err(err) = this.serve(stream) {
-                        tracing::warn!("IBus 连接出错: {err}");
+                        tracing::warn!("IBus connection error: {err}");
                     }
                 });
             }
@@ -104,7 +108,8 @@ impl Server {
         Ok(server)
     }
 
-    /// 返回给一个显示进程用的连接：它从中读到 [`Input`]，写回 [`Composition`]。
+    /// Returns a connection for one display process, which reads [`Input`] from it and writes back
+    /// [`Composition`].
     pub fn connect_display(&self) -> io::Result<UnixStream> {
         let (mut ours, theirs) = UnixStream::pair()?;
         let reader = ours.try_clone()?;
@@ -126,7 +131,8 @@ impl Server {
         let state = self.state();
         let Some((id, context)) = state.active() else { return };
         if let Err(err) = context.compose(id, composition) {
-            tracing::debug!("发送文字失败: {err}"); // 程序刚退出，连接线程会清理
+            // the program just exited; its connection thread cleans up
+            tracing::debug!("failed to send text: {err}");
         }
     }
 
@@ -165,7 +171,7 @@ impl Server {
     }
 
     fn handle_context(&self, client: &Arc<Client>, call: &Message, id: u32) -> Result<(), AnyError> {
-        // 只能操作自己建的输入框。
+        // Programs may only act on text fields they created.
         if !self.state().contexts.get(&id).is_some_and(|c| Arc::ptr_eq(&c.client, client)) {
             return client.reply_unknown(call);
         }
@@ -177,13 +183,14 @@ impl Server {
             });
         };
         match call.member.as_str() {
-            // 该由输入法处理的按键，在 Mac 这边就已经拦下了。
+            // Keys meant for the input method were already intercepted on the Mac.
             "ProcessKeyEvent" => return client.reply(call, &false),
             "GetAll" => return client.reply(call, &HashMap::<&str, Value>::new()),
             "FocusIn" => self.state().update(|s| s.focused = Some(id)),
             "FocusOut" => self.state().update(|s| s.focused = s.focused.filter(|&f| f != id)),
             "Destroy" => self.state().update(|s| drop(s.contexts.remove(&id))),
-            // 前者相对 X11 屏幕；后者相对窗口，较老的 Qt 在 Wayland 下也用 IBus 时走这个。
+            // The former is relative to the X11 screen, the latter to the window; older versions of
+            // Qt use the latter with IBus on Wayland.
             "SetCursorLocation" | "SetCursorLocationRelative" => {
                 let cursor = call.body()?;
                 update(&|c| c.input.cursor = Some(cursor));
@@ -196,7 +203,7 @@ impl Server {
                         update(&|c| c.preedit_mode = on);
                     }
                     ("ContentType", Value::Structure(s)) => {
-                        // IBUS_INPUT_PURPOSE_PASSWORD 和 PIN
+                        // IBUS_INPUT_PURPOSE_PASSWORD and PIN
                         let password = matches!(s.fields(), [Value::U32(8 | 9), _]);
                         update(&|c| c.password = password);
                     }
@@ -216,7 +223,7 @@ impl InputContext {
         let Composition { commit, preedit, cursor } = composition;
         let path = context_path(id)?;
         if !commit.is_empty() {
-            // 先清掉拼写内容，否则有的程序会把两者都留下。
+            // Clear the composed text first, or some programs keep both.
             self.send_preedit(&path, "", 0)?;
             let body = (ibus_text(commit, false),);
             self.client.signal(Some(SERVICE), &path, INPUT_CONTEXT, "CommitText", &body)?;
@@ -227,12 +234,12 @@ impl InputContext {
         Ok(())
     }
 
-    /// `cursor` 是字节位置，IBus 要的是第几个字符。
+    /// `cursor` is a byte position, while IBus wants a character index.
     fn send_preedit(&self, path: &ObjectPath, text: &str, cursor: usize) -> Result<(), AnyError> {
         let cursor = text.get(..cursor).map_or(0, |before| before.chars().count() as u32);
         let (text, visible) = (ibus_text(text, true), !text.is_empty());
         if self.preedit_mode {
-            // 0：失去焦点时丢弃没拼完的内容，Mac 这边也是丢弃。
+            // 0: drop unfinished text on losing focus, as the Mac side does too.
             let body = (text, cursor, visible, 0u32);
             self.client.signal(Some(SERVICE), path, INPUT_CONTEXT, "UpdatePreeditTextWithMode", &body)
         } else {
@@ -246,7 +253,7 @@ fn context_path(id: u32) -> Result<ObjectPath<'static>, zvariant::Error> {
     ObjectPath::try_from(format!("{CONTEXT_PATH}{id}"))
 }
 
-/// IBus 把文字包成 `(类型名, 附件, 文字, 样式表)`。
+/// IBus wraps text as `(type name, attachments, text, attributes)`.
 fn ibus_text(text: &str, underline: bool) -> Value<'static> {
     const TYPE_UNDERLINE: u32 = 1;
     const UNDERLINE_SINGLE: u32 = 1;
@@ -261,7 +268,7 @@ fn ibus_text(text: &str, underline: bool) -> Value<'static> {
     Value::new(("IBusText".to_owned(), no_attachments(), text.to_owned(), styles))
 }
 
-// ---- 主进程和显示进程之间，每行一个 JSON ----
+// ---- Between the main process and display processes, one JSON object per line ----
 
 pub fn send_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(value)?;
@@ -269,13 +276,13 @@ pub fn send_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<
     stream.write_all(&line)
 }
 
-/// 在后台线程逐行读取，直到对方退出。
+/// Reads lines on a background thread until the other side exits.
 pub fn read_lines<T: DeserializeOwned>(stream: UnixStream, handle: impl Fn(T) + Send + 'static) {
     std::thread::spawn(move || {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
             match serde_json::from_str(&line) {
                 Ok(value) => handle(value),
-                Err(err) => tracing::warn!("内部消息无法识别: {err}"),
+                Err(err) => tracing::warn!("unrecognized internal message: {err}"),
             }
         }
     });
@@ -290,7 +297,7 @@ mod tests {
     use super::*;
     use crate::dbus::{encode_call, ERROR, SIGNAL};
 
-    /// 用真实的客户端消息格式走一遍：登录、建输入框、输入文字。
+    /// Walk through real client messages: log in, create a text field, enter text.
     struct Program {
         stream: UnixStream,
         serial: u32,
@@ -362,10 +369,10 @@ mod tests {
         send_line(display.get_mut(), &commit).unwrap();
         assert!(!program.read().body::<(OwnedValue, u32, bool)>().unwrap().2);
         let text = program.read().body::<(OwnedValue,)>().unwrap().0;
-        let Value::Structure(text) = &*text else { panic!("不是 IBusText") };
+        let Value::Structure(text) = &*text else { panic!("not an IBusText") };
         assert_eq!(text.fields()[2], Value::from("你好"));
 
-        drop(program); // 程序退出后不再接收文字
+        drop(program); // receives no more text after the program exits
         assert_eq!(input(&mut display), None);
     }
 
@@ -376,7 +383,7 @@ mod tests {
         input(&mut display);
         let mut program = Program::connect(&server);
         let path = "/org/freedesktop/IBus/InputContext_1";
-        assert_eq!(program.call(path, "FocusIn", &()).kind, ERROR); // 还没建
+        assert_eq!(program.call(path, "FocusIn", &()).kind, ERROR); // not created yet
         program.call("/org/freedesktop/IBus", "CreateInputContext", &"test");
         program.call(path, "FocusIn", &());
         assert!(input(&mut display).is_some());

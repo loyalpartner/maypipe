@@ -1,4 +1,4 @@
-//! 连接远端，在远端启动程序和查询信息。
+//! Connecting to the remote side, starting programs there and asking it for information.
 
 pub mod app_info;
 pub mod files;

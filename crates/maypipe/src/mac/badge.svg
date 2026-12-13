@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
-  <!-- 长成小写 m 的小怪兽：两个拱是头顶，三条腿 -->
+  <!-- A little monster shaped like a lowercase m: the two arches are its head, on three legs -->
   <defs>
     <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#FF9A8B"/>

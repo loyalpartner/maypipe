@@ -1,21 +1,23 @@
-//! 把 Linux 程序的图标调整成 Mac 图标的大小，并加上 maypipe 角标，和本地程序区分开。
+//! Adjusts Linux program icons to the size of Mac icons and adds a maypipe badge to tell them from
+//! local programs.
 //!
-//! Mac 图标四周按规范留白，Linux 图标有的顶满、有的自带留白，直接用会大小不一。
+//! Mac icons have standard margins, while some Linux icons fill the whole area and others bring
+//! their own margins, so using them directly gives uneven sizes.
 
 use objc2::{rc::Retained, AnyThread};
 use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage};
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize};
 
 const CANVAS: usize = 512;
-/// Apple 图标网格：1024 的画布里图案占 824。
+/// Apple's icon grid: the artwork takes up 824 of a 1024 canvas.
 const CONTENT: f64 = CANVAS as f64 * 824.0 / 1024.0;
 
-/// 长成「m」的小怪兽。
+/// A little monster shaped like an "m".
 const BADGE: &[u8] = include_bytes!("badge.svg");
-/// 角标放右下角；右上角留给系统的未读数。
+/// The badge goes in the bottom-right corner; the top-right is left for the system's unread count.
 const BADGE_SIZE: f64 = CANVAS as f64 * 0.44;
 
-/// 程序图标加角标。图标无法解析时返回 `None`。
+/// The program's icon with the badge. Returns `None` if the icon cannot be parsed.
 pub fn with_badge(data: &[u8]) -> Option<Retained<NSImage>> {
     let badge = decode(BADGE)?;
     let corner = NSPoint::new(CANVAS as f64 - BADGE_SIZE, 0.0);
@@ -24,7 +26,7 @@ pub fn with_badge(data: &[u8]) -> Option<Retained<NSImage>> {
     Some(to_image(&icon))
 }
 
-/// 程序没有图标时，小怪兽自己当图标。
+/// If the program has no icon, the little monster is the icon.
 pub fn mascot() -> Option<Retained<NSImage>> {
     fit(BADGE)
 }
@@ -43,7 +45,7 @@ fn to_image(bitmap: &NSBitmapImageRep) -> Retained<NSImage> {
     image
 }
 
-/// 解析图标文件（PNG、SVG），图案缩放到标准大小并居中。
+/// Parses an icon file (PNG or SVG), scales the artwork to the standard size and centers it.
 fn fit(data: &[u8]) -> Option<Retained<NSImage>> {
     let source = decode(data)?;
     let canvas = CANVAS as f64;
@@ -59,7 +61,7 @@ fn fit(data: &[u8]) -> Option<Retained<NSImage>> {
     let (left, top, right, bottom) = opaque_bounds(pixels, CANVAS)?;
 
     let scale = CONTENT / (right - left).max(bottom - top) as f64;
-    // 位图第一行在顶部，绘图坐标的原点在左下角。
+    // The bitmap's first row is at the top, while the drawing origin is at the bottom left.
     let center_x = (left + right) as f64 / 2.0;
     let center_y = canvas - (top + bottom) as f64 / 2.0;
     let origin = NSPoint::new(canvas / 2.0 - center_x * scale, canvas / 2.0 - center_y * scale);
@@ -68,7 +70,7 @@ fn fit(data: &[u8]) -> Option<Retained<NSImage>> {
     Some(to_image(&fitted))
 }
 
-/// 把几张图依次画到一张 RGBA 画布的指定位置。
+/// Draws several images in turn at given positions on one RGBA canvas.
 fn draw(layers: &[(&NSImage, NSRect)]) -> Option<Retained<NSBitmapImageRep>> {
     let side = CANVAS as isize;
     let canvas = unsafe {
@@ -86,7 +88,8 @@ fn draw(layers: &[(&NSImage, NSRect)]) -> Option<Retained<NSBitmapImageRep>> {
     Some(canvas)
 }
 
-/// 图案的范围 `(左, 上, 右, 下)`，右下不含。半透明的阴影不算图案；全透明时没有范围。
+/// The artwork's bounds `(left, top, right, bottom)`, excluding the right and bottom edges.
+/// Translucent shadows do not count; a fully transparent image has no bounds.
 fn opaque_bounds(rgba: &[u8], width: usize) -> Option<(usize, usize, usize, usize)> {
     let mut bounds: Option<(usize, usize, usize, usize)> = None;
     for (i, pixel) in rgba.chunks_exact(4).enumerate() {
@@ -117,7 +120,8 @@ mod tests {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect x="{x}" y="{y}" width="{w}" height="{h}"/></svg>"#
             )
         };
-        // 顶满、偏在左上角、横长：都应居中，长边 412。
+        // Filling the canvas, off in the top-left corner, or wide: all should end up centered with a
+        // long side of 412.
         for (svg, (w, h)) in [
             (svg(0, 0, 64, 64), (412, 412)),
             (svg(4, 4, 16, 16), (412, 412)),

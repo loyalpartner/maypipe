@@ -1,4 +1,5 @@
-// Wayland 服务端：surface、窗口、弹出菜单和输入设备。所有程序的窗口都在一块画布上。
+// The Wayland server: surfaces, windows, popups and input devices. All programs' windows share one
+// canvas.
 import type { Layer, Rect, Renderer } from "./renderer.ts";
 import { Painting } from "./painting.ts";
 import { Client, type Handlers, type Resource } from "./wayland.ts";
@@ -16,25 +17,26 @@ const GLOBALS = [
   ["zwp_text_input_manager_v3", 1],
 ] as const;
 const ARGB8888 = 0, XRGB8888 = 1;
-// 显卡画面的格式。远端的 waypipe 会换成它自己的显卡支持的排列方式，这里只需写明颜色格式。
+// Formats for GPU buffers. The remote waypipe picks a layout its own GPU supports, so only the
+// color format matters here.
 const DMABUF_FORMATS = ["AR24", "XR24"].map((name) => new DataView(new TextEncoder().encode(name).buffer).getUint32(0, true));
 const DMABUF_DEVICE = new Uint8Array(new BigUint64Array([0xe280n]).buffer);
 const POINTER = 1, KEYBOARD = 2;
-// 给转发程序的消息，见 src/screen.rs 的 `Control`
+// Messages for the forwarder, see `Control` in src/screen.rs
 const SHOWN = 1, REFRESH = 3, BUFFER = 4;
 const MAX_VIDEO_FAILURES = 3;
 export const PLAYS_VIDEO = 2;
-/** 窗口至少留这么多在画布里，不然就拖不回来了。 */
+/** Keep at least this much of a window inside the canvas, or it could not be dragged back. */
 const VISIBLE = 48;
 const MAXIMIZED = 1, FULLSCREEN = 2, RESIZING = 3, ACTIVATED = 4;
-// 锚点和缩放边缘都用编号表示方向
+// Anchors and resize edges both encode directions as numbers
 const TOP = new Set([1, 5, 7]), BOTTOM = new Set([2, 6, 8]), LEFT = new Set([3, 5, 6]), RIGHT = new Set([4, 7, 8]);
 
 type Size = [width: number, height: number];
-/** 可以点击的范围，依次加上或去掉一块。 */
+/** The clickable area: rectangles added or removed in order. */
 type Region = [add: boolean, ...Rect][];
 
-/** 下次提交时才生效的内容；`undefined` 表示没有变化。 */
+/** State that takes effect on the next commit; `undefined` means unchanged. */
 interface Pending {
   buffer?: Resource<"wl_buffer"> | null;
   frames: Resource<"wl_callback">[];
@@ -48,7 +50,7 @@ interface SurfaceState {
   input?: Region | null;
   painting: Painting;
   window?: AppWindow;
-  // 子 surface，从下到上；位置相对父 surface
+  // Subsurfaces from bottom to top, positioned relative to the parent surface
   parent?: Surface | null;
   below: Surface[];
   above: Surface[];
@@ -57,18 +59,18 @@ interface SurfaceState {
 }
 export type Surface = Resource<"wl_surface">;
 
-/** 程序的窗口或弹出菜单。 */
+/** A program's window or popup. */
 export interface AppWindow {
   surface: Surface;
   xdg: Resource<"xdg_surface">;
   toplevel?: Resource<"xdg_toplevel">;
   popup?: Resource<"xdg_popup">;
-  /** 弹出菜单从哪个窗口打开 */
+  /** The window a popup was opened from */
   parent?: AppWindow;
-  /** 对话框属于哪个窗口 */
+  /** The window a dialog belongs to */
   owner?: AppWindow;
   title?: string;
-  /** 位置和大小都不含阴影，`geometry` 是不含阴影的范围 */
+  /** Position and size exclude the shadow; `geometry` is the area without it */
   x: number;
   y: number;
   size: Size;
@@ -76,12 +78,12 @@ export interface AppWindow {
   mapped: boolean;
   configured: boolean;
   acked: number;
-  /** 最大化或全屏，都不是时为 0 */
+  /** Maximized or fullscreen; 0 if neither */
   fills: number;
   restore: Rect | null;
-  /** 程序确认了这次大小后居中 */
+  /** Center once the program has acknowledged this size */
   centerAfter?: number;
-  /** 正在拖动的边缘，以及不动的右下角 */
+  /** The edges being dragged, and the bottom-right corner that stays put */
   edge: number;
   fixed: Size;
 }
@@ -107,9 +109,9 @@ declare module "./wayland.ts" {
 }
 
 export interface Options {
-  /** 远端是整个桌面，让它铺满网页 */
+  /** The remote side is a whole desktop, so let it fill the page */
   desktop?: boolean;
-  /** 远端不会按屏幕缩放，窗口坐标就用屏幕的真实像素 */
+  /** The remote side does not scale, so window coordinates are real screen pixels */
   unscaled?: boolean;
 }
 
@@ -119,7 +121,7 @@ export class Compositor {
   unscaled: boolean;
   keymap: Uint8Array;
   clients = new Set<Client>();
-  windows: AppWindow[] = []; // 从下到上
+  windows: AppWindow[] = []; // from bottom to top
   popups: AppWindow[] = [];
   active: AppWindow | null = null;
   cursor: { surface: Surface | null; x: number; y: number } | null = null;
@@ -128,10 +130,10 @@ export class Compositor {
   frames: Resource<"wl_callback">[] = [];
   handlers: Handlers;
 
-  /** 光标换了图片；`null` 表示隐藏，`undefined` 表示恢复默认 */
+  /** The cursor image changed; `null` hides it, `undefined` restores the default */
   onCursor: (image?: ImageData | null, scale?: number, x?: number, y?: number) => void = () => {};
   onTitle: (title: string) => void = () => {};
-  /** 收到的新内容已经画到贴图上 */
+  /** New content has been drawn into the textures */
   onPaint = () => {};
   onDraw = () => {};
   onLayout = () => {};
@@ -167,7 +169,7 @@ export class Compositor {
     return ++this.serial;
   }
 
-  /** 一个 CSS 像素对应屏幕上几个像素，画布大小改变时更新。 */
+  /** Screen pixels per CSS pixel, updated when the canvas changes size. */
   private pixelRatio = currentPixelRatio();
 
   get size(): Size {
@@ -175,7 +177,7 @@ export class Compositor {
     return [Math.round(canvas.clientWidth * this.density), Math.round(canvas.clientHeight * this.density)];
   }
 
-  /** 一个 CSS 像素对应几个窗口坐标。 */
+  /** Window coordinates per CSS pixel. */
   get density() {
     return this.unscaled ? this.pixelRatio : 1;
   }
@@ -203,7 +205,7 @@ export class Compositor {
     output.send("done");
   }
 
-  // ---- 绘制 ----
+  // ---- Drawing ----
 
   schedule() {
     if (this.scheduled) return;
@@ -217,7 +219,7 @@ export class Compositor {
     });
   }
 
-  /** 要画的所有 surface，从下到上。 */
+  /** All surfaces to draw, from bottom to top. */
   layers() {
     const layers: (Layer & { surface: Surface })[] = [];
     const visit = (surface: Surface, x: number, y: number) => {
@@ -235,7 +237,10 @@ export class Compositor {
     return layers;
   }
 
-  /** 窗口的位置不含阴影，这里换算成 surface 左上角在画布上的位置。 */
+  /**
+   * A window's position excludes its shadow; convert it to where the surface's top-left corner is
+   * on the canvas.
+   */
   originOf(window: AppWindow): [x: number, y: number] {
     const [left, top] = window.geometry ?? [0, 0];
     if (!window.parent) return [window.x - left, window.y - top];
@@ -245,7 +250,7 @@ export class Compositor {
     return [x + parentLeft + window.x - left, y + parentTop + window.y - top];
   }
 
-  /** 画布上某一点的 surface，以及这点在它上面的坐标。 */
+  /** The surface at a point on the canvas, and that point in its coordinates. */
   surfaceAt(px: number, py: number) {
     return this.layers()
       .reverse()
@@ -262,7 +267,7 @@ export class Compositor {
     if (pending.input !== undefined) surface.input = pending.input;
     if (pending.buffer !== undefined) {
       if (!pending.buffer) surface.painting.clear();
-      pending.buffer?.send("release"); // 内容已经由服务端复制走了
+      pending.buffer?.send("release"); // the server has already copied the content
       if (surface === this.cursor?.surface) this.showCursor();
     }
     this.frames.push(...pending.frames);
@@ -283,7 +288,10 @@ export class Compositor {
     this.schedule();
   }
 
-  /** 画面变了。它不等 Wayland 的提交，只有大小改变时才紧跟着一次提交。 */
+  /**
+   * The picture changed. This does not wait for a Wayland commit; only a size change is followed
+   * directly by one.
+   */
   update(client: Client, update: Update) {
     const surface = client.objects.get(update.surface);
     if (surface?.type !== "wl_surface") return client.control(SHOWN);
@@ -301,15 +309,16 @@ export class Compositor {
         this.schedule();
       },
       videoFailed(error) {
-        console.warn("视频解码失败", error);
-        // 偶尔失败是正常的，如浏览器收回了后台标签页的解码器，重新开始就行。
+        console.warn("video decoding failed", error);
+        // An occasional failure is normal, for example when the browser reclaims a background tab's
+        // decoder. Just start again.
         if (++failures === MAX_VIDEO_FAILURES) client.control(PLAYS_VIDEO, 0);
         client.control(REFRESH);
       },
     });
   }
 
-  /** 显卡重置后贴图全部丢失，请服务端重新发。 */
+  /** A GPU reset loses all textures, so ask the server to send them again. */
   restore() {
     for (const client of this.clients) {
       for (const surface of client.all("wl_surface")) {
@@ -345,7 +354,7 @@ export class Compositor {
     this.onCursor(image, scale * this.density, x / this.density, y / this.density);
   }
 
-  // ---- 窗口 ----
+  // ---- Windows ----
 
   map(window: AppWindow) {
     window.mapped = true;
@@ -356,7 +365,7 @@ export class Compositor {
     this.activate(window);
   }
 
-  /** 对话框放在所属窗口中间，其他窗口放在画布中间并依次错开。 */
+  /** Centers dialogs on their window and other windows on the canvas, each slightly offset. */
   center(window: AppWindow) {
     window.centerAfter = undefined;
     const { owner } = window;
@@ -368,7 +377,7 @@ export class Compositor {
     this.moveTo(window, Math.max(0, Math.round(x)), Math.max(0, Math.round(y)));
   }
 
-  /** 移动窗口，但总留一部分在画布里。 */
+  /** Moves a window, always keeping part of it inside the canvas. */
   moveTo(window: AppWindow, x: number, y: number) {
     const [width, height] = this.size;
     window.x = Math.max(VISIBLE - extentOf(window)[0], Math.min(x, width - VISIBLE));
@@ -385,7 +394,7 @@ export class Compositor {
     if (this.active === window) this.activate(window.owner?.mapped ? window.owner : (this.windows.at(-1) ?? null));
   }
 
-  /** 移到最上面，它的对话框仍在它上面。 */
+  /** Raises a window, keeping its dialogs above it. */
   raise(window: AppWindow) {
     const family = new Set([window]);
     for (const member of family) for (const other of this.windows) if (other.owner === member) family.add(other);
@@ -418,13 +427,13 @@ export class Compositor {
     return this.serial;
   }
 
-  /** 最大化、全屏和还原。 */
+  /** Maximize, fullscreen and restore. */
   fill(window: AppWindow, state: number) {
     const filled = window.fills;
     window.edge = 0;
     window.fills = state;
     window.centerAfter = undefined;
-    if (!window.configured) return; // 首次提交时一起告诉程序
+    if (!window.configured) return; // sent to the program with its first commit
     if (state) {
       if (!filled && window.mapped) window.restore = [window.x, window.y, ...extentOf(window)];
       [window.x, window.y] = [0, 0];
@@ -437,12 +446,16 @@ export class Compositor {
       this.configure(window, ...size);
       this.moveTo(window, x, y);
     } else {
-      // 一打开就占满，没有原来的大小：由程序决定，画出来后再居中
+      // It opened maximized and has no earlier size: let the program choose, then center it once
+      // drawn
       window.centerAfter = this.configure(window, 0, 0);
     }
   }
 
-  /** 拖动边缘缩放。拖的是左边或上边时，等新画面到了再移动，对边才不会跳。 */
+  /**
+   * Resizes by dragging an edge. For the left and top edges, wait for the new picture before
+   * moving, so that the opposite edge does not jump.
+   */
   resizeTo(window: AppWindow, edge: number, width: number, height: number) {
     window.edge = edge;
     this.configure(window, Math.max(width, 80), Math.max(height, 60), RESIZING);
@@ -467,7 +480,7 @@ export class Compositor {
     this.schedule();
   }
 
-  // ---- 协议 ----
+  // ---- Protocols ----
 
   createHandlers(): Handlers {
     const compositor = this;
@@ -510,7 +523,7 @@ export class Compositor {
       wl_surface: {
         destroy: (surface) => compositor.destroySurface(surface),
         attach: (surface, buffer) => (surface.pending.buffer = buffer),
-        damage() {}, // 哪里变了由服务端比较
+        damage() {}, // the server works out what changed
         damage_buffer() {},
         frame: (surface, callback) => surface.pending.frames.push(callback),
         set_opaque_region() {},
@@ -616,7 +629,7 @@ export class Compositor {
     };
   }
 
-  /** 弹出菜单相对父窗口的位置，超出画布就移回来。 */
+  /** The popup's position relative to its parent, moved back if it leaves the canvas. */
   place({ rect, anchor, gravity, offset, size }: Positioner, { parent }: AppWindow): [x: number, y: number] {
     const along = (set1: Set<number>, set2: Set<number>, value: number) => (set1.has(value) ? -1 : set2.has(value) ? 1 : 0);
     const axis = (index: 0 | 1, before: Set<number>, after: Set<number>) => {
@@ -653,7 +666,10 @@ function emptyState(): Pending {
   return { frames: [] };
 }
 
-/** 手机把网页缩小显示，只看 devicePixelRatio 会画出几倍于屏幕的像素，内存不够用。 */
+/**
+ * Phones shrink the page. Going by devicePixelRatio alone would draw several times more pixels than
+ * the screen has and run out of memory.
+ */
 function currentPixelRatio() {
   return devicePixelRatio * Math.min(1, globalThis.visualViewport?.scale ?? 1);
 }
@@ -662,7 +678,7 @@ export function sizeOf({ painting: { texture }, scale }: Surface): Size {
   return texture ? [texture.width / scale, texture.height / scale] : [0, 0];
 }
 
-/** 窗口的宽和高，不含阴影。 */
+/** The window's width and height, without the shadow. */
 export function extentOf({ geometry, surface }: AppWindow): Size {
   return geometry ? [geometry[2], geometry[3]] : sizeOf(surface);
 }
@@ -682,7 +698,10 @@ function detach(surface: Surface) {
   surface.parent = null;
 }
 
-/** 把子 surface 放到 `sibling` 的上面（`after` 为 1）或下面；`sibling` 也可以是父 surface。 */
+/**
+ * Places a subsurface above (`after` is 1) or below `sibling`, which may also be the parent
+ * surface.
+ */
 function restack(surface: Surface, sibling: Surface, after: 0 | 1) {
   const parent = surface.parent!;
   detach(surface);

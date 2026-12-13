@@ -1,10 +1,11 @@
-//! 用一条消息流（WebSocket）转发多条 unix socket 连接。
+//! Forwards several unix socket connections over one message stream (WebSocket).
 //!
-//! 消息首尾相接就是 yamux 的字节流，每条连接是其中一条流，各自控制流量：
-//! 一条没人读只会停下它自己，不会拖住别的连接。
-//! 连接只由 [`Local::Accept`] 一端发起，流的第一个字节是第几个 socket。
+//! The messages joined together form a yamux byte stream, with one yamux stream per connection and
+//! separate flow control: if nobody reads one, only that one stops. Connections are only opened by
+//! the [`Local::Accept`] side, and the first byte of a stream says which socket it is for.
 //!
-//! 消息流断开后可以换一条继续，见 [`Tunnel`]。每条消息 = 8 字节小端的已收到总字节数 + 数据。
+//! If the message stream breaks, another can take over, see [`Tunnel`]. Each message is the total
+//! number of bytes received (8 bytes, little-endian) plus data.
 
 mod journal;
 
@@ -34,27 +35,29 @@ use yamux::{Config, Connection, Mode};
 
 use journal::Journal;
 
-/// 转发方式，发起连接时告诉对端。两端不同就无法转发。
+/// The forwarding method, announced when connecting. Both ends must use the same one.
 pub const PROTOCOL: &str = "yamux-resume";
 
 const CHUNK: usize = 64 * 1024;
-/// 超过这个数 yamux 会断开整条消息流，所以满 `MAX_LINKS` 就先不接新连接。
+/// Beyond this number yamux closes the whole message stream, so stop accepting new connections at
+/// `MAX_LINKS`.
 const MAX_STREAMS: usize = 256;
 const MAX_LINKS: usize = 200;
-/// 所有连接的接收窗口合计。每条流至少要 256 KiB。
+/// Receive windows of all connections combined. Each stream needs at least 256 KiB.
 const RECEIVE_WINDOW: usize = 128 * 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 pub enum Local {
-    /// 这些 socket 上的新连接转给对端。
+    /// New connections on these sockets are passed to the other side.
     Accept(Vec<UnixListener>),
-    /// 对端每来一条新连接，就连一次相同位置的 socket。
+    /// For every new connection from the other side, connects to the socket at the same index.
     Connect(Arc<[PathBuf]>),
 }
 
-/// 一次会话。消息流断开后会话还在，换一条新的就能从断开的地方继续，两端的程序只会觉得卡了一下。
+/// A session. It survives the message stream: a new one continues where the old one broke, and
+/// programs on both ends only notice a pause.
 ///
-/// 丢弃时所有连接都会关闭。
+/// Dropping it closes all connections.
 pub struct Tunnel {
     links: Pin<Box<dyn Future<Output = yamux::Result<()>> + Send>>,
     to_peer: ReadHalf<DuplexStream>,
@@ -74,9 +77,11 @@ impl Tunnel {
         }
     }
 
-    /// 在一条消息流上转发，直到它结束或出错。可以中途放弃，再换一条消息流调用。
+    /// Forwards over a message stream until it ends or fails. May be dropped midway and called
+    /// again with another stream.
     ///
-    /// 由字符串转来的错误表示会话本身坏了，换消息流也没有用。
+    /// An error made from a string means the session itself is broken, and another message stream
+    /// will not help.
     pub async fn run<R, W, E>(&mut self, mut incoming: R, mut outgoing: W) -> Result<(), E>
     where
         R: Stream<Item = Result<Bytes, E>> + Unpin,
@@ -88,7 +93,8 @@ impl Tunnel {
         let journal = || journal.lock().unwrap();
         let (peer_ready, progress) = (Notify::new(), Notify::new());
         let send = async {
-            // 双方先说明各自收到了哪里，再从对方缺的地方发起。
+            // Both sides first say how much they received, then resume from what the other is
+            // missing.
             let hello = journal().message(&[]);
             outgoing.send(hello).await?;
             peer_ready.notified().await;
@@ -116,13 +122,16 @@ impl Tunnel {
                 outgoing.send(message).await?;
             }
         };
-        // 本机来不及收时先排队，否则看不到后面的确认，两端会互相等。对端的留存有上限，所以不会越排越多。
+        // Queue data when this machine cannot keep up, or later acknowledgements would go unseen
+        // and both ends would wait for each other. The data the other side keeps is limited, so the
+        // queue cannot grow forever.
         let (queue, mut queued) = mpsc::unbounded_channel::<Bytes>();
         let receive = async {
             while let Some(message) = incoming.next().await {
                 let message = message?;
                 let data = journal().open(message);
-                let _ = queue.send(data.ok_or_else(|| E::from("两端的会话对不上".into()))?);
+                let _ = queue
+                    .send(data.ok_or_else(|| E::from("the two ends disagree about the session".into()))?);
                 peer_ready.notify_one();
                 progress.notify_one();
             }
@@ -143,7 +152,7 @@ impl Tunnel {
             result = send => result,
             result = receive => result,
             result = deliver => result,
-            result = links => result.map_err(|err| format!("转发出错: {err}").into()),
+            result = links => result.map_err(|err| format!("forwarding failed: {err}").into()),
         }
     }
 }
@@ -153,7 +162,8 @@ async fn forward(bytes: Compat<DuplexStream>, local: Local) -> yamux::Result<()>
         Local::Accept(_) => Mode::Client,
         Local::Connect(_) => Mode::Server,
     };
-    // 断线会让 yamux 误以为网络延迟极大，窗口越调越大，所以要限制总量。
+    // Disconnections make yamux believe the latency is huge and it keeps enlarging its windows, so
+    // the total has to be limited.
     let mut config = Config::default();
     config.set_max_num_streams(MAX_STREAMS).set_max_connection_receive_window(Some(RECEIVE_WINDOW));
     let mut connection = Connection::new(bytes, config, mode);
@@ -187,7 +197,8 @@ async fn connect(stream: yamux::Stream, paths: Arc<[PathBuf]>) -> io::Result<()>
     copy(stream, UnixStream::connect(path).await?).await
 }
 
-/// 两个方向各自转发到结束：一边写不进去时，另一边可能还有最后的数据要送到。
+/// Forward each direction until it ends: when one side can no longer write, the other may still
+/// have final data to deliver.
 async fn copy(stream: Compat<yamux::Stream>, socket: UnixStream) -> io::Result<()> {
     let (from_peer, to_peer) = split(stream);
     let (from_local, to_local) = socket.into_split();
@@ -200,7 +211,7 @@ async fn pump(reader: impl AsyncRead + Unpin, mut writer: impl AsyncWrite + Unpi
     writer.shutdown().await
 }
 
-/// 等任意一个 socket 来新连接，同时返回它是第几个。
+/// Waits for a new connection on any of the sockets and also returns which one it was.
 async fn accept(local: &Local) -> (usize, UnixStream) {
     let Local::Accept(listeners) = local else { return std::future::pending().await };
     loop {
@@ -215,7 +226,7 @@ async fn accept(local: &Local) -> (usize, UnixStream) {
         .await;
         match accepted {
             Ok(accepted) => return accepted,
-            // 多半是文件描述符用完了，等一会儿才会好转。
+            // Most likely out of file descriptors, which takes a while to clear up.
             Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
         }
     }
@@ -243,7 +254,8 @@ mod tests {
         }
     }
 
-    /// 一端接受连接、另一端连到回显服务，返回可供连接的 socket 路径。
+    /// One end accepts connections and the other connects to an echo server. Returns the path of
+    /// the socket to connect to.
     async fn echo_through_tunnel(dir: &std::path::Path) -> PathBuf {
         let (target, front) = (dir.join("echo"), dir.join("front"));
         tokio::spawn(echo(UnixListener::bind(&target).unwrap()));
@@ -305,7 +317,8 @@ mod tests {
     async fn stuck_connection_does_not_block_others() {
         let dir = tempfile::tempdir().unwrap();
         let front = echo_through_tunnel(dir.path()).await;
-        // 只写不读：回显的数据没人收，一路堵到写不进去为止。
+        // Writes without reading: nobody takes the echoed data, so it backs up until nothing more
+        // can be written.
         let mut stuck = UnixStream::connect(&front).await.unwrap();
         let chunk = [0; CHUNK];
         while tokio::time::timeout(Duration::from_millis(500), stuck.write_all(&chunk)).await.is_ok() {}
@@ -320,7 +333,8 @@ mod tests {
         assert_eq!(&tokio::time::timeout(Duration::from_secs(5), reply).await.unwrap(), b"hi");
     }
 
-    /// 消息流每隔几十毫秒就断一次，路上的消息全部丢失，数据仍要完整。
+    /// The message stream breaks every few dozen milliseconds and loses all messages in flight, yet
+    /// the data must stay complete.
     #[tokio::test]
     async fn nothing_is_lost_or_repeated_across_reconnects() {
         let dir = tempfile::tempdir().unwrap();
@@ -337,12 +351,12 @@ mod tests {
                 let round = count.fetch_add(1, Ordering::Relaxed) as u64;
                 let a_run = a.run(a_in.map(Ok), a_out.sink_map_err(|err| err.to_string()));
                 let b_run = b.run(b_in.map(Ok), b_out.sink_map_err(|err| err.to_string()));
-                // 两端先后发现断开
+                // The two ends notice the break at different times
                 let a_run = tokio::time::timeout(Duration::from_millis(5 + round * 7 % 23), a_run);
                 let b_run = tokio::time::timeout(Duration::from_millis(5 + round * 11 % 29), b_run);
                 let (a_end, b_end) = tokio::join!(a_run, b_run);
                 for end in [a_end, b_end].into_iter().flatten().filter_map(Result::err) {
-                    assert!(!end.contains("会话") && !end.contains("转发"), "{end}");
+                    assert!(!end.contains("session") && !end.contains("forwarding"), "{end}");
                 }
             }
         });
@@ -360,7 +374,7 @@ mod tests {
                 });
                 let mut received = Vec::new();
                 reader.read_to_end(&mut received).await.unwrap();
-                assert!(received == expected, "收到 {} 字节", received.len());
+                assert!(received == expected, "received {} bytes", received.len());
             })
         });
         let all = futures_util::future::join_all(clients);
@@ -370,7 +384,9 @@ mod tests {
         assert!(reconnects.load(Ordering::Relaxed) > 5);
     }
 
-    /// 留存满了要靠对端的确认才能继续发，所以本机来不及收数据时也要看到确认，否则两端互相等。
+    /// Once the kept data is full, sending depends on the other side's acknowledgements. They must
+    /// be seen even while this machine cannot keep up with incoming data, or both ends would wait
+    /// for each other.
     #[tokio::test]
     async fn confirmations_are_seen_while_local_is_stuck() {
         let (mut local, messages) = duplex(CHUNK);
@@ -387,10 +403,10 @@ mod tests {
         let incoming = [message(0, &[0; CHUNK * 2]), message(recorded, &[])].map(Ok::<_, String>);
         let incoming = futures_util::stream::iter(incoming).chain(futures_util::stream::pending());
         let (outgoing, mut sent) = pipe::unbounded::<Bytes>();
-        local.write_all(b"next").await.unwrap(); // 一直不读 local
+        local.write_all(b"next").await.unwrap(); // never read from local
         let next_is_sent = async { while !sent.next().await.unwrap().ends_with(b"next") {} };
         tokio::select! {
-            _ = tunnel.run(incoming, outgoing.sink_map_err(|err| err.to_string())) => panic!("不该停下"),
+            _ = tunnel.run(incoming, outgoing.sink_map_err(|err| err.to_string())) => panic!("should not stop"),
             result = tokio::time::timeout(Duration::from_secs(5), next_is_sent) => result.unwrap(),
         }
     }

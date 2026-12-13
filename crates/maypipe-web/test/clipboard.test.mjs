@@ -7,8 +7,8 @@ const TEXT = "text/plain;charset=utf-8";
 const settle = () => new Promise((done) => setTimeout(done, 80));
 const decode = ({ bytes }) => new TextDecoder().decode(bytes);
 
-/** 模拟电脑的剪贴板。 */
-async function sync({ state = "granted", text = "开始" } = {}) {
+/** A fake computer clipboard. */
+async function sync({ state = "granted", text = "start" } = {}) {
   const mac = { text, state, asked: 0, refuse: false };
   globalThis.ClipboardItem = class {
     constructor(content) {
@@ -23,7 +23,7 @@ async function sync({ state = "granted", text = "开始" } = {}) {
       return [{ types: ["text/plain"], getType: async () => new Blob([mac.text]) }];
     },
     async write([item]) {
-      if (mac.refuse) throw new DOMException("没有用户操作", "NotAllowedError");
+      if (mac.refuse) throw new DOMException("no user action", "NotAllowedError");
       mac.text = await (await item.content["text/plain"]).text();
     },
   };
@@ -48,27 +48,27 @@ async function sync({ state = "granted", text = "开始" } = {}) {
   return { mac, selection, clipboard, fire, copy };
 }
 
-test("切回网页时，电脑上的内容变了才提供给远端", async () => {
+test("returning to the page offers the computer's content only if it changed", async () => {
   const { mac, selection, fire } = await sync();
-  assert.deepEqual(selection.contents.map(decode), ["开始"]);
+  assert.deepEqual(selection.contents.map(decode), ["start"]);
   const { version } = selection;
   await fire("focus");
   assert.equal(selection.version, version);
-  mac.text = "新的";
+  mac.text = "new";
   await fire("focus");
-  assert.deepEqual(selection.contents.map(decode), ["新的"]);
+  assert.deepEqual(selection.contents.map(decode), ["new"]);
 });
 
-test("远端复制的内容写进电脑，切回来时不会再送回去", async () => {
+test("remote copies reach the computer and are not sent back on return", async () => {
   const { mac, selection, fire, copy } = await sync();
-  await copy("远端");
-  assert.equal(mac.text, "远端");
+  await copy("remote");
+  assert.equal(mac.text, "remote");
   const { version } = selection;
   await fire("focus");
   assert.equal(selection.version, version);
 });
 
-test("没授权时不主动读，第一次操作网页时才询问一次", async () => {
+test("without permission, reading waits for the first interaction and asks only once", async () => {
   const { mac, fire } = await sync({ state: "prompt" });
   await fire("focus");
   assert.equal(mac.asked, 0);
@@ -77,51 +77,51 @@ test("没授权时不主动读，第一次操作网页时才询问一次", async
   assert.equal(mac.asked, 1);
 });
 
-test("浏览器暂时不准写，就等用户操作时再写；离开过网页就算了", async () => {
+test("a refused write is retried on the next interaction, unless the page was left", async () => {
   const { mac, fire, copy } = await sync();
   mac.refuse = true;
-  await copy("一");
+  await copy("one");
   mac.refuse = false;
   await fire("keydown");
-  assert.equal(mac.text, "一");
+  assert.equal(mac.text, "one");
   mac.refuse = true;
-  await copy("二");
+  await copy("two");
   mac.refuse = false;
-  mac.text = "电脑上新复制的";
+  mac.text = "newly copied on the computer";
   await fire("blur");
   await fire("keydown");
-  assert.equal(mac.text, "电脑上新复制的");
+  assert.equal(mac.text, "newly copied on the computer");
 });
 
-test("第一次操作时先写入远端复制的内容，再读，旧内容不会盖掉它", async () => {
-  const { mac, selection, fire, copy } = await sync({ state: "prompt", text: "旧" });
+test("the first interaction writes the remote copy before reading, so old content does not replace it", async () => {
+  const { mac, selection, fire, copy } = await sync({ state: "prompt", text: "old" });
   mac.refuse = true;
-  await copy("远端");
+  await copy("remote");
   mac.refuse = false;
   await fire("pointerdown");
-  assert.equal(mac.text, "远端");
-  assert.deepEqual(selection.contents.map(decode), ["远端"]);
+  assert.equal(mac.text, "remote");
+  assert.deepEqual(selection.contents.map(decode), ["remote"]);
 });
 
-test("电脑上清空后，远端也不能再粘贴从电脑来的内容", async () => {
-  const { mac, selection, fire } = await sync({ text: "密码" });
+test("clearing the computer's clipboard also removes its content from the remote side", async () => {
+  const { mac, selection, fire } = await sync({ text: "password" });
   mac.text = "";
   await fire("focus");
   assert.deepEqual(selection.contents, []);
 });
 
-test("按 Cmd+V 时不用授权；内容和远端的一样就不换", async () => {
+test("Cmd+V needs no permission and leaves identical remote content alone", async () => {
   const { selection, clipboard, fire } = await sync({ state: "denied" });
   let pastes = 0;
   clipboard.onPaste = () => pastes++;
   const paste = (text) => fire("paste", { preventDefault() {}, clipboardData: { getData: () => text, files: [] } });
-  await paste("新的");
-  assert.deepEqual(selection.contents.map(decode), ["新的"]);
-  assert.equal(pastes, 0); // 等新内容先到
+  await paste("new");
+  assert.deepEqual(selection.contents.map(decode), ["new"]);
+  assert.equal(pastes, 0); // let the new content arrive first
   await new Promise((done) => setTimeout(done, 100));
   assert.equal(pastes, 1);
   const { version } = selection;
-  await paste("新的");
+  await paste("new");
   await paste("");
   assert.equal(selection.version, version);
   assert.equal(pastes, 2);

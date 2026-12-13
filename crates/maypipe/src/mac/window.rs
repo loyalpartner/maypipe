@@ -1,4 +1,4 @@
-//! surface 与 Mac 窗口的对应：建窗、尺寸同步、弹窗定位。
+//! Maps surfaces to Mac windows: creating them, syncing sizes and placing popups.
 
 use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
@@ -37,7 +37,7 @@ pub enum Role {
     Popup(PopupSurface),
 }
 
-/// 首次收到画面时才创建的 Mac 侧对象。
+/// The Mac objects, created when the first picture arrives.
 pub struct Native {
     pub window: Retained<NSWindow>,
     pub view: Retained<WaylandView>,
@@ -51,15 +51,17 @@ pub struct Win {
     pub id: u64,
     pub role: Role,
     pub native: Option<Native>,
-    /// xdg window geometry：surface 里真正算「窗口」的部分，不含客户端自绘的阴影。
+    /// xdg window geometry: the part of the surface that is really the window, without shadows
+    /// drawn by the client.
     pub geo: Rectangle<i32, Logical>,
-    /// 用 Mac 标题栏；false 表示程序自绘标题栏（GTK 一类）。
+    /// Uses the Mac title bar; false means the program draws its own (GTK and the like).
     pub ssd: bool,
     pub grabbed: bool,
     pub dirty: bool,
-    /// 等程序画好新尺寸后要切换到的窗口位置，见 [`App::maximize`]。
+    /// The window position to switch to once the program has drawn the new size, see
+    /// [`App::maximize`].
     pub pending_frame: Option<NSRect>,
-    /// 最大化之前的位置；有值表示正处于程序发起的最大化。
+    /// The position before maximizing; set while the window is maximized at the program's request.
     pub restore_frame: Option<NSRect>,
 }
 
@@ -78,7 +80,8 @@ impl Win {
         }
     }
 
-    /// toplevel 的窗口样式。自绘标题栏的程序，内容区铺满整个窗口。
+    /// The window style of a toplevel. If the program draws its own title bar, the content fills
+    /// the whole window.
     fn style(&self) -> NSWindowStyleMask {
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -133,7 +136,8 @@ impl App {
         self.refresh_focus();
     }
 
-    /// 关掉 Mac 窗口，并记住它的位置：程序从托盘回来时会新建一个窗口，要放回原处。
+    /// Closes the Mac window and remembers where it was: a program coming back from the tray
+    /// creates a new window, which should go to the same place.
     pub fn close_window(&mut self, i: usize) {
         let Some(native) = self.windows[i].native.take() else { return };
         let window = &native.window;
@@ -148,10 +152,11 @@ impl App {
         window.close();
     }
 
-    /// 同样标题、同样大小的窗口上次关闭时的位置。只用一次，免得几个窗口叠在一起。
+    /// Where a window with the same title and size was when it last closed. Used only once, so that
+    /// several windows do not stack up.
     fn closed_origin(&mut self, window: &NSWindow) -> Option<NSPoint> {
         let frame = self.closed_frames.remove(&window.title().to_string())?;
-        // 当时的显示器可能已经拔掉了
+        // That display may have been unplugged
         let on_screen = NSScreen::screens(self.mtm).iter().any(|s| NSIntersectsRect(s.visibleFrame(), frame));
         (on_screen && frame.size == window.frame().size).then_some(frame.origin)
     }
@@ -164,7 +169,8 @@ impl App {
         self.native_of(&popup.get_parent_surface()?)
     }
 
-    /// 提交后让 Mac 窗口跟上：首次有画面时建窗，之后同步尺寸。
+    /// Updates the Mac window after a commit: creates it with the first picture, then keeps its
+    /// size in sync.
     pub fn sync_window(&mut self, i: usize) {
         let surface = self.windows[i].surface().clone();
         let geo = with_states(&surface, |states| {
@@ -206,26 +212,28 @@ impl App {
             let mut guard = states.cached_state.get::<SurfaceCachedState>();
             (guard.current().min_size, guard.current().max_size)
         });
-        // 协议里 0 表示不限制。
+        // In the protocol, 0 means unlimited.
         let bound = |v: i32, none: f64| if v > 0 { v as f64 } else { none };
         native.window.setContentMinSize(NSSize::new(bound(min.w, 1.0), bound(min.h, 1.0)));
         native.window.setContentMaxSize(NSSize::new(bound(max.w, 1e5), bound(max.h, 1e5)));
 
-        // 等程序跟上最后一次 configure 再动窗口，否则会按它的旧尺寸来回跳。
+        // Wait until the program has caught up with the last configure before touching the window,
+        // or it would jump back and forth to old sizes.
         let fullscreen = native.window.styleMask().contains(NSWindowStyleMask::FullScreen);
         if fullscreen || native.view.inLiveResize() || configure_in_flight(win.surface()) {
             return;
         }
         let content = native.view.bounds().size;
         let differs = content.width as i32 != size.w || content.height as i32 != size.h;
-        // 没有指定位置时，是程序自己选了尺寸（如终端按字符取整），窗口跟随它。
+        // Without a given position the program chose the size itself (terminals, for example, round
+        // to whole characters), and the window follows.
         let frame =
             win.pending_frame.or_else(|| differs.then(|| frame_keeping_top_left(&native.window, size)));
         if let Some(frame) = frame {
             toplevel.with_pending_state(|s| s.size = Some(size));
             native.window.setFrame_display(frame, true);
             self.windows[i].pending_frame = None;
-            self.draw(i, true); // 新画面和新边框同时上屏
+            self.draw(i, true); // the new picture and border appear together
         }
     }
 
@@ -239,7 +247,8 @@ impl App {
         }
     }
 
-    /// 窗口出现之前：告诉程序屏幕能放下多大；它若一开始就要求最大化，直接给出尺寸。
+    /// Before the window appears: tell the program how much fits on the screen. If it asks to start
+    /// maximized, give it that size directly.
     pub fn set_initial_size(&mut self, i: usize) {
         if !ui::app_kit_started() {
             self.start_app_kit(i);
@@ -324,7 +333,8 @@ impl App {
         Native { window, view, layer, decoration: None, notice: None, _delegate: delegate }
     }
 
-    /// 弹出菜单贴着屏幕边缘时，按客户端允许的方式翻转或平移，保证不出屏。
+    /// Popups near a screen edge are flipped or moved as the client allows, so that they stay on
+    /// screen.
     pub fn place_popup(&self, popup: &PopupSurface, positioner: PositionerState) {
         let mut geometry = positioner.get_geometry();
         if let Some((native, screen)) = self.popup_parent(popup).and_then(|n| Some((n, n.window.screen()?))) {
@@ -341,7 +351,7 @@ impl App {
         });
     }
 
-    /// 告诉程序它显示在哪块屏幕上、该按几倍清晰度画。
+    /// Tells the program which screen it is on and at what scale to draw.
     pub fn send_scale(&self, surface: &WlSurface) {
         let scale = self.output.current_scale().integer_scale();
         with_surfaces_surface_tree(surface, |surface, states| {
@@ -369,14 +379,16 @@ impl App {
         self.mark_dirty(id);
     }
 
-    /// 最大化或还原。先只通知程序新尺寸，等它提交新画面后由 [`App::sync_window`] 一次切换过去；
-    /// 若先动窗口，在远端画好之前会露出一大片空白。
+    /// Maximizes or restores. First only tell the program the new size; once it commits a new
+    /// picture, [`App::sync_window`] switches in one go. Moving the window first would expose a
+    /// large blank area until the remote side has drawn.
     pub fn maximize(&mut self, surface: &ToplevelSurface, on: bool) {
         let Some(i) = self.index_of(surface.wl_surface()) else { return };
         let win = &mut self.windows[i];
         if let Some(native) = &win.native {
             win.pending_frame = if on {
-                // 已经被用户用绿色按钮放大时，当前位置不是该还原到的位置。
+                // If the user already enlarged it with the green button, the current position is
+                // not the one to restore.
                 if win.restore_frame.is_none() && !native.window.isZoomed() {
                     win.restore_frame = Some(native.window.frame());
                 }
@@ -384,7 +396,8 @@ impl App {
             } else {
                 win.restore_frame.take()
             };
-            // 不知道该还原到哪里时尺寸留空，由程序自己决定。
+            // If there is no known position to restore, leave the size empty and let the program
+            // decide.
             let size = win.pending_frame.map(|f| native.window.contentRectForFrameRect(f).size);
             surface.with_pending_state(|s| {
                 s.size = size.map(|size| (size.width as i32, size.height as i32).into());
@@ -397,7 +410,8 @@ impl App {
                 s.states.unset(xdg_toplevel::State::Maximized);
             }
         });
-        // 协议要求每个请求都得到一次 configure，即使什么都没变。首次 configure 则要等首次提交。
+        // The protocol requires a configure for every request, even if nothing changed. The first
+        // configure has to wait for the first commit.
         if surface.is_initial_configure_sent() {
             if self.windows[i].native.is_none() {
                 self.set_initial_size(i);
@@ -410,7 +424,9 @@ impl App {
         let Some(win) = self.win(id) else { return };
         let (Some(toplevel), Some(native)) = (win.toplevel().cloned(), &win.native) else { return };
         if win.restore_frame.is_none() && native.window.isZoomed() {
-            native.window.zoom(None); // 是用户用绿色按钮放大的，原来的位置只有系统知道
+            // enlarged by the user with the green button; only the system knows the original
+            // position
+            native.window.zoom(None);
         } else {
             let on = win.restore_frame.is_none();
             self.maximize(&toplevel, on);
@@ -440,7 +456,7 @@ impl App {
     }
 }
 
-/// 读取 toplevel 的属性；弹窗没有这些属性，返回默认值。
+/// Reads a toplevel's attributes; popups have none and get the defaults.
 fn toplevel_attr<T: Default>(
     surface: &WlSurface,
     read: impl FnOnce(&XdgToplevelSurfaceRoleAttributes) -> T,
@@ -463,7 +479,7 @@ fn configure_in_flight(surface: &WlSurface) -> bool {
     toplevel_attr(surface, |a| !a.pending_configures().is_empty())
 }
 
-/// 透明底，圆角和半透明由程序自己的像素决定。
+/// A transparent background; the program's own pixels decide corners and translucency.
 pub fn transparent_window(
     mtm: MainThreadMarker,
     rect: NSRect,
@@ -484,7 +500,8 @@ pub fn transparent_window(
     window
 }
 
-/// Mac 窗口原点在左下角，直接改高度会让标题栏跳动。
+/// A Mac window's origin is at the bottom left, so changing just the height would make the title
+/// bar jump.
 fn frame_keeping_top_left(window: &NSWindow, size: Size<i32, Logical>) -> NSRect {
     let old = window.frame();
     let content = NSRect::new(NSPoint::ZERO, NSSize::new(size.w as f64, size.h as f64));
@@ -493,12 +510,13 @@ fn frame_keeping_top_left(window: &NSWindow, size: Size<i32, Logical>) -> NSRect
     NSRect::new(NSPoint::new(old.origin.x, top - new.height), new)
 }
 
-/// 标题栏的视图，标题和按钮都在里面。
+/// The title bar's view, which contains the title and buttons.
 pub fn titlebar(window: &NSWindow) -> Option<Retained<NSView>> {
     unsafe { window.standardWindowButton(NSWindowButton::CloseButton)?.superview() }
 }
 
-/// 窗口底色是透明的，标题栏会跟着变透明，给它补上系统的标准底色。
+/// The window's background is transparent and the title bar would be too, so give it the system's
+/// standard background.
 fn fill_titlebar(window: &NSWindow) {
     let Some(titlebar) = titlebar(window) else { return };
     let background =
@@ -510,11 +528,13 @@ fn fill_titlebar(window: &NSWindow) {
     titlebar.addSubview_positioned_relativeTo(&background, NSWindowOrderingMode::Below, None);
 }
 
-/// 程序自绘标题栏时，只借用系统窗口的边框、圆角和缩放。
+/// If the program draws its own title bar, only borrow the system window's border, corners and
+/// resizing.
 fn hide_titlebar(window: &NSWindow) {
     window.setTitlebarAppearsTransparent(true);
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-    // 拖动由程序发起（xdg_toplevel.move），否则会和它标题栏里的按钮抢点击。
+    // The program starts moves (xdg_toplevel.move); otherwise they would compete with the buttons
+    // in its title bar for clicks.
     window.setMovable(false);
     if let Some(container) = titlebar(window).and_then(|v| unsafe { v.superview() }) {
         container.setHidden(true);

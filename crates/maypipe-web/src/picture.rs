@@ -1,4 +1,4 @@
-//! 一个窗口的画面，分成小块记录网页上显示的是不是最新的。
+//! One window's picture, split into tiles that record whether the page shows the latest content.
 
 use std::{
     ops::{Range, RangeInclusive},
@@ -10,25 +10,26 @@ use tokio::time::Instant;
 use crate::video::Encoder;
 
 const TILE: usize = 64;
-/// 最近变化的块数超过它就改用视频，相当于屏幕上约 450×450 的一片。
+/// Switch to video when more tiles than this changed recently, about 450×450 on screen.
 const VIDEO_TILES: f32 = 48.0;
-/// 变化频繁程度每过这么久减半。
+/// How often the activity level is halved.
 const HEAT_HALF_LIFE: f32 = 0.3;
-/// 画面停下这么久后，把视频显示过的地方补成无损的。
+/// Once the picture has been still for this long, redo what video has shown losslessly.
 const SETTLE: Duration = Duration::from_millis(150);
-/// 一次最多补这么多块，免得挡住新的变化。
+/// Redo at most this many tiles at a time, so that new changes are not held up.
 const REFINE_TILES: usize = 128;
-/// 编码失败后先用无损，过这么久再试。
+/// After an encoding failure, use lossless updates for this long before trying again.
 const VIDEO_RETRY: Duration = Duration::from_secs(10);
-/// 太小的窗口不值得用视频，显卡也可能不支持；太大的超出 H.264 的 5.1 级，单位是 16×16 的块。
+/// Windows that are too small are not worth a video, and the GPU may not support them; larger ones
+/// exceed H.264 level 5.1. In units of 16×16 blocks.
 const VIDEO_SIDES: RangeInclusive<usize> = 256..=4096;
 const MAX_VIDEO_BLOCKS: usize = 36864;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
-    /// 和最新的完全一样
+    /// Identical to the latest content
     Exact,
-    /// 最新的，但是有损
+    /// Up to date, but lossy
     Lossy,
     Outdated,
 }
@@ -36,7 +37,7 @@ enum Shown {
 #[derive(Clone, Copy)]
 struct Tile {
     shown: Shown,
-    /// 没有透明的像素，可以用视频
+    /// No transparent pixels, so video can be used
     solid: bool,
     changed: Instant,
 }
@@ -49,12 +50,12 @@ pub struct Rect {
     pub height: usize,
 }
 
-/// 接下来该发什么。
+/// What to send next.
 #[derive(Debug, PartialEq)]
 pub enum Update {
     Lossless(Vec<Rect>),
     Video(Vec<Rect>),
-    /// 到这个时间再看
+    /// Look again at this time
     Later(Instant),
     Nothing,
 }
@@ -63,19 +64,20 @@ pub struct Picture {
     pub width: usize,
     pub height: usize,
     pub opaque: bool,
-    /// 逐行的 BGRA，行间没有空隙
+    /// BGRA row by row, with no gaps between rows
     pub pixels: Vec<u8>,
     pub encoder: Option<Encoder>,
     tiles: Vec<Tile>,
     heat: f32,
     heated: Instant,
-    /// 上次发的是新变化，下次轮到补无损
+    /// New changes were sent last time, so lossless repairs are next
     refine_next: bool,
     video_from: Instant,
 }
 
 impl Picture {
-    /// 全部内容都要由调用者先发给网页。`source` 的长度由调用者检查过。
+    /// The caller has to send the whole content to the page first, and has checked the length of
+    /// `source`.
     pub fn new(
         width: usize,
         height: usize,
@@ -111,7 +113,7 @@ impl Picture {
         Rect { x: 0, y: 0, width: self.width, height: self.height }
     }
 
-    /// 换成新的内容，记下哪些块变了。
+    /// Switches to new content and records which tiles changed.
     pub fn update(&mut self, source: &[u8], stride: usize, now: Instant) {
         let columns = self.width.div_ceil(TILE);
         let mut changed = vec![false; columns];
@@ -142,17 +144,19 @@ impl Picture {
         }
     }
 
-    /// 网页丢了全部内容，要重新发。
+    /// The page lost everything, so send it again.
     pub fn forget_shown(&mut self) {
         self.tiles.iter_mut().for_each(|tile| tile.shown = Shown::Outdated);
         self.encoder = None;
     }
 
-    /// 决定接下来发哪些地方，并当作已经发出。视频没有编码成功时用 `video_failed` 撤回。
+    /// Decides which parts to send next and treats them as sent. Undo with `video_failed` if the
+    /// video could not be encoded.
     pub fn next(&mut self, now: Instant, video: bool) -> Update {
         let outdated = self.indices(|tile| tile.shown == Shown::Outdated);
         let mut settled = self.indices(|tile| tile.shown == Shown::Lossy && tile.changed + SETTLE <= now);
-        // 轮流发，不然有个角落一直在变，别处就总是补不上。
+        // Take turns; otherwise one corner that keeps changing would stop everything else from
+        // being repaired.
         if !settled.is_empty() && (outdated.is_empty() || self.refine_next) {
             self.refine_next = false;
             settled.truncate(REFINE_TILES);
@@ -187,7 +191,7 @@ impl Picture {
         }
     }
 
-    /// `rects` 里的像素，一块接一块。
+    /// The pixels inside `rects`, one rectangle after another.
     pub fn copy(&self, rects: &[Rect]) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(rects.iter().map(|rect| rect.width * rect.height * 4).sum());
         for rect in rects {
@@ -202,7 +206,7 @@ impl Picture {
         (0..self.tiles.len()).filter(|&index| wanted(&self.tiles[index])).collect()
     }
 
-    /// 改变这些块的状态，返回它们占的范围，相邻的合成一个。
+    /// Changes the state of these tiles and returns the areas they cover, with neighbours merged.
     fn mark(&mut self, indices: &[usize], shown: Shown) -> Vec<Rect> {
         let mut runs: Vec<Rect> = Vec::new();
         for &index in indices {
@@ -271,7 +275,7 @@ mod tests {
         let now = Instant::now();
         let (mut picture, mut pixels) = start(now);
         assert_eq!(picture.next(now, true), Update::Nothing);
-        // 跨两列、两行，右下角的块不足 64
+        // Two columns by two rows; the bottom-right tiles are smaller than 64
         fill(&mut pixels, Rect { x: 950, y: 630, width: 20, height: 20 }, 7);
         picture.update(&pixels, WIDTH * 4, now);
         let rect = Rect { x: 896, y: 576, width: 104, height: 124 };
@@ -340,7 +344,7 @@ mod tests {
         now += SETTLE;
         let corner = Rect { x: 0, y: 0, width: 64, height: 64 };
         let mut refined = 0;
-        // 每次只有一个名额，而角落总是又变了
+        // Only one slot each time, and the corner has always changed again
         for value in 0..5 {
             now += Duration::from_millis(30);
             fill(&mut pixels, corner, value);

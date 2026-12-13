@@ -1,4 +1,4 @@
-//! 远端程序请求的光标 → NSCursor。
+//! The cursor requested by the remote program → NSCursor.
 
 use objc2::{rc::Retained, AnyThread};
 use objc2_app_kit::{NSCursor, NSImage};
@@ -27,7 +27,7 @@ impl App {
             CursorImageStatus::Named(icon) => named_cursor(*icon),
             CursorImageStatus::Surface(surface) => match surface_cursor(surface) {
                 Some(cursor) => cursor,
-                None => return, // 还没提交画面，保持原样
+                None => return, // no picture committed yet, leave it as it is
             },
         };
         ui::set_cursor(cursor);
@@ -59,7 +59,7 @@ fn named_cursor(icon: CursorIcon) -> Retained<NSCursor> {
     }
 }
 
-/// 程序自己画的光标：把它的像素包成一张 NSImage。
+/// A cursor drawn by the program itself: wrap its pixels in an NSImage.
 fn surface_cursor(surface: &WlSurface) -> Option<Retained<NSCursor>> {
     let hotspot = with_states(surface, |states| {
         states.data_map.get::<CursorImageSurfaceData>().map(|d| d.lock().unwrap().hotspot)
@@ -72,7 +72,7 @@ fn surface_cursor(surface: &WlSurface) -> Option<Retained<NSCursor>> {
         let data = unsafe { CFData::new(None, bytes.as_ptr(), bytes.len() as isize) }?;
         let provider = CGDataProvider::with_cf_data(Some(&data))?;
         let space = CGColorSpace::new_device_rgb()?;
-        // 光标主题一律用 ARGB8888，在小端机器上就是 BGRA 字节序。
+        // Cursor themes always use ARGB8888, which is BGRA byte order on little-endian machines.
         let info = CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
         unsafe {
             CGImage::new(

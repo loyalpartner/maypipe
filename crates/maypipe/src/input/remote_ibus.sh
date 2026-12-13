@@ -1,6 +1,9 @@
-# 在远端启动 waypipe，让程序用 $0 这个 socket 输入，见 args.rs。整段放在单引号里，不能出现单引号。
-# Qt 只认地址文件，并检查其中的进程是否还在。文件放在本人才能写的目录，免得别人抢先建一个。
-# GTK、Qt 的 Wayland 程序仍优先用 Wayland 协议；Qt 6.7 之前不认 QT_IM_MODULES，一律用 IBus。
+# Starts waypipe on the remote side and has programs take input from socket $0, see args.rs. All of
+# this goes inside single quotes, so it must not contain any.
+# Qt only looks at the address file and checks that the process in it is alive. The file goes in a
+# directory only the user can write to, so that nobody else can create it first.
+# GTK and Qt programs on Wayland still prefer the Wayland protocol; Qt before 6.7 does not know
+# QT_IM_MODULES and always uses IBus.
 address="${XDG_RUNTIME_DIR:-$HOME}/${0##*/}-address"
 printf "IBUS_ADDRESS=unix:path=%s\nIBUS_DAEMON_PID=%s\n" "$0" $$ > "$address"
 trap : HUP INT TERM

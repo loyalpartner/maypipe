@@ -1,4 +1,5 @@
-# 在远端执行：sh -s -- <app_id>。输出第一行是程序名，其后是图标文件的原始内容；找不到的部分留空。
+# Runs on the remote side: sh -s -- <app_id>. Prints the program's name on the first line, followed
+# by the raw content of its icon file; whatever is not found is left empty.
 id=$1
 dirs="${XDG_DATA_HOME:-$HOME/.local/share}:$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 IFS=:
@@ -25,8 +26,9 @@ case $icon in
     /*) cat "$icon"; exit ;;
 esac
 
-# 按图标主题的标准找：先是远端正在用的主题和它继承的，再是 hicolor，然后是 pixmaps。
-# 设置过的主题，前面的优先：桌面环境的设置，GTK 的，KDE 的。
+# Searches as the icon theme standard says: first the theme in use and those it inherits from, then
+# hicolor, then pixmaps.
+# Themes that have been set, in order of preference: the desktop environment's, GTK's, KDE's.
 themes() {
     gsettings get org.gnome.desktop.interface icon-theme | tr -d "'"
     config=${XDG_CONFIG_HOME:-$HOME/.config}
@@ -34,7 +36,7 @@ themes() {
     sed -n '/^\[Icons\]/,/^$/s/^Theme=//p' "$config/kdeglobals"
 }
 
-# 输出主题 $1 里最大的图标的路径。scalable 当作 512，一样大时 PNG 优先。
+# Prints the path of the largest icon in theme $1. scalable counts as 512, and PNG wins ties.
 largest_icon() {
     for base in "$HOME/.icons" $icon_dirs; do
         [ -d "$base/$1" ] && find -L "$base/$1" -type f \( -name "$icon.png" -o -name "$icon.svg" \)
@@ -52,9 +54,9 @@ largest_icon() {
         END { if (path) print path }'
 }
 
-# 先深入继承的主题，再看下一个；看过的不再看。
+# Goes through inherited themes before moving on to the next, and never visits a theme twice.
 search_theme() {
-    case ":$seen:" in *":$1:"*) return ;; esac # 空的主题名也在这里返回
+    case ":$seen:" in *":$1:"*) return ;; esac # empty theme names return here too
     seen=$seen:$1
     found=$(largest_icon "$1")
     [ -n "$found" ] && { cat "$found"; exit; }
@@ -79,7 +81,8 @@ for d in $dirs; do
     done
 done
 
-# 通用名称（如 system-file-manager）只有主题里有。当前主题没有的话，别的主题的也比没有好。
+# Generic names (such as system-file-manager) only exist in themes. If the current theme lacks one,
+# another theme's is better than nothing.
 for theme in $themes Adwaita AdwaitaLegacy breeze Papirus elementary; do
     search_theme "$theme"
 done

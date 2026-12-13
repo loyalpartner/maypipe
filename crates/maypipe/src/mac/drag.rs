@@ -1,4 +1,5 @@
-//! 在远端程序里拖东西：跟着鼠标走的图标，以及拖到同一程序的其他窗口。
+//! Dragging inside remote programs: the icon that follows the mouse, and dropping on the same
+//! program's other windows.
 
 use objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSPopUpMenuWindowLevel, NSView, NSWindow, NSWindowStyleMask};
@@ -26,7 +27,7 @@ use crate::{
 
 pub struct DragIcon {
     pub surface: WlSurface,
-    /// 图标左上角相对鼠标的位置，程序每次提交都可以再挪一点
+    /// The icon's top-left corner relative to the mouse; the program may shift it with every commit
     offset: Point<i32, Logical>,
     window: Retained<NSWindow>,
     layer: Retained<CAMetalLayer>,
@@ -34,7 +35,7 @@ pub struct DragIcon {
 }
 
 impl DragIcon {
-    /// 有画面后才显示，见 [`App::draw_drag_icon`]。
+    /// Only shown once it has a picture, see [`App::draw_drag_icon`].
     fn new(mtm: MainThreadMarker, surface: WlSurface, layer: Retained<CAMetalLayer>) -> Self {
         let rect = NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 1.0));
         let window = transparent_window(mtm, rect, NSWindowStyleMask::Borderless);
@@ -46,11 +47,11 @@ impl DragIcon {
         window.setContentView(Some(&view));
 
         let mut icon = Self { surface, offset: Point::default(), window, layer, dirty: true };
-        icon.committed(); // 画面可能在开始拖之前就提交了
+        icon.committed(); // the picture may have been committed before the drag started
         icon
     }
 
-    /// 程序提交了新画面。
+    /// The program committed a new picture.
     pub fn committed(&mut self) {
         let moved = with_states(&self.surface, |states| {
             states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take()
@@ -67,8 +68,9 @@ impl Drop for DragIcon {
 }
 
 impl App {
-    /// 拖动时 Mac 把鼠标事件都交给起点的窗口 `id`，这里换成鼠标下面的窗口和其中的位置。
-    /// 鼠标不在这个程序的窗口上时返回 `None`。
+    /// During a drag the Mac sends all mouse events to the window `id` where it started. This
+    /// converts them to the window under the mouse and the position in it. Returns `None` if the
+    /// mouse is not over one of this program's windows.
     pub fn window_under_drag(&self, id: u64, x: f64, y: f64) -> Option<(u64, f64, f64)> {
         let from = self.win(id)?.native.as_ref()?;
         let at = from.window.convertPointToScreen(from.view.convertPoint_toView(NSPoint::new(x, y), None));
@@ -80,7 +82,7 @@ impl App {
         })
     }
 
-    /// 放到鼠标现在的位置。
+    /// Moves it to where the mouse is now.
     pub fn move_drag_icon(&self) {
         let Some(icon) = &self.drag_icon else { return };
         if let Some(frame) = self.drag_icon_frame(icon, bbox_from_surface_tree(&icon.surface, (0, 0))) {
@@ -98,7 +100,8 @@ impl App {
         let Some(icon) = self.drag_icon.as_ref().filter(|icon| icon.dirty) else { return };
         let bounds = bbox_from_surface_tree(&icon.surface, (0, 0));
         if bounds.is_empty() {
-            return icon.window.orderOut(None); // 还没有画面，或者程序不要图标了
+            // no picture yet, or the program no longer wants an icon
+            return icon.window.orderOut(None);
         }
         let Some(rect) = self.drag_icon_frame(icon, bounds) else { return };
         icon.window.setFrame_display(rect, false);

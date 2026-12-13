@@ -6,7 +6,7 @@ const size = (program, window) => program.received(window.toplevel, "configure")
 
 const REFRESH = 3;
 
-test("一打开就最大化的窗口，还原后由程序决定大小并居中", () => {
+test("a window that opens maximized is sized by the program and centered when restored", () => {
   const { program } = start();
   const window = program.window();
   program.request(window.toplevel, "set_maximized");
@@ -16,14 +16,14 @@ test("一打开就最大化的窗口，还原后由程序决定大小并居中",
   program.request(window.toplevel, "unset_maximized");
   assert.deepEqual(size(program, window), [0, 0]);
 
-  program.draw(window.surface, 1000, 800); // 还没确认，不移动
+  program.draw(window.surface, 1000, 800); // not acknowledged yet, so it does not move
   assert.deepEqual([window.x, window.y], [0, 0]);
   program.request(window.xdg, "ack_configure", program.received(window.xdg, "configure").at(-1)[0]);
   program.draw(window.surface, 400, 200);
   assert.deepEqual([window.x, window.y], [300, 300]);
 });
 
-test("没有最大化过的窗口请求还原，大小和位置不变", () => {
+test("restoring a window that was never maximized changes nothing", () => {
   const { program, compositor } = start();
   const fresh = program.window();
   program.request(fresh.toplevel, "unset_fullscreen");
@@ -39,14 +39,14 @@ test("没有最大化过的窗口请求还原，大小和位置不变", () => {
   assert.deepEqual([fresh.x, fresh.y], [10, 20]);
 });
 
-test("桌面模式下窗口铺满画布", () => {
+test("in desktop mode the window fills the canvas", () => {
   const { program } = start({ desktop: true });
   const window = program.window();
   program.request(window.surface, "commit");
   assert.deepEqual(size(program, window), [1000, 800]);
 });
 
-test("窗口拖不出画布，画布变小时移回来", () => {
+test("windows cannot leave the canvas and move back when it shrinks", () => {
   const { program, compositor, canvas } = start();
   const window = program.window(400, 200);
   compositor.moveTo(window, 5000, 5000);
@@ -59,7 +59,7 @@ test("窗口拖不出画布，画布变小时移回来", () => {
   assert.deepEqual([window.x, window.y], [452, 352]);
 });
 
-test("对话框在所属窗口中间，点击所属窗口后仍在它上面", () => {
+test("a dialog is centered on its window and stays above it when the window is clicked", () => {
   const { program, compositor } = start();
   const main = program.window(600, 400);
   const other = program.window(100, 100);
@@ -74,7 +74,7 @@ test("对话框在所属窗口中间，点击所属窗口后仍在它上面", ()
   assert.deepEqual(compositor.windows, [other, main, dialog]);
 });
 
-test("光标不用重新提交内容也能再次显示", () => {
+test("a cursor can be shown again without committing new content", () => {
   const { program, compositor } = start();
   const pointer = program.device("wl_pointer");
   const shown = [];
@@ -87,7 +87,7 @@ test("光标不用重新提交内容也能再次显示", () => {
   assert.deepEqual(shown, [[24, 1, 3, 4], [null], [24, 1, 5, 6]]);
 });
 
-test("不缩放时光标的热点按像素比例换算", () => {
+test("without scaling, the cursor hotspot is converted by the pixel ratio", () => {
   globalThis.devicePixelRatio = 2;
   try {
     const { program, compositor } = start({ unscaled: true });
@@ -102,7 +102,7 @@ test("不缩放时光标的热点按像素比例换算", () => {
   }
 });
 
-test("拖放立即取消，被换掉的剪贴板内容也收到取消", () => {
+test("drags are cancelled at once, and so is replaced clipboard content", () => {
   const { program } = start();
   const device = program.add("wl_data_device", 3);
   const [dragged, first, second] = [1, 2, 3].map(() => program.copied([]));
@@ -113,7 +113,7 @@ test("拖放立即取消，被换掉的剪贴板内容也收到取消", () => {
   assert.deepEqual(cancelled, [1, 1, 0]);
 });
 
-test("显卡重置后换成空的贴图，并请求重新发送画面", () => {
+test("a GPU reset leaves empty textures and requests the pictures again", () => {
   const { program, renderer } = start();
   const { surface } = program.window(400, 200);
   const before = surface.painting.texture;
@@ -123,7 +123,7 @@ test("显卡重置后换成空的贴图，并请求重新发送画面", () => {
   assert.deepEqual(program.controls.at(-1), [REFRESH]);
 });
 
-test("缩放比例改变时通知程序", () => {
+test("programs are told when the scale changes", () => {
   const { program, compositor } = start();
   const output = program.add("wl_output", 3);
   globalThis.devicePixelRatio = 2;
@@ -133,7 +133,7 @@ test("缩放比例改变时通知程序", () => {
   drawFrame();
 });
 
-test("对象销毁后编号被重用，不会再收到事件", () => {
+test("an object whose number was reused gets no more events", () => {
   const { program } = start();
   const source = program.add("wl_data_source", 3);
   source.remove();

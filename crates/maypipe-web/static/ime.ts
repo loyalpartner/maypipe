@@ -1,12 +1,13 @@
-// 接收浏览器所在电脑的输入法打出的文字。
+// Receives text typed with the input method of the computer running the browser.
 //
-// 浏览器只让获得焦点的输入框用输入法，所以在程序的光标处放一个看不见的输入框；
-// 程序不在输入文字时让它失去焦点，按键就不会经过输入法。
+// Browsers only use the input method for a focused text field, so an invisible one sits at the
+// program's cursor. It loses focus while the program is not accepting text, so keys then bypass the
+// input method.
 import type { Compositor } from "./compositor.ts";
 import type { Composition, TextTarget } from "./text_input.ts";
 import type { Rect } from "./renderer.ts";
 
-/** 输入法处理过的按键，`keyCode` 都是这个值。 */
+/** `keyCode` always has this value for keys handled by the input method. */
 const HANDLED_BY_IME = 229;
 
 export class Ime {
@@ -14,11 +15,11 @@ export class Ime {
   box: HTMLTextAreaElement;
   targets: TextTarget[];
   composing = false;
-  /** 按着 Option：它在 macOS 上会打出特殊字符，而这里要当作快捷键 */
+  /** Option is held: on macOS it types special characters, but here it is for shortcuts */
   suspended = false;
-  /** 被输入法处理、还不知道结果的按键 */
+  /** Keys handled by the input method whose outcome is not known yet */
   handled: KeyboardEvent | null = null;
-  /** 输入法原样放行的普通字符 */
+  /** A plain character the input method let through unchanged */
   onPlainKey: (event: KeyboardEvent) => void = () => {};
 
   constructor(compositor: Compositor, box: HTMLTextAreaElement, targets: TextTarget[]) {
@@ -51,12 +52,12 @@ export class Ime {
     this.box.value = "";
     const key = this.handled;
     this.handled = null;
-    // 发按键而不是文字，程序的快捷键、长按重复才正常。
+    // Send a key rather than text, so that the program's shortcuts and key repeat work.
     if (key && value === key.key) this.onPlainKey(key);
     else if (value) this.send({ commit: value });
   }
 
-  /** 按下的键是否已被输入法处理，不用再发给程序。 */
+  /** Whether the input method has handled this key, so it need not go to the program. */
   keydown(event: KeyboardEvent) {
     this.suspended = event.altKey && !this.composing;
     this.update();
@@ -70,12 +71,14 @@ export class Ime {
     this.update();
   }
 
-  /** 点击别处时，和 Mac 程序一样把没拼完的内容原样留下。 */
+  /** Clicking elsewhere keeps the unfinished text as it is, like Mac apps do. */
   finish() {
-    if (this.composing) this.box.blur(); // 浏览器随即确定文字
+    if (this.composing) this.box.blur(); // the browser then commits the text
   }
 
-  /** 输入框跟着程序的光标，输入法的候选框又跟着输入框。 */
+  /**
+   * The text field follows the program's cursor, and the candidate window follows the text field.
+   */
   update() {
     const cursor: Rect | null | undefined = this.suspended ? null : this.target?.cursor;
     if (!cursor) return this.box.blur();
@@ -94,9 +97,10 @@ export class Ime {
 const clamp = (value: number, max: number) => Math.max(0, Math.min(value, max));
 
 /**
- * 远端桌面里的输入法，经 maypipe-web 的 `--ime` 连接。
+ * The input method inside the remote desktop, connected through maypipe-web's `--ime`.
  *
- * 桌面只是把自己显示成一个窗口，不会把里面的输入框告诉我们，所以要另外联系它。
+ * A desktop shows itself as a single window and does not tell us about the text fields inside, so
+ * it is contacted separately.
  */
 export class RemoteIme implements TextTarget {
   compositor: Compositor;
@@ -125,7 +129,8 @@ export class RemoteIme implements TextTarget {
     this.socket.onclose = () => {
       this.cursor = null;
       this.compositor.schedule();
-      if (opened) setTimeout(() => this.connect(url), 1000); // 没连上过，就是没有这个功能
+      // never connected, so the feature is not available
+      if (opened) setTimeout(() => this.connect(url), 1000);
     };
   }
 

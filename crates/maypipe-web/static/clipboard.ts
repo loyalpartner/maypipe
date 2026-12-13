@@ -1,24 +1,30 @@
-// 和浏览器所在电脑的剪贴板同步，支持文本和 PNG 图片。除了 Cmd+V，只有 HTTPS 或本机网址才能用。
+// Syncs text and PNG images with the clipboard of the computer running the browser. Apart from
+// Cmd+V, this only works over HTTPS or on a local address.
 //
-// 远端复制时立刻写进来。反过来，浏览器不会通知剪贴板变了，所以在切回网页时检查；
-// 这要用户授权，目前只有 Chromium 允许网页这样读取。其他浏览器要用户按 Cmd+V，才把内容交给网页。
+// Remote copies are written right away. In the other direction browsers do not report clipboard
+// changes, so check when the user returns to the page. That needs permission, and only Chromium
+// lets pages read this way; in other browsers the page only gets the content when the user presses
+// Cmd+V.
 import { PNG, TEXT, type Content, type Selection } from "./selection.ts";
 import { bytesOf } from "./waypipe.ts";
 
-/** 浏览器里的类型不写编码。 */
+/** The browser's type has no charset. */
 const BROWSER_TYPES = { [TEXT]: "text/plain", [PNG]: PNG };
 
-/** 桌面里剪贴板和按键走不同的通道，按键会先到，粘贴出旧内容；实测 50 毫秒就够。 */
+/**
+ * In a desktop the clipboard and keys take different routes, and the key arrives first and pastes
+ * the old content. 50 ms proved to be enough.
+ */
 const PASTE_DELAY = 100;
 
 export class Clipboard {
   selection: Selection;
-  /** 两边上次一致时，电脑上的内容 */
+  /** What the computer had when both sides last agreed */
   synced = "";
-  /** 浏览器要等用户操作网页时才准写入的内容 */
+  /** Content the browser will only let us write once the user interacts with the page */
   waiting: Content | null = null;
   asked = false;
-  /** 用户按了 Cmd+V，内容已经提供给远端 */
+  /** The user pressed Cmd+V and the remote side has been offered the content */
   onPaste: () => void = () => {};
 
   constructor(selection: Selection) {
@@ -30,13 +36,14 @@ export class Clipboard {
     if (!navigator.clipboard) return;
     selection.onCopy = (content) => void this.write(content);
     addEventListener("focus", () => this.read());
-    addEventListener("blur", () => (this.waiting = null)); // 回来时电脑上可能已经有新内容，不能盖掉
+    // the computer may have new content by the time the user returns; do not overwrite it
+    addEventListener("blur", () => (this.waiting = null));
     for (const name of ["pointerdown", "keydown"]) addEventListener(name, () => void this.userActed(), { capture: true });
     void this.read();
   }
 
   async paste(data: DataTransfer) {
-    // 事件结束后就读不到了，所以要在 await 之前取出来
+    // It cannot be read after the event ends, so take it out before any await
     const text = data.getData("text/plain");
     const image = [...data.files].find(({ type }) => type === PNG);
     const contents: Content[] = [];
@@ -51,15 +58,16 @@ export class Clipboard {
     try {
       return (await navigator.permissions.query({ name: "clipboard-read" as PermissionName })).state;
     } catch {
-      return "denied"; // 浏览器不支持
+      return "denied"; // not supported by the browser
     }
   }
 
   async userActed() {
     const { waiting, asked } = this;
     this.asked = true;
-    if (waiting) await this.write(waiting); // 先写再读，否则会读到旧内容，把刚复制的换掉
-    if (!asked) await this.read(true); // 还没授权的话，浏览器会询问
+    // write before reading, or the old content would be read and replace what was just copied
+    if (waiting) await this.write(waiting);
+    if (!asked) await this.read(true); // the browser asks if permission has not been granted yet
   }
 
   async write(content: Content) {
@@ -67,14 +75,15 @@ export class Clipboard {
     const { version } = this.selection;
     const type = content.mime === TEXT ? "text/plain" : PNG;
     try {
-      // 直接交出还没转换好的图片：有的浏览器只准在用户操作的当时调用 write
+      // Hand over the image before it has been converted: some browsers only allow write during the
+      // user's action
       const blob = toBlob(content, type).then((blob) => {
-        if (version !== this.selection.version) throw new Error("转换时又复制了别的");
+        if (version !== this.selection.version) throw new Error("something else was copied during conversion");
         return blob;
       });
       await navigator.clipboard.write([new ClipboardItem({ [type]: blob })]);
     } catch (err) {
-      console.debug("没有写入剪贴板", err);
+      console.debug("clipboard not written", err);
       const refused = err instanceof DOMException && err.name === "NotAllowedError";
       if (refused && document.hasFocus() && version === this.selection.version) this.waiting = content;
       return;
@@ -82,7 +91,10 @@ export class Clipboard {
     await this.read(false, true);
   }
 
-  /** 电脑上的内容变了就提供给远端。`written` 表示刚把远端的内容写进去，只要记住它。 */
+  /**
+   * Offers the computer's content to the remote side if it changed. `written` means remote content
+   * has just been written there, so only remember it.
+   */
   async read(ask = false, written = false) {
     const { version } = this.selection;
     const permission = await this.permission();
@@ -90,21 +102,22 @@ export class Clipboard {
     try {
       const current = await contents();
       const found = await digest(current);
-      // 读的时候远端又复制了，以远端的为准
+      // Something was copied remotely while reading; that wins
       if (found === this.synced || version !== this.selection.version) return;
       this.synced = found;
       if (!written) this.offer(current);
     } catch (err) {
-      console.debug("没有读到剪贴板", err);
+      console.debug("clipboard not read", err);
     }
   }
 
-  /** 返回是否换了内容。 */
+  /** Returns whether the content was replaced. */
   offer(contents: Content[]) {
     const text = textOf(contents);
-    // 就是远端复制的，不用换，它那边可能还有别的格式
+    // This is what was copied remotely. Leave it, as the remote side may have more formats
     if (text !== undefined && text === textOf(this.selection.contents)) return false;
-    // 电脑上清空了，远端也不留从电脑来的内容；但远端自己复制的不动
+    // The computer's clipboard was cleared, so the remote side drops what came from it, but keeps
+    // its own copies
     if (!contents.length && this.selection.source) return false;
     this.selection.replace(null, contents);
     return true;
@@ -126,7 +139,7 @@ async function contents() {
   return found;
 }
 
-/** 写进去的图片会被浏览器重新编码，所以比较的都是读出来的内容。 */
+/** Browsers re-encode images on writing, so always compare what was read back. */
 async function digest(contents: Content[]) {
   const hash = await crypto.subtle.digest("SHA-256", await new Blob(contents.flatMap(({ mime, bytes }) => [mime, bytes])).arrayBuffer());
   return new Uint8Array(hash).join();

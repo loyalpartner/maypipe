@@ -1,38 +1,42 @@
-// text-input-v3 协议：程序告诉我们输入框在哪，我们把输入法的结果发给它。
+// The text-input-v3 protocol: programs tell us where the text field is, and we send them the input
+// method's results.
 import type { Compositor, Surface } from "./compositor.ts";
 import type { Rect } from "./renderer.ts";
 import type { Resource } from "./wayland.ts";
 
 const PASSWORD = 8, PIN = 9;
 
-/** 输入法一次操作的结果。 */
+/** The result of one input method action. */
 export interface Composition {
-  /** 确定下来的文字 */
+  /** Committed text */
   commit: string;
-  /** 还在拼写的文字，空表示没有 */
+  /** Text still being composed; empty if there is none */
   preedit: string;
-  /** 光标或选中部分在 `preedit` 里的 UTF-8 字节范围 */
+  /** The cursor or selection in `preedit`, as a range of UTF-8 bytes */
   cursor: [start: number, end: number];
 }
 
-/** 能接收文字的地方。 */
+/** Something that can receive text. */
 export interface TextTarget {
-  /** 光标在画布上的位置；`null` 表示现在不能输入文字 */
+  /** The cursor's position on the canvas; `null` means text cannot be entered now */
   readonly cursor: Rect | null;
   compose(composition: Composition): void;
 }
 
-/** 程序对输入框的描述。 */
+/** The program's description of its text field. */
 interface Settings {
   cursor?: Rect;
   purpose?: number;
 }
 
 interface TextInput {
-  /** 收到过多少次 commit；`done` 要带上它，程序据此判断结果是否过时 */
+  /**
+   * How many commits were received. `done` must carry it so that the program can tell whether a
+   * result is outdated
+   */
   serial: number;
   enabled: boolean;
-  /** 程序正显示着拼写内容 */
+  /** The program is showing composed text */
   composing: boolean;
   current: Settings;
   pending: Settings;
@@ -54,7 +58,7 @@ export class TextInputs implements TextTarget {
     compositor.handlers.zwp_text_input_manager_v3 = {
       get_text_input: (_, input) => {
         Object.assign(input, { serial: 0, enabled: false, composing: false, current: {}, pending: {} });
-        // 窗口先得到焦点、程序后取输入法时，补发一次。
+        // Sent again when a program requests the input method after its window already has focus.
         if (this.focus?.client === input.client) input.send("enter", this.focus);
       },
     };
@@ -63,7 +67,8 @@ export class TextInputs implements TextTarget {
       disable: (input) => (input.pendingEnable = false),
       set_cursor_rectangle: (input, ...cursor) => (input.pending.cursor = cursor),
       set_content_type: (input, hint, purpose) => (input.pending.purpose = purpose),
-      // 光标前后的文字用不上，输入法只在重新转换已有文字时需要。
+      // The text around the cursor is not used; input methods only need it to reconvert existing
+      // text.
       set_surrounding_text() {},
       set_text_change_cause() {},
       commit: (input) => {
@@ -77,16 +82,16 @@ export class TextInputs implements TextTarget {
     return this.focus?.client.all("zwp_text_input_v3") ?? [];
   }
 
-  /** 正在接收文字的输入框。密码框不经过输入法。 */
+  /** The text field receiving text. Password fields bypass the input method. */
   get active() {
     return this.inputs.find(({ enabled, current }) => enabled && current.purpose !== PASSWORD && current.purpose !== PIN);
   }
 
-  /** 跟随键盘焦点。 */
+  /** Follows the keyboard focus. */
   setFocus(surface: Surface | null) {
     for (const input of this.inputs) {
       input.send("leave", this.focus);
-      // 之后程序须重新 enable，只有计数延续。
+      // The program has to enable it again afterwards; only the count carries on.
       Object.assign(input, { enabled: false, composing: false, current: {}, pending: {}, pendingEnable: undefined });
     }
     this.focus = surface;
@@ -98,14 +103,15 @@ export class TextInputs implements TextTarget {
     const input = this.active;
     const layer = input && this.compositor.layers().find((layer) => layer.surface === this.focus);
     if (!layer) return null;
-    const [x, y, width, height] = input.current.cursor ?? [0, layer.h, 0, 0]; // 没说在哪就放在左下角
+    // if no place was given, use the bottom-left corner
+    const [x, y, width, height] = input.current.cursor ?? [0, layer.h, 0, 0];
     return [layer.x + x, layer.y + y, width, height];
   }
 
   compose({ commit, preedit, cursor }: Composition) {
     const input = this.active;
     if (!input) return;
-    // 每次 done 都会清掉上一次的拼写内容，所以没有时不发就是清除。
+    // Every done clears the previous composed text, so sending none clears it.
     if (preedit) input.send("preedit_string", preedit, ...cursor);
     if (commit) input.send("commit_string", commit);
     input.composing = preedit !== "";
@@ -114,11 +120,13 @@ export class TextInputs implements TextTarget {
 }
 
 /**
- * 程序提交了对输入框的描述，返回要不要立刻应答。
+ * The program committed a description of its text field. Returns whether to answer right away.
  *
- * Chrome 收到应答才会发下一批描述，不应答就一直不知道光标在哪。但有两种情况不能应答：
- * - 没有变化：GTK 每次收到应答都会再提交，会没完没了。
- * - 拼写中：不带拼写内容的 done 会把它清掉；反正下一个按键就会应答。
+ * Chrome only sends its next description after an answer; without one we would never learn where
+ * the cursor is. There are two cases where we must not answer:
+ * - Nothing changed: GTK commits again after every answer, so this would never end.
+ * - While composing: a done without composed text would clear it, and the next key is answered
+ *   anyway.
  */
 function commit(input: Resource<"zwp_text_input_v3">) {
   const { pendingEnable, pending, current } = input;
@@ -127,7 +135,7 @@ function commit(input: Resource<"zwp_text_input_v3">) {
     input.enabled = pendingEnable;
     input.composing &&= pendingEnable;
   }
-  // 协议规定 enable 会清掉之前的描述
+  // The protocol says enable resets the earlier description
   input.current = { ...(pendingEnable === undefined ? current : {}), ...pending };
   input.pending = {};
   input.pendingEnable = undefined;

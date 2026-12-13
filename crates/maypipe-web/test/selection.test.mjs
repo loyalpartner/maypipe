@@ -5,14 +5,14 @@ import { start } from "./setup.mjs";
 const TEXT = "text/plain;charset=utf-8";
 const bytes = (text) => new TextEncoder().encode(text);
 
-/** 两个程序，后打开的有焦点。 */
+/** Two programs; the one opened last has focus. */
 function programs() {
   const context = start();
   const [first, second] = [context.program, new context.program.constructor(context.compositor)].map((program) => {
     const manager = program.add("wl_data_device_manager", 3);
     program.window(400, 200);
     const device = program.create("wl_data_device", manager, "get_data_device", program.seat);
-    /** 最近一次能粘贴的内容；没有就是 `null`，没通知过是 `undefined` */
+    /** The latest content that can be pasted: `null` if none, `undefined` if never announced */
     const offer = () => {
       const sent = program.received(device, "selection").at(-1)?.[0];
       return sent && Object.assign(sent, { mimes: program.offers.get(sent) });
@@ -32,7 +32,7 @@ function programs() {
   return { ...context, first, second };
 }
 
-test("一个程序复制，另一个程序粘贴，内容由前一个程序给出", () => {
+test("one program copies, another pastes, and the first provides the content", () => {
   const { first, second } = programs();
   const source = first.copy(["text/html", TEXT]);
   assert.deepEqual(second.offer().mimes, ["text/html", TEXT]);
@@ -44,7 +44,7 @@ test("一个程序复制，另一个程序粘贴，内容由前一个程序给�
   assert.equal(file.received, "<b>");
 });
 
-test("复制后取回文本给浏览器，程序退出后仍能粘贴", () => {
+test("copied text reaches the browser and can be pasted after the program exits", () => {
   const { first, second, selection } = programs();
   const copies = [];
   selection.onCopy = ({ mime, bytes }) => copies.push([mime, new TextDecoder().decode(bytes)]);
@@ -57,65 +57,65 @@ test("复制后取回文本给浏览器，程序退出后仍能粘贴", () => {
   assert.equal(second.paste("text/plain").received, "你好");
 });
 
-test("程序复制后马上断开，取回的内容照样能粘贴", () => {
+test("content fetched from a program that disconnects right after copying can be pasted", () => {
   const { first, second, compositor } = programs();
   const source = first.copy(["text/html", TEXT]);
   const [, answer] = first.program.received(source, "send")[0];
   compositor.removeClient(first.program.client);
-  answer(bytes("留下"));
+  answer(bytes("kept"));
   assert.equal(second.offer().mimes.includes("text/html"), false);
-  assert.equal(second.paste(TEXT).received, "留下");
+  assert.equal(second.paste(TEXT).received, "kept");
 });
 
-test("取回得太慢，已经复制了别的，就不要了", () => {
+test("content that arrives after something else was copied is dropped", () => {
   const { first, selection } = programs();
   const copies = [];
   selection.onCopy = ({ bytes }) => copies.push(new TextDecoder().decode(bytes));
   const [slow, fast] = [first.copy([TEXT]), first.copy([TEXT])].map((source) => first.program.received(source, "send")[0][1]);
-  fast(bytes("新"));
-  slow(bytes("旧"));
-  assert.deepEqual(copies, ["新"]);
+  fast(bytes("new"));
+  slow(bytes("old"));
+  assert.deepEqual(copies, ["new"]);
 });
 
-test("浏览器给的内容换掉程序复制的，切换窗口后也能粘贴", () => {
+test("content from the browser replaces a copy and can be pasted after switching windows", () => {
   const { first, second, selection, compositor } = programs();
   const source = first.copy([TEXT]);
-  selection.replace(null, [{ mime: TEXT, bytes: bytes("来自 Mac") }]);
+  selection.replace(null, [{ mime: TEXT, bytes: bytes("from the Mac") }]);
   assert.equal(first.program.received(source, "cancelled").length, 1);
-  assert.equal(second.paste("UTF8_STRING").received, "来自 Mac");
+  assert.equal(second.paste("UTF8_STRING").received, "from the Mac");
   assert.equal(second.paste("image/png").received, "");
   compositor.activate(compositor.windows[0]);
-  assert.equal(first.paste(TEXT).received, "来自 Mac");
+  assert.equal(first.paste(TEXT).received, "from the Mac");
 });
 
-test("复制的程序断开后，别的程序只看到还能给出的格式", () => {
+test("after the copying program disconnects, only formats still available are offered", () => {
   const { first, second, compositor } = programs();
   const source = first.copy(["text/html", TEXT]);
-  first.program.received(source, "send")[0][1](bytes("留下"));
+  first.program.received(source, "send")[0][1](bytes("kept"));
   compositor.removeClient(first.program.client);
   assert.equal(second.offer().mimes.includes("text/html"), false);
-  assert.equal(second.paste(TEXT).received, "留下");
+  assert.equal(second.paste(TEXT).received, "kept");
 });
 
-test("程序主动清空剪贴板后，别的程序不能再粘贴；清空别人的不算", () => {
+test("clearing the clipboard stops pasting, but only for the program that owns it", () => {
   const { first, second } = programs();
   const source = first.copy([TEXT]);
-  first.program.received(source, "send")[0][1](bytes("密码"));
+  first.program.received(source, "send")[0][1](bytes("password"));
   second.program.request(second.device, "set_selection", null);
   assert.ok(second.offer());
   first.program.request(first.device, "set_selection", null);
   assert.equal(second.offer(), null);
 });
 
-test("不是用户复制的内容不写进电脑，也不换掉从电脑来的", () => {
+test("copies not made by the user neither reach the computer nor replace its content", () => {
   const { first, second, selection } = programs();
   const copies = [];
   selection.onCopy = (content) => copies.push(content);
-  first.program.received(first.copy([TEXT], 0), "send")[0][1](bytes("以前的"));
+  first.program.received(first.copy([TEXT], 0), "send")[0][1](bytes("earlier"));
   assert.deepEqual(copies, []);
 
-  selection.replace(null, [{ mime: TEXT, bytes: bytes("来自 Mac") }]);
+  selection.replace(null, [{ mime: TEXT, bytes: bytes("from the Mac") }]);
   const stale = first.copy([TEXT], 0);
   assert.equal(first.program.received(stale, "cancelled").length, 1);
-  assert.equal(second.paste(TEXT).received, "来自 Mac");
+  assert.equal(second.paste(TEXT).received, "from the Mac");
 });

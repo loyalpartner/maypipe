@@ -1,4 +1,4 @@
-//! Mac 上的窗口、绘制和 Dock。
+//! Windows, drawing and the Dock on the Mac.
 
 pub mod cursor;
 pub mod decoration;

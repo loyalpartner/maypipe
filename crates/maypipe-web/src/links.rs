@@ -1,7 +1,8 @@
-//! 在一条 WebSocket 上转发 waypipe 的多条连接。
+//! Forwards waypipe's connections over a single WebSocket.
 //!
-//! 每条消息 = 4 字节小端连接号 + 数据；没有数据表示这条连接已关闭。连接号为 0 的是网页发来的
-//! 控制消息：要控制的连接号 + [`Control`]。网页一端见 `static/main.ts`。
+//! Each message is a 4-byte little-endian connection number followed by data; no data means the
+//! connection has closed. Number 0 marks control messages from the page: the number of the
+//! connection to control, then a [`Control`]. For the page's side see `static/main.ts`.
 
 use std::{collections::HashMap, io, path::PathBuf, time::Duration};
 
@@ -23,13 +24,15 @@ use crate::screen::{Control, Screen};
 const CHUNK: usize = 256 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
-/// 网页发给一条连接的数据。不限长度：网页只发输入和确认，数据很少；限了的话，一个卡住的程序会拖住其他程序。
+/// Data from the page for one connection. Unbounded: the page only sends input and
+/// acknowledgements, which are small, and with a limit one stuck program would hold up the others.
 struct Link {
     data: mpsc::UnboundedSender<Bytes>,
     controls: mpsc::UnboundedSender<Control>,
 }
 
-/// 一直转发到网页断开或出错。返回时所有连接都会关闭。`encoder` 是视频编码服务的 socket。
+/// Forwards until the page disconnects or an error occurs. All connections are closed on return.
+/// `encoder` is the socket of the video encoding service.
 pub async fn run<E>(
     listener: UnixListener,
     mut from_page: impl Stream<Item = Result<Bytes, E>> + Unpin,
@@ -65,7 +68,7 @@ pub async fn run<E>(
                     let to_page = to_page.clone();
                     tasks.spawn(forward(last_id, socket, from_page, controls, to_page, encoder.clone()));
                 }
-                // 多半是文件描述符用完了，等一会儿才会好转。
+                // Most likely out of file descriptors, which takes a while to clear up.
                 Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
             },
             Some(closed) = tasks.join_next() => {
@@ -77,7 +80,7 @@ pub async fn run<E>(
     }
 }
 
-/// 转发一条连接，任何一边关闭就结束，返回连接号。
+/// Forwards one connection until either side closes it, and returns its number.
 async fn forward(
     id: u32,
     socket: UnixStream,
@@ -90,7 +93,7 @@ async fn forward(
     tokio::select! {
         result = show(id, reader, controls, &to_page, encoder) => {
             if let Err(err) = result {
-                eprintln!("连接 {id}: {err}");
+                eprintln!("connection {id}: {err}");
             }
         }
         () = input(from_page, writer) => {}
@@ -99,7 +102,8 @@ async fn forward(
     id
 }
 
-/// 把程序的消息和画面发给网页，直到程序或网页关闭连接。
+/// Sends the program's messages and pictures to the page until either of them closes the
+/// connection.
 async fn show(
     id: u32,
     mut reader: OwnedReadHalf,
@@ -118,14 +122,14 @@ async fn show(
             }
         };
         tokio::select! {
-            // 先看控制消息：程序随后的消息可能要用到它。
+            // Control messages first: the program's next messages may depend on them.
             biased;
             control = controls.recv() => match control {
                 Some(control) => screen.control(control),
                 None => return Ok(()),
             },
             length = reader.read(&mut buffer) => {
-                // 程序被强行结束时会读出错，也算关闭。
+                // A killed program shows up as a read error, which also counts as closing.
                 let Ok(length @ 1..) = length else { return Ok(()) };
                 let output = screen.receive(&buffer[..length])?;
                 if !output.is_empty() && to_page.send(message(id, &output)).await.is_err() {
@@ -137,11 +141,11 @@ async fn show(
     }
 }
 
-/// 把网页的数据写给程序，直到网页关闭连接。
+/// Writes the page's data to the program until the page closes the connection.
 async fn input(mut from_page: mpsc::UnboundedReceiver<Bytes>, mut writer: OwnedWriteHalf) {
     while let Some(data) = from_page.recv().await {
         if writer.write_all(&data).await.is_err() {
-            // 程序可能已经退出，但它最后的数据还要读完。
+            // The program may have exited already, but its last data still has to be read.
             return std::future::pending().await;
         }
     }
@@ -160,7 +164,7 @@ mod tests {
 
     use super::*;
 
-    /// waypipe 的开头，只有压缩方式有用
+    /// waypipe's header; only the compression method matters
     const GREETING: [u8; 16] = [0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
     #[tokio::test]

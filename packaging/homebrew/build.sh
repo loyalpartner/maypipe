@@ -1,22 +1,25 @@
 #!/bin/bash
-# 编译发布用的 bottle，并更新 Formula/maypipe.rb 里的版本和校验值。结果在 target/dist/。
+# Builds the bottle for a release and updates the version and checksum in Formula/maypipe.rb. The
+# result goes to target/dist/.
 #
-# 做成 bottle，是因为没有它时 Homebrew 按源码安装处理，会要求装有最新的命令行开发工具。
-# 把 waypipe 一起打包：Homebrew 不会自动信任别的第三方仓库里的依赖，做不到一条命令装好。
+# It has to be a bottle: without one, Homebrew treats this as building from source and requires
+# up-to-date command line developer tools.
+# waypipe is bundled because Homebrew does not automatically trust dependencies in other third-party
+# taps, so one command would not be enough to install everything.
 #
-# 发布（仓库要先公开，Homebrew 才能下载）：
-# 1. 改 crates/maypipe/Cargo.toml 的版本号，运行本脚本
-# 2. 把压缩包传到本仓库的 Release，标签为 v版本号
-# 3. 提交并推送 Formula/maypipe.rb
+# To release (the repository must be public for Homebrew to download from it):
+# 1. Change the version in crates/maypipe/Cargo.toml and run this script
+# 2. Upload the archive to a Release of this repository, tagged v plus the version
+# 3. Commit and push Formula/maypipe.rb
 #
-# 用户安装：
+# To install:
 #   brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
 #   brew install loyalpartner/maypipe/maypipe
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 if [[ $(uname -m) != arm64 ]]; then
-    echo "只能在 Apple 芯片的 Mac 上打包" >&2
+    echo "Packaging only works on Macs with Apple silicon" >&2
     exit 1
 fi
 
@@ -25,7 +28,7 @@ WAYPIPE_REPO=J-x-Z/waypipe-darwin
 WAYPIPE_COMMIT=b293606dc1ad88a14ac9409cb0d948a6ea901750
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/maypipe/Cargo.toml)
-# 文件名里的 sonoma 就是 macOS 14，表示它和更新的系统都能装。
+# sonoma in the file name is macOS 14, meaning it installs on that and anything newer.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 bottle=target/dist/maypipe-$version.arm64_sonoma.bottle.tar.gz
 formula=Formula/maypipe.rb
@@ -35,21 +38,22 @@ trap 'rm -rf "$work"' EXIT
 curl -fsSL "https://github.com/$WAYPIPE_REPO/archive/$WAYPIPE_COMMIT.tar.gz" | tar xz -C "$work"
 waypipe=$work/waypipe-darwin-$WAYPIPE_COMMIT
 
-# 程序里不留本机的路径。
+# Keep local paths out of the binaries.
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$work=/build"
 export CARGO_TARGET_DIR=$PWD/target/dist-build RUSTC_WRAPPER=
 PKG_CONFIG_PATH=$(brew --prefix lz4)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig
 export PKG_CONFIG_PATH
-# Rust 自带的 strip 偶尔生成没对齐的文件，系统会拒绝加载，所以后面改用系统的。
+# Rust's own strip occasionally produces misaligned files that the system refuses to load, so the
+# system's is used further down.
 export CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=false
 cargo build --release --locked -p maypipe
 (cd "$waypipe" &&
     cargo build --release --locked --no-default-features --features lz4,zstd)
 
-# 用到的开源库要求分发时附上许可证。
+# The open source libraries used require their licenses to be distributed along.
 licenses() {
     cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin |
-        jq -r '.packages[] | select(.source) | "\(.name) \(.version)（\(.license // "见下")）\t\(.manifest_path)"' |
+        jq -r '.packages[] | select(.source) | "\(.name) \(.version) (\(.license // "see below"))\t\(.manifest_path)"' |
         while IFS=$'\t' read -r package manifest; do
             printf '\n==== %s ====\n' "$package"
             find "$(dirname "$manifest")" -maxdepth 1 -type f \
@@ -57,7 +61,7 @@ licenses() {
         done
 }
 
-# 目录结构和安装后的 Cellar 一致。
+# The directory structure matches the installed Cellar.
 keg=$work/bottle/maypipe/$version
 mkdir -p "$keg"/{bin,libexec} target/dist
 cp "$CARGO_TARGET_DIR/release/"{maypipe,waypipe} "$keg/libexec/"
@@ -66,8 +70,9 @@ strip "$keg/libexec/"{maypipe,waypipe}
 "$keg/libexec/waypipe" --version
 cp LICENSE "$waypipe/LICENSE.GPLv3" "$keg/"
 { licenses; (cd "$waypipe" && licenses); } > "$keg/THIRD-PARTY-LICENSES"
-echo "waypipe 的源码: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT" > "$keg/WAYPIPE-SOURCE"
-# 用自带的 waypipe，不影响用户自己装的；仍可用同名环境变量换掉。
+echo "waypipe source: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT" > "$keg/WAYPIPE-SOURCE"
+# Uses the bundled waypipe without affecting one the user installed; the environment variable of the
+# same name still overrides it.
 cat > "$keg/bin/maypipe" <<'END'
 #!/bin/bash
 libexec=/opt/homebrew/opt/maypipe/libexec
@@ -76,7 +81,7 @@ exec "$libexec/maypipe" "$@"
 END
 chmod 755 "$keg/bin/maypipe"
 if grep -rqF "$HOME" "$keg"; then
-    echo "压缩包里有本机路径 $HOME" >&2
+    echo "The archive contains the local path $HOME" >&2
     exit 1
 fi
 

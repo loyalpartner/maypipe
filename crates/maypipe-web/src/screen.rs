@@ -1,8 +1,10 @@
-//! 读懂程序经 waypipe 发来的数据：画面留在这里，变了的部分另外发给网页；其余原样转发。
+//! Understands what programs send through waypipe: pictures stay here and their changed parts are
+//! sent to the page separately; everything else is passed on unchanged.
 //!
-//! 画面不跟着 Wayland 消息走，所以网络慢时可以跳过中间的几帧。只有窗口大小变了，才先发完整的
-//! 画面，再转发那次提交。给网页的画面装在 waypipe 没有用到的 `PICTURE` 消息里：
-//! surface 编号、宽、高、标志、范围的个数、各个范围（x、y、宽、高），然后是内容。
+//! Pictures do not travel with the Wayland messages, so frames can be skipped on slow networks.
+//! Only when a window's size changes is the full picture sent first, followed by that commit.
+//! Pictures for the page use the `PICTURE` message, which waypipe leaves unused: surface number,
+//! width, height, flags, number of areas, each area (x, y, width, height), then the content.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -29,7 +31,7 @@ const PICTURE: u32 = 31;
 
 const OPAQUE: u32 = 1;
 const VIDEO: u32 = 2;
-/// 新的一路视频的第一帧
+/// The first frame of a new video stream
 const KEY: u32 = 4;
 
 const GREETING: usize = 16;
@@ -37,22 +39,23 @@ const ZSTD: u32 = 3;
 const LEVEL: i32 = 3;
 const XRGB8888: [u32; 2] = [1, u32::from_le_bytes(*b"XR24")];
 
-/// 网页还没确认的画面最多这么多，再多只会增加延迟。
+/// At most this many pictures may be unacknowledged by the page; more would only add latency.
 const MAX_IN_FLIGHT: usize = 4;
 const MAX_BYTES_IN_FLIGHT: usize = 256 * 1024;
-/// waypipe 消息的长度只有 27 位。
+/// waypipe message lengths have only 27 bits.
 const MAX_MESSAGE: usize = 1 << 27;
 
-/// 网页发来的，与程序无关的消息。
+/// Messages from the page that are not meant for the program.
 #[derive(Debug, PartialEq)]
 pub enum Control {
-    /// 一份画面已经显示
+    /// One picture has been shown
     Shown,
-    /// 能不能播放视频
+    /// Whether video can be played
     Video(bool),
-    /// 画面全丢了，重新发
+    /// All pictures were lost, send them again
     Refresh,
-    /// 网页应程序的请求创建了 buffer，程序发来的数据里没有它的编号
+    /// The page created a buffer at the program's request; the program's own data does not include
+    /// its number
     Buffer { params: u32, buffer: u32 },
 }
 
@@ -72,7 +75,7 @@ impl Control {
 
 struct File {
     content: Vec<u8>,
-    /// 用着它的 pool 和 buffer 的个数
+    /// How many pools and buffers are using it
     users: usize,
 }
 
@@ -86,7 +89,7 @@ struct Buffer {
     opaque: bool,
 }
 
-/// 只记录和画面有关的对象。
+/// Only objects related to pictures are tracked.
 enum Object {
     Registry,
     Compositor,
@@ -109,7 +112,7 @@ impl Object {
 
 #[derive(Default)]
 struct Surface {
-    /// 下次提交时换成这个 buffer，0 表示不再显示
+    /// The next commit switches to this buffer; 0 means stop showing anything
     attached: Option<u32>,
     picture: Option<Picture>,
 }
@@ -118,12 +121,12 @@ pub struct Screen {
     input: BytesMut,
     greeted: bool,
     files: HashMap<i32, File>,
-    /// 已经收到、还没有被 Wayland 消息取走的文件
+    /// Files received but not yet claimed by a Wayland message
     queue: VecDeque<i32>,
     objects: BTreeMap<u32, Object>,
-    /// 上次发了哪个 surface 的画面
+    /// The surface whose picture was sent last
     last_sent: u32,
-    /// 编码服务的 socket
+    /// Socket of the encoding service
     encoder: Option<PathBuf>,
     page_plays_video: bool,
     in_flight: VecDeque<usize>,
@@ -146,7 +149,8 @@ impl Screen {
         })
     }
 
-    /// 处理程序发来的一段数据，返回要马上转给网页的内容。
+    /// Handles a chunk of data from the program and returns what must be passed on to the page
+    /// right away.
     pub fn receive(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
         self.input.extend_from_slice(data);
         let mut output = Vec::new();
@@ -155,7 +159,7 @@ impl Screen {
                 return Ok(output);
             }
             if word(&self.input, 0)? >> 8 & 7 != ZSTD {
-                return Err(invalid("远端的 waypipe 没有用 zstd"));
+                return Err(invalid("the remote waypipe does not use zstd"));
             }
             output.extend_from_slice(&self.input.split_to(GREETING));
             self.greeted = true;
@@ -164,7 +168,7 @@ impl Screen {
             let length = (header >> 5) as usize;
             let padded = length.next_multiple_of(4);
             if length < 4 {
-                return Err(invalid("waypipe 消息长度不对"));
+                return Err(invalid("wrong length of a waypipe message"));
             }
             if self.input.len() < padded {
                 break;
@@ -202,7 +206,8 @@ impl Screen {
                         apply_diff(&mut file.content, compressed, a, b)?;
                     }
                 }
-                // 内容不用给网页，但旧版 waypipe 要它数收到了几条消息；多数几条没有影响，少了不行。
+                // The page does not need this content, but older versions of waypipe expect it to
+                // count the messages it received. A few too many do no harm; too few do.
                 push_message(output, kind, &[&body[..4]]);
                 return Ok(());
             }
@@ -212,14 +217,14 @@ impl Screen {
         Ok(())
     }
 
-    /// 一串 Wayland 消息。
+    /// A run of Wayland messages.
     fn protocol(&mut self, body: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
         let mut forwarded = 0;
         let mut at = 0;
         while at < body.len() {
             let length = (word(&body[at..], 1)? >> 16) as usize;
             let message = body.get(at..at + length).filter(|message| message.len() >= 8);
-            let message = message.ok_or_else(|| invalid("Wayland 消息长度不对"))?;
+            let message = message.ok_or_else(|| invalid("wrong length of a Wayland message"))?;
             if let Some(picture) = self.request(message)? {
                 if forwarded < at {
                     push_message(output, PROTOCOL, &[&body[forwarded..at]]);
@@ -234,11 +239,12 @@ impl Screen {
         Ok(())
     }
 
-    /// 一条 Wayland 请求。窗口大小变了时返回完整的画面，要在这条请求之前发给网页。
+    /// One Wayland request. If the window's size changed, returns the full picture, which must
+    /// reach the page before this request.
     fn request(&mut self, message: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let id = word(message, 0)?;
         let header = word(message, 1)?;
-        // waypipe 借用请求编号的高 5 位，写明附带几个文件。
+        // waypipe borrows the top 5 bits of the opcode for the number of attached files.
         let opcode = header & 0x7ff;
         let files = header >> 11 & 31;
         let file = (0..files).map(|_| self.queue.pop_front()).last().flatten();
@@ -268,7 +274,7 @@ impl Screen {
                 self.objects.insert(arg(0)?, Object::Surface(Surface::default()));
             }
             (Some(Object::Shm), 0) => {
-                let file = file.ok_or_else(|| invalid("共享内存没有附带文件"))?;
+                let file = file.ok_or_else(|| invalid("shared memory without a file"))?;
                 self.hold(file);
                 self.objects.insert(arg(0)?, Object::Pool { file });
             }
@@ -289,7 +295,7 @@ impl Screen {
                 self.objects.insert(arg(0)?, params);
             }
             (Some(Object::Params { file: added, offset, stride, .. }), 1) => {
-                *added = file.ok_or_else(|| invalid("dmabuf 没有附带文件"))?;
+                *added = file.ok_or_else(|| invalid("dmabuf without a file"))?;
                 (*offset, *stride) = (size(1)?, size(2)?);
                 let added = *added;
                 self.hold(added);
@@ -320,7 +326,8 @@ impl Screen {
         let mut picture = surface.picture.take();
         let Some(&Object::Buffer(buffer)) = self.objects.get(&attached) else { return Ok(None) };
         let source = self.files.get(&buffer.file).and_then(|file| buffer.content(&file.content));
-        let source = source.ok_or_else(|| invalid("画面的大小不对，或超出了共享内存"))?;
+        let source =
+            source.ok_or_else(|| invalid("the picture has a wrong size or exceeds its shared memory"))?;
         let Buffer { width, height, stride, opaque, .. } = buffer;
         let now = Instant::now();
         let mut first = None;
@@ -361,7 +368,7 @@ impl Screen {
         }
     }
 
-    /// 下一份要发给网页的画面；没有的话，返回什么时候再来看。
+    /// The next picture for the page, or else when to look again.
     pub async fn next(&mut self) -> io::Result<Result<Vec<u8>, Option<Instant>>> {
         let waiting = self.in_flight.iter().sum::<usize>();
         if self.in_flight.len() >= MAX_IN_FLIGHT || waiting >= MAX_BYTES_IN_FLIGHT {
@@ -369,7 +376,7 @@ impl Screen {
         }
         let now = Instant::now();
         let mut later: Option<Instant> = None;
-        // 从上次的下一个开始，免得一直在变的窗口占住所有机会。
+        // Start after the last one, so that a window that keeps changing does not take every turn.
         let after = self.objects.range(self.last_sent + 1..).chain(self.objects.range(..=self.last_sent));
         let surfaces: Vec<u32> =
             after.filter(|(_, object)| matches!(object, Object::Surface(_))).map(|(&id, _)| id).collect();
@@ -389,7 +396,7 @@ impl Screen {
                     Update::Video(rects) => match encode(picture, encoder).await {
                         Ok((frame, flags)) => break Some(message(id, picture, flags, &rects, &frame)),
                         Err(err) => {
-                            eprintln!("视频编码: {err}，暂时改用无损");
+                            eprintln!("video encoding: {err}; using lossless updates for now");
                             picture.video_failed(now);
                         }
                     },
@@ -415,7 +422,7 @@ impl Screen {
         }
     }
 
-    /// 删除对象，没人用的文件也一起删掉。
+    /// Deletes an object, along with any file nobody uses any more.
     fn remove(&mut self, id: u32) {
         let file = match self.objects.remove(&id) {
             Some(
@@ -461,7 +468,7 @@ fn lossless(
 ) -> io::Result<Vec<u8>> {
     let message = message(id, picture, 0, rects, &compressor.compress(&picture.copy(rects))?);
     if message.len() >= MAX_MESSAGE {
-        return Err(invalid("画面太大"));
+        return Err(invalid("the picture is too large"));
     }
     Ok(message)
 }
@@ -487,22 +494,23 @@ fn push_message(output: &mut Vec<u8>, kind: u32, parts: &[&[u8]]) {
 }
 
 fn fill(content: &mut [u8], compressed: &[u8], start: usize, end: usize) -> io::Result<()> {
-    let target = content.get_mut(start..end).ok_or_else(|| invalid("内容超出了文件"))?;
+    let target = content.get_mut(start..end).ok_or_else(|| invalid("the content exceeds the file"))?;
     if zstd::bulk::decompress_to_buffer(compressed, target)? != target.len() {
-        return Err(invalid("解压出的长度不对"));
+        return Err(invalid("wrong length after decompression"));
     }
     Ok(())
 }
 
-/// 差异由若干段组成，每段是起止位置（以 4 字节为单位）加新内容；最后是文件末尾不足一块的部分。
+/// A diff consists of segments, each with start and end positions (in units of 4 bytes) and the new
+/// content, followed by the tail of the file that does not fill a whole unit.
 fn apply_diff(content: &mut [u8], compressed: &[u8], length: usize, trailing: usize) -> io::Result<()> {
-    let out_of_range = || invalid("差异超出了文件");
+    let out_of_range = || invalid("the diff exceeds the file");
     if length > content.len().saturating_mul(3).saturating_add(64) || trailing > content.len() {
         return Err(out_of_range());
     }
     let diff = zstd::bulk::decompress(compressed, length + trailing)?;
     if diff.len() != length + trailing {
-        return Err(invalid("解压出的长度不对"));
+        return Err(invalid("wrong length after decompression"));
     }
     let (mut diff, tail) = diff.split_at(length);
     while !diff.is_empty() {
@@ -518,7 +526,7 @@ fn apply_diff(content: &mut [u8], compressed: &[u8], length: usize, trailing: us
 }
 
 fn word(data: &[u8], index: usize) -> io::Result<u32> {
-    let bytes = data.get(index * 4..index * 4 + 4).ok_or_else(|| invalid("消息不完整"))?;
+    let bytes = data.get(index * 4..index * 4 + 4).ok_or_else(|| invalid("incomplete message"))?;
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
@@ -544,7 +552,7 @@ mod tests {
         output
     }
 
-    /// 一条 Wayland 请求，`files` 是附带的文件数。
+    /// One Wayland request; `files` is the number of attached files.
     fn request(id: u32, opcode: u32, files: u32, body: &[u32]) -> Vec<u8> {
         let length = 8 + body.len() as u32 * 4;
         [words(&[id, length << 16 | files << 11 | opcode]), words(body)].concat()
@@ -563,7 +571,7 @@ mod tests {
     const POOL: u32 = 11;
     const BUFFER: u32 = 12;
 
-    /// 有一个窗口，内容全是 1。
+    /// Has one window whose content is all 1s.
     fn start() -> (Screen, Vec<(u32, Vec<u8>)>) {
         let mut screen = Screen::new(None).unwrap();
         let mut stream = words(&[ZSTD << 8, 0, 0, 0]);
@@ -583,7 +591,7 @@ mod tests {
             request(SURFACE, COMMIT, 0, &[]),
         ];
         stream.extend(frame(PROTOCOL, &[&messages.concat()]));
-        // 不管怎么分段，结果都一样
+        // The result is the same however the data is split
         let output = stream.chunks(7).flat_map(|part| screen.receive(part).unwrap()).collect::<Vec<_>>();
         (screen, split(&output[GREETING..]))
     }
@@ -613,12 +621,12 @@ mod tests {
         let (screen, messages) = start();
         let kinds: Vec<_> = messages.iter().map(|(kind, _)| *kind).collect();
         assert_eq!(kinds, [OPEN_FILE, FILL, INJECT, PROTOCOL, PICTURE, PROTOCOL]);
-        assert_eq!(messages[1].1, words(&[7])); // 内容不再转发
+        assert_eq!(messages[1].1, words(&[7])); // the content is no longer forwarded
         assert_eq!(messages[5].1, request(SURFACE, COMMIT, 0, &[]));
         let (head, content) = messages[4].1.split_at(36);
         assert_eq!(head, words(&[SURFACE, WIDTH, HEIGHT, OPAQUE, 1, 0, 0, WIDTH, HEIGHT]));
         assert_eq!(zstd::bulk::decompress(content, SIZE as usize).unwrap(), vec![1; SIZE as usize]);
-        assert_eq!(screen.files[&7].users, 1); // pool 已经删了，buffer 还在用
+        assert_eq!(screen.files[&7].users, 1); // the pool is gone, but the buffer is still in use
     }
 
     #[tokio::test]
@@ -636,7 +644,7 @@ mod tests {
         let pixels = zstd::bulk::decompress(&picture[36..], 64 * 64 * 4).unwrap();
         assert_eq!(pixels[..8], [4, 0, 0, 0, 1, 1, 1, 1]);
         screen.control(Control::Shown);
-        assert_eq!(screen.next().await.unwrap(), Err(None)); // 没有要补的了
+        assert_eq!(screen.next().await.unwrap(), Err(None)); // nothing left to repair
     }
 
     #[tokio::test]

@@ -1,7 +1,8 @@
-//! text-input-v3 协议：告诉我们远端的输入框在哪，并把输入法的结果作为文字发过去。
+//! The text-input-v3 protocol: tells us where the remote text field is, and sends it the input
+//! method's results as text.
 //!
-//! Smithay 自带的实现要求另有一个 Wayland 输入法客户端，没有就丢弃所有请求；
-//! 我们的输入法是 macOS 自己的，所以协议在这里实现。
+//! Smithay's own implementation needs a separate Wayland input method client and drops all requests
+//! without one. Our input method is macOS's, so the protocol is implemented here.
 
 use std::os::unix::net::UnixStream;
 
@@ -26,14 +27,14 @@ use crate::{
     wayland::state::App,
 };
 
-/// 输入法一次操作的结果。
+/// The result of one input method action.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Composition {
-    /// 确定下来的文字。
+    /// Committed text.
     pub commit: String,
-    /// 还在拼写的文字，空表示没有。
+    /// Text still being composed; empty if there is none.
     pub preedit: String,
-    /// 光标或选中部分在 `preedit` 里的字节范围。
+    /// The cursor or selection in `preedit`, as a range of bytes.
     pub cursor: (usize, usize),
 }
 
@@ -41,9 +42,10 @@ pub struct Composition {
 pub struct TextInputs {
     inputs: Vec<TextInput>,
     focus: Option<WlSurface>,
-    /// 到主进程里 IBus 服务的连接，X11 程序经它输入；没开 `--xwls` 时没有。
+    /// The connection to the IBus service in the main process, used by X11 programs for input;
+    /// absent without `--xwls`.
     pub ibus: Option<UnixStream>,
-    /// 正在经 IBus 接收文字的输入框。
+    /// The text field receiving text over IBus.
     ibus_input: Option<ibus::Input>,
 }
 
@@ -54,17 +56,18 @@ struct TextInput {
 
 #[derive(Default)]
 struct InputState {
-    /// 收到过多少次 commit；`done` 要带上它，程序据此判断结果是否过时。
+    /// How many commits were received. `done` must carry it so that the program can tell whether a
+    /// result is outdated.
     serial: u32,
     enabled: bool,
-    /// 远端正显示着拼写内容。
+    /// The remote side is showing composed text.
     composing: bool,
     current: Settings,
     pending: Settings,
     pending_enable: Option<bool>,
 }
 
-/// 程序对输入框的描述。
+/// The program's description of its text field.
 #[derive(Default, Clone, PartialEq)]
 struct Settings {
     cursor: Option<Rectangle<i32, Logical>>,
@@ -72,11 +75,13 @@ struct Settings {
 }
 
 impl InputState {
-    /// 应用程序提交的描述，返回要不要立刻应答。
+    /// Applies the description the program committed. Returns whether to answer right away.
     ///
-    /// Chrome 收到应答才会发下一批描述，不应答就一直不知道光标在哪。但有两种情况不能应答：
-    /// - 没有变化：GTK 每次收到应答都会再提交，会没完没了。
-    /// - 拼写中：不带拼写内容的 done 会把它清掉；反正下一个按键就会应答。
+    /// Chrome only sends its next description after an answer; without one we would never learn
+    /// where the cursor is. There are two cases where we must not answer:
+    /// - Nothing changed: GTK commits again after every answer, so this would never end.
+    /// - While composing: a done without composed text would clear it, and the next key is answered
+    ///   anyway.
     fn commit(&mut self) -> bool {
         self.serial = self.serial.wrapping_add(1);
         let before = self.current.clone();
@@ -84,7 +89,8 @@ impl InputState {
         if let Some(enable) = enable {
             self.enabled = enable;
             self.composing &= enable;
-            self.current = Settings::default(); // 协议规定 enable 会清掉之前的描述
+            // the protocol says enable resets the earlier description
+            self.current = Settings::default();
         }
         let pending = std::mem::take(&mut self.pending);
         self.current.cursor = pending.cursor.or(self.current.cursor);
@@ -93,12 +99,12 @@ impl InputState {
         changed && self.enabled && !self.composing
     }
 
-    /// 失去焦点后程序须重新 enable，只有计数延续。
+    /// After losing focus the program has to enable it again; only the count carries on.
     fn reset(&mut self) {
         *self = Self { serial: self.serial, ..Default::default() };
     }
 
-    /// 密码框不经过输入法。
+    /// Password fields bypass the input method.
     fn wants_ime(&self) -> bool {
         self.enabled && !matches!(self.current.purpose, Some(ContentPurpose::Password | ContentPurpose::Pin))
     }
@@ -118,7 +124,7 @@ impl TextInputs {
 }
 
 impl App {
-    /// 跟随键盘焦点。
+    /// Follows the keyboard focus.
     pub fn focus_text_input(&mut self, focus: Option<&WlSurface>) {
         if self.text_inputs.focus.as_ref() == focus {
             return;
@@ -138,16 +144,16 @@ impl App {
         self.sync_ime();
     }
 
-    /// 把输入法的结果发给当前输入框。
+    /// Sends the input method's result to the current text field.
     pub fn compose(&mut self, composition: &Composition) {
         let Some(input) = self.text_inputs.focused().find(|t| t.state.wants_ime()) else {
             if let Some(Err(err)) = self.text_inputs.ibus.as_mut().map(|s| ibus::send_line(s, composition)) {
-                tracing::warn!("发送文字失败: {err}");
+                tracing::warn!("failed to send text: {err}");
             }
             return;
         };
         let Composition { commit, preedit, cursor } = composition;
-        // 每次 done 都会清掉上一次的 preedit，所以没有拼写内容时不发就是清除。
+        // Every done clears the previous preedit, so sending none clears it.
         if !preedit.is_empty() {
             input.resource.preedit_string(Some(preedit.clone()), cursor.0 as i32, cursor.1 as i32);
         }
@@ -158,22 +164,24 @@ impl App {
         input.resource.done(input.state.serial);
     }
 
-    /// 用 IBus 的输入框变了，`None` 表示没在输入。
+    /// The text field using IBus changed; `None` means nothing is being entered.
     pub fn set_ibus_input(&mut self, input: Option<ibus::Input>) {
         self.text_inputs.ibus_input = input;
         self.sync_ime();
     }
 
-    /// IBus 的坐标是像素，换成 surface 坐标。
+    /// IBus coordinates are in pixels; convert them to surface coordinates.
     ///
-    /// X11 程序给的是屏幕坐标，但 xwayland-satellite 把窗口都放在屏幕左上角，所以也只差缩放倍数。
+    /// X11 programs give screen coordinates, but xwayland-satellite puts every window in the
+    /// top-left corner of the screen, so they also differ only by the scale.
     fn ibus_cursor(&self, input: &ibus::Input) -> Option<Rectangle<i32, Logical>> {
         let (x, y, w, h) = input.cursor?;
         let scale = self.output.current_scale().integer_scale();
         Some(Rectangle::new((x / scale, y / scale).into(), (w / scale, h / scale).into()))
     }
 
-    /// 告诉 Mac 输入法现在能不能输入文字、候选框该放在哪。
+    /// Tells the Mac's input method whether text can be entered now and where the candidate window
+    /// belongs.
     pub fn sync_ime(&mut self) {
         let ibus = self.text_inputs.ibus_input.as_ref().map(|input| self.ibus_cursor(input));
         let input = self.text_inputs.focused().find(|t| t.state.wants_ime());
@@ -182,12 +190,14 @@ impl App {
         let target = cursor.zip(win).and_then(|(cursor, win)| {
             let view = win.native.as_ref()?.view.clone();
             let rect = match cursor {
-                // 协议给的是 surface 坐标，视图从 geometry 的左上角开始。
+                // The protocol uses surface coordinates, while the view starts at the geometry's
+                // top-left corner.
                 Some(rect) => NSRect::new(
                     NSPoint::new((rect.loc.x - win.geo.loc.x) as f64, (rect.loc.y - win.geo.loc.y) as f64),
                     NSSize::new(rect.size.w as f64, rect.size.h as f64),
                 ),
-                // 程序没说光标在哪：候选框放在窗口左下角。
+                // The program did not say where the cursor is: put the candidate window in the
+                // window's bottom-left corner.
                 None => NSRect::new(NSPoint::new(0.0, view.bounds().size.height), NSSize::ZERO),
             };
             Some(ime::Target { view, cursor: rect })
@@ -219,7 +229,7 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for App {
         _: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        // 只有一个 seat，不用区分。
+        // There is only one seat, so no need to tell them apart.
         if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
             let resource = data_init.init(id, ());
             let focus = app.text_inputs.focus.as_ref().filter(|s| s.is_alive());
@@ -253,9 +263,10 @@ impl Dispatch<ZwpTextInputV3, ()> for App {
             Request::Commit => {
                 if state.commit() {
                     resource.done(state.serial);
-                    // GPUI 启用时还没有键盘焦点，报不出光标位置，要到收到拼写内容才补报，
-                    // 那时候选框已经摆错了地方。补一份空的拼写内容让它现在就报；
-                    // 它只在序号和上次相同时才提交，所以另发一次 done。
+                    // GPUI cannot report the cursor if it has no keyboard focus yet when enabling,
+                    // and only does so once it receives composed text, when the candidate window is
+                    // already in the wrong place. Send an empty composition to make it report now.
+                    // It only commits if the serial is the same as last time, hence the extra done.
                     if state.current.cursor.is_none() {
                         resource.preedit_string(Some(String::new()), 0, 0);
                         resource.done(state.serial);
@@ -263,7 +274,8 @@ impl Dispatch<ZwpTextInputV3, ()> for App {
                 }
                 app.sync_ime();
             }
-            // 光标前后的文字用不上：Mac 输入法只在重新转换已有文字时需要它。
+            // The text around the cursor is not used: the Mac's input method only needs it to
+            // reconvert existing text.
             _ => {}
         }
     }
@@ -293,7 +305,7 @@ mod tests {
     #[test]
     fn only_changes_are_answered() {
         let mut state = InputState::default();
-        assert!(!state.commit()); // 还没启用
+        assert!(!state.commit()); // not enabled yet
         assert!(state.enable(true));
         assert!(state.move_cursor(5));
         assert!(!state.move_cursor(5));
@@ -308,7 +320,8 @@ mod tests {
         state.enable(true);
         state.composing = true;
         assert!(!state.move_cursor(5));
-        assert!(!state.enable(true)); // 有的程序拼写中会再次 enable，拼写内容仍在
+        // some programs enable again while composing, and the composed text is still there
+        assert!(!state.enable(true));
         state.enable(false);
         assert!(state.enable(true));
     }

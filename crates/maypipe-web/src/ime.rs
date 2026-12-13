@@ -1,6 +1,8 @@
-//! 在网页和远端桌面里的输入法之间转发，两边都是一条消息（一行）一段 JSON。
+//! Relays between the page and the input method inside the remote desktop. Both sides send one JSON
+//! object per message (line).
 //!
-//! 桌面只是把自己显示成一个窗口，网页看不到里面的输入框，所以要另外连到它的输入法。
+//! A desktop shows itself as a single window, so the page cannot see the text fields inside it and
+//! has to connect to its input method separately.
 
 use std::{io, path::Path, time::Duration};
 
@@ -14,7 +16,8 @@ use tokio::{
 
 const RETRY: Duration = Duration::from_secs(1);
 
-/// 一直转发到有一边断开。输入法可能比网页启动得晚，先等它。
+/// Relays until either side disconnects. The input method may start later than the page, so wait
+/// for it first.
 pub async fn relay(mut page: WebSocket, path: &Path) -> io::Result<()> {
     let socket = loop {
         match UnixStream::connect(path).await {

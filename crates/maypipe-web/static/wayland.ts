@@ -1,14 +1,14 @@
-// Wayland 消息的编码、解码和分发，与具体功能无关。
+// Encodes, decodes and dispatches Wayland messages, independent of any particular feature.
 import { PROTOCOL } from "./protocol.ts";
 import type { File, Outgoing, Waypipe } from "./waypipe.ts";
 
 const SERVER_IDS = 0xff000000;
-// waypipe 借用请求编号的高 5 位，写明这条消息附带几个文件。
+// waypipe borrows the top 5 bits of the opcode for the number of files attached to the message.
 const OPCODE = 0x7ff, FILE_COUNT_SHIFT = 11;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// ---- 由协议表推出的类型 ----
+// ---- Types derived from the protocol tables ----
 
 type Tables = typeof PROTOCOL;
 export type Interface = keyof Tables;
@@ -18,7 +18,7 @@ type Event<T extends Interface> = Tables[T]["events"][number];
 type Named<M, Name> = Extract<M, readonly [Name, ...unknown[]]>;
 export type EventName<T extends Interface> = Event<T>[0];
 
-/** 协议表没有写明对象参数是什么接口，由处理的地方标注。 */
+/** The tables do not say which interface an object argument has; the handlers annotate it. */
 type AnyObject = any;
 interface Values<New, FileContent> {
   i: number;
@@ -30,7 +30,7 @@ interface Values<New, FileContent> {
   h: FileContent;
   n: New;
 }
-/** 如 `"us"` 对应 `[number, string]`。 */
+/** For example, `"us"` becomes `[number, string]`. */
 type Args<Types extends string, V> = Types extends `${infer First extends keyof V & string}${infer Rest}`
   ? [V[First], ...Args<Rest, V>]
   : [];
@@ -43,18 +43,18 @@ type RequestArgs<M> = M extends readonly [string, infer Types extends string, in
     ? Args<Types, Values<number, File>>
     : never;
 
-/** `handlers[接口][请求](对象, ...参数)` */
+/** `handlers[interface][request](object, ...arguments)` */
 export type Handlers = {
   [T in Interface]?: {
     [Name in Request<T>[0]]?: (object: Resource<T>, ...args: RequestArgs<Named<Request<T>, Name>>) => unknown;
   };
 };
 
-/** 各接口的对象上另外保存的状态，由用到的模块补充。 */
+/** Extra state kept on the objects of each interface, declared by the modules that use it. */
 export interface State {}
 export type Resource<T extends Interface = Interface> = BaseResource<T> & (T extends keyof State ? State[T] : unknown);
 
-// ---- 实现 ----
+// ---- Implementation ----
 
 class BaseResource<T extends Interface> {
   client: Client;
@@ -69,12 +69,12 @@ class BaseResource<T extends Interface> {
     this.version = version;
   }
 
-  /** 对象销毁后，编号可能已被程序用在新对象上。 */
+  /** Once an object is destroyed, the program may already have reused its number for a new one. */
   get alive() {
     return (this.client.objects.get(this.id) as unknown) === this;
   }
 
-  /** 发送事件，参数顺序同协议；文件参数见 `Outgoing`。 */
+  /** Sends an event with arguments in protocol order; for files see `Outgoing`. */
   send<Name extends EventName<T>>(name: Name, ...args: EventArgs<Named<Event<T>, Name>>) {
     if (!this.alive) return;
     const events: readonly Message[] = PROTOCOL[this.type].events;
@@ -92,7 +92,7 @@ class BaseResource<T extends Interface> {
 
 export class Client {
   waypipe: Pick<Waypipe, "postMessages" | "fill">;
-  /** 发给转发程序而不是程序的消息 */
+  /** A message for the forwarder rather than the program */
   control: (...words: number[]) => void;
   handlers: Handlers;
   objects = new Map<number, Resource>();
@@ -112,7 +112,7 @@ export class Client {
     return resource;
   }
 
-  /** 由这边而不是程序发起的对象。 */
+  /** An object created by this side rather than the program. */
   create<T extends Interface>(type: T, version: number) {
     return this.add(this.nextId++, type, version);
   }
@@ -125,7 +125,7 @@ export class Client {
     const resource = this.objects.get(view.getUint32(0, true));
     const opcode = view.getUint16(4, true) & OPCODE;
     const request: Message | undefined = resource && PROTOCOL[resource.type].requests[opcode];
-    if (!resource || !request) return console.warn("不认识的请求", resource?.type, opcode);
+    if (!resource || !request) return console.warn("unknown request", resource?.type, opcode);
     const [name, types, creates, destroys] = request;
 
     let at = 8;
@@ -150,7 +150,7 @@ export class Client {
     const handlers = this.handlers[resource.type] as Record<string, (...args: unknown[]) => unknown> | undefined;
     const handler = handlers?.[name];
     if (handler) handler(resource, ...args);
-    else if (!destroys) console.debug("没有处理", resource.type, name, ...args);
+    else if (!destroys) console.debug("not handled", resource.type, name, ...args);
     if (destroys) resource.remove();
   }
 

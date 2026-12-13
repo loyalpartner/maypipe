@@ -1,4 +1,4 @@
-// 模拟浏览器环境，并提供一个直接调用合成器的 Wayland 程序。
+// A fake browser environment, plus a Wayland program that calls the compositor directly.
 globalThis.devicePixelRatio = 1;
 globalThis.ImageData ??= class {
   constructor(width, height) {
@@ -33,7 +33,7 @@ export function start(options) {
   const canvas = Object.assign(new Target(), { clientWidth: 1000, clientHeight: 800, setPointerCapture() {} });
   const renderer = {
     canvas,
-    painted: [], // 画了什么：[贴图, 像素或视频的一帧, 范围]
+    painted: [], // what was drawn: [texture, pixels or video frame, areas]
     create: (width, height, opaque) => ({ width, height, opaque }),
     upload(texture, pixels, rects) {
       this.painted.push([texture, pixels, rects]);
@@ -66,15 +66,15 @@ export function start(options) {
 class Program {
   constructor(compositor) {
     this.compositor = compositor;
-    this.controls = []; // 发给转发程序的消息
+    this.controls = []; // messages for the forwarder
     this.client = compositor.addClient(
       { postMessages() {}, fill: (file, bytes) => (file.received = new TextDecoder().decode(bytes)) },
       (...words) => this.controls.push(words),
     );
     this.nextId = 2;
-    this.events = []; // 收到的事件：[对象, 名称, ...参数]
+    this.events = []; // events received: [object, name, ...arguments]
     this.seat = this.add("wl_seat", 9);
-    this.offers = new Map(); // 剪贴板：对象 → 能给出的类型
+    this.offers = new Map(); // clipboard: object → types it can provide
     const create = this.client.create.bind(this.client);
     this.client.create = (type, version) => {
       const object = create(type, version);
@@ -112,7 +112,7 @@ class Program {
     return this.create(type, this.seat, type === "wl_pointer" ? "get_pointer" : "get_keyboard");
   }
 
-  /** 准备好要复制的内容，还没有放进剪贴板。 */
+  /** Prepares content to copy, without putting it on the clipboard yet. */
   copied(mimes) {
     const source = this.create("wl_data_source", this.add("wl_data_device_manager", 3), "create_data_source");
     for (const mime of mimes) this.request(source, "offer", mime);
@@ -129,12 +129,12 @@ class Program {
     this.request(surface, "commit");
   }
 
-  /** 转发程序发来的画面。 */
+  /** A picture from the forwarder. */
   update(surface, update) {
     this.compositor.update(this.client, { surface: surface.id, opaque: true, video: false, key: false, ...update });
   }
 
-  /** 新窗口；给了大小就立刻画出来。 */
+  /** A new window, drawn right away if a size is given. */
   window(width, height) {
     const surface = this.surface();
     const xdg = this.add("xdg_surface");
@@ -148,7 +148,7 @@ class Program {
     return window;
   }
 
-  /** 某个对象收到的 `name` 事件的参数。 */
+  /** The arguments of the `name` events an object received. */
   received(object, name) {
     return this.events.filter((event) => event[0] === object && event[1] === name).map((event) => event.slice(2));
   }

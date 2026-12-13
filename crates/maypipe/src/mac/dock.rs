@@ -1,4 +1,5 @@
-//! 程序在 Dock 和 Cmd+Tab 里的样子：用远端程序自己的名称和图标，图标带 maypipe 角标。
+//! How the program appears in the Dock and Cmd+Tab: with the remote program's own name and icon,
+//! plus a maypipe badge.
 
 use std::{
     collections::HashMap,
@@ -22,14 +23,16 @@ use crate::{
     wayland::state::App,
 };
 
-/// 第一次启动某个程序时，最多等这么久去取它的名称；之后有缓存，不用等。
+/// When a program is started for the first time, wait at most this long for its name; later it is
+/// cached.
 const NAME_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Dock {
-    /// 到远端的 ssh 参数（选项加主机），经 WebSocket 连接时是网址。
-    /// 都不是时没有，用 app_id 和默认图标。
+    /// The ssh arguments for reaching the remote machine (options and host), or the address for
+    /// WebSocket connections. Absent otherwise, in which case the app_id and the default icon are
+    /// used.
     pub remote: Option<Vec<OsString>>,
-    /// app_id → 图标。`None` 表示正在取。
+    /// app_id → icon. `None` means it is being fetched.
     icons: HashMap<String, Option<Retained<NSImage>>>,
     shown: Option<String>,
     loaded: (Sender<Loaded>, Receiver<Loaded>),
@@ -42,9 +45,11 @@ impl Dock {
         Self { remote, icons: HashMap::new(), shown: None, loaded: channel() }
     }
 
-    /// 在后台取名称和图标，结果进 `loaded`，并用事件通知主线程。
+    /// Fetches the name and icon in the background, puts the result in `loaded` and notifies the
+    /// main thread with an event.
     ///
-    /// 有缓存就先用，同时再取一次新的：远端可能换了图标主题，或者更新了程序。
+    /// Uses the cache first if there is one and fetches again at the same time: the remote side may
+    /// have changed its icon theme or updated the program.
     fn request(&mut self, app_id: &str) {
         self.icons.insert(app_id.to_owned(), None);
         let (app_id, ssh, tx) = (app_id.to_owned(), self.remote.clone(), self.loaded.0.clone());
@@ -68,17 +73,19 @@ impl Dock {
 
     fn store_icon(&mut self, app_id: String, info: &AppInfo) {
         if self.shown.as_ref() == Some(&app_id) {
-            self.shown = None; // 换成新的
+            self.shown = None; // replace with the new one
         }
         self.icons.insert(app_id, icon::with_badge(&info.icon).or_else(icon::mascot));
     }
 }
 
 impl App {
-    /// 程序第一次请求窗口时调用：确定应用名称，然后启动 AppKit。
+    /// Called when the program first asks for a window: settles the application's name, then starts
+    /// AppKit.
     ///
-    /// 应用名称只在进程向系统登记时读一次。AppKit 启动时会登记，
-    /// `NSScreen` 和键盘布局接口也会，所以都要放到改名之后。
+    /// The name is only read once, when the process registers with the system. Starting AppKit
+    /// registers it, and so do `NSScreen` and the keyboard layout functions, so all of those have
+    /// to come after renaming.
     pub fn start_app_kit(&mut self, i: usize) {
         let name = safe_app_id(&self.windows[i]).map(|app_id| self.load_app_name(app_id));
         display::set_app_name(name.as_deref().unwrap_or("maypipe"));
@@ -86,7 +93,8 @@ impl App {
         self.follow_mac_layout();
     }
 
-    /// 等待取回名称；取不到时用 app_id 的最后一段：org.gnome.Console → Console。
+    /// Waits for the name; without one, uses the last part of the app_id: org.gnome.Console →
+    /// Console.
     fn load_app_name(&mut self, app_id: String) -> String {
         self.dock.request(&app_id);
         let fallback = app_id.rsplit('.').next().unwrap_or(&app_id).to_owned();
@@ -99,12 +107,14 @@ impl App {
         }
     }
 
-    /// 让 Dock 图标跟上当前窗口所属的程序。
+    /// Makes the Dock icon match the program the current window belongs to.
     ///
-    /// 窗口全关时不从 Dock 隐藏：程序常常关掉启动窗口、紧接着开主窗口，而刚隐藏就重新显示，
-    /// macOS 会丢掉自定义图标。
+    /// Does not leave the Dock when all windows are closed: programs often close a splash screen
+    /// right before opening the main window, and macOS loses the custom icon when hiding is
+    /// followed immediately by showing.
     pub fn update_dock(&mut self) {
-        // 窗口出现时不一定拿得到焦点，这时用任一窗口的图标，不能留着通用图标。
+        // A new window does not always get focus. Use any window's icon then, rather than keeping
+        // the generic one.
         let key = self.key_window.and_then(|id| self.win(id));
         let Some(win) = key.or_else(|| self.windows.iter().find(|w| is_shown(w))) else { return };
         let Some(app_id) = safe_app_id(win).filter(|id| self.dock.shown.as_ref() != Some(id)) else { return };
@@ -127,7 +137,8 @@ impl App {
     }
 }
 
-/// app_id 来自远端程序，会用作文件名和脚本参数，含有其他字符的一律不用。
+/// The app_id comes from the remote program and is used as a file name and script argument, so
+/// reject anything with other characters.
 fn safe_app_id(win: &Win) -> Option<String> {
     let valid = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let app_id = app_id_of(win.surface());

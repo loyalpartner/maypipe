@@ -1,4 +1,4 @@
-//! Homebrew 的库目录不在默认链接路径里，这里帮 libxkbcommon 找到它。
+//! Homebrew's library directory is not on the default link path, so help find libxkbcommon there.
 use std::process::Command;
 
 fn output(cmd: &str, args: &[&str]) -> Option<String> {
@@ -13,6 +13,6 @@ fn main() {
         .or_else(|| output("brew", &["--prefix", "libxkbcommon"]).map(|p| p + "/lib"));
     match dir {
         Some(dir) => println!("cargo:rustc-link-search=native={dir}"),
-        None => println!("cargo:warning=找不到 libxkbcommon，请先执行: brew install libxkbcommon"),
+        None => println!("cargo:warning=libxkbcommon not found; run: brew install libxkbcommon"),
     }
 }

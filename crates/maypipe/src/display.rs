@@ -1,6 +1,7 @@
-//! 显示进程：为一个远端程序服务的小 compositor，连接断开就退出。
+//! The display process: a small compositor for one remote program, which exits when the connection
+//! closes.
 //!
-//! 每个程序单独一个进程，macOS 才会给它单独的 Dock 图标和 Cmd+Tab 项。
+//! macOS only gives a program its own Dock icon and Cmd+Tab entry if it has its own process.
 
 use std::{
     convert::Infallible,
@@ -29,20 +30,24 @@ use crate::{
     wayland::state::{App, ClientState},
 };
 
-/// 内部子命令，只由 [`spawn`] 使用。stdin 是客户端的连接，stdout 是到 IBus 服务的连接
-/// （没有则是 /dev/null）。后面跟到远端的 ssh 参数，可以为空。
+/// An internal subcommand, only used by [`spawn`]. stdin is the client's connection, stdout the
+/// connection to the IBus service (or /dev/null). The ssh arguments for reaching the remote machine
+/// follow, and may be empty.
 pub const SUBCOMMAND: &str = "__display";
 
-/// 显示进程所在目录的前缀，用来确认自己是 [`spawn`] 建的副本。
+/// Prefix of the directory a display process runs from, used to confirm that it is a copy made by
+/// [`spawn`].
 const DIR_PREFIX: &str = "display-";
 
-/// 窗口外观的文件名，在会话目录里；路径用同名的环境变量告诉显示进程。
+/// File name of the window appearance in the session directory. Display processes get the path from
+/// the environment variable of the same name.
 pub const APPEARANCE: &str = "MAYPIPE_APPEARANCE";
 
-/// 会话目录里有这个文件，表示和远端断开了，正在重连。
+/// This file in the session directory means the remote side is disconnected and we are
+/// reconnecting.
 const DISCONNECTED: &str = "disconnected";
 
-/// 由主进程调用，让所有窗口显示或去掉断线提示。
+/// Called by the main process to show or remove the disconnected notice on all windows.
 pub fn set_disconnected(session_dir: &Path, disconnected: bool) -> io::Result<()> {
     let path = session_dir.join(DISCONNECTED);
     if disconnected {
@@ -52,10 +57,11 @@ pub fn set_disconnected(session_dir: &Path, disconnected: bool) -> io::Result<()
     }
 }
 
-/// 由主进程调用：启动一个显示进程，把客户端连接作为它的 stdin 交过去。
+/// Called by the main process to start a display process, with the client's connection as its
+/// stdin.
 ///
-/// 显示进程从 `session_dir` 里的一份副本启动，这样它可以给自己改名，见 [`set_app_name`]。
-/// 返回的目录要留到它退出。
+/// It runs from a copy in `session_dir` so that it can rename itself, see [`set_app_name`]. The
+/// returned directory must be kept until it exits.
 pub fn spawn(
     session_dir: &Path,
     stream: UnixStream,
@@ -75,46 +81,48 @@ pub fn spawn(
     Ok((child, dir))
 }
 
-/// 托盘图标被点击时发给显示进程。
+/// Sent to the display process when its tray icon is clicked.
 const COME_FORWARD: libc::c_int = libc::SIGUSR1;
 
-/// 设置应用名称，须在 AppKit 启动之前调用。
+/// Sets the application's name. Must be called before AppKit starts.
 pub fn set_app_name(name: &str) {
     let name: String = name.chars().filter(|c| !c.is_control() && *c != '/').take(60).collect();
-    // 菜单栏用主程序包的 CFBundleName。没有打包的程序也有这个字典，且是可变的。
+    // The menu bar uses CFBundleName from the main bundle. Unbundled programs have this dictionary
+    // too, and it is mutable.
     if let Some(info) = NSBundle::mainBundle().infoDictionary() {
         let (key, value) = (NSString::from_str("CFBundleName"), NSString::from_str(&name));
         let _: () = unsafe { msg_send![&info, setObject: &*value, forKey: &*key] };
     }
-    // Dock 和 Cmd+Tab 用可执行文件名。
+    // The Dock and Cmd+Tab use the name of the executable.
     if let Err(err) = rename_executable(&name) {
-        tracing::warn!("设置应用名称 {name} 失败: {err}");
+        tracing::warn!("failed to set the application name {name}: {err}");
     }
 }
 
 fn rename_executable(name: &str) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().and_then(Path::file_name).and_then(|dir| dir.to_str());
-    // 只改 `spawn` 建的副本，绝不能动用户安装的 maypipe。
+    // Only rename the copy made by `spawn`, never the user's installed maypipe.
     if dir.is_some_and(|dir| dir.starts_with(DIR_PREFIX)) {
         fs::rename(&exe, exe.with_file_name(name))?;
     }
     Ok(())
 }
 
-/// 显示进程的入口。
+/// Entry point of the display process.
 pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>> {
-    let mtm = MainThreadMarker::new().expect("main 在主线程上运行");
+    let mtm = MainThreadMarker::new().expect("main runs on the main thread");
     let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     stream.set_nonblocking(true)?;
 
     let mut display: Display<App> = Display::new()?;
-    // 主进程启动时已检查过；之后才改坏的，不能让程序打不开。
+    // The main process checked this at startup; if it was broken later, programs must still open.
     let mut config = Config::load().unwrap_or_else(|err| {
         tracing::warn!("{err}");
         Config::default()
     });
-    let appearance = PathBuf::from(std::env::var_os(APPEARANCE).ok_or("缺少窗口外观的路径")?);
+    let appearance =
+        PathBuf::from(std::env::var_os(APPEARANCE).ok_or("missing path of the window appearance")?);
     let remote = appearance.parent().and_then(|session_dir| Remote::new(&ssh, session_dir));
     if let Some(new) = Appearance::load(&appearance) {
         config.set_appearance(new);
@@ -131,21 +139,22 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     std::thread::spawn(exit_with_parent);
     come_forward_on_signal();
     std::thread::spawn(move || watch_session(&appearance));
-    // 程序第一次请求窗口时才启动 AppKit，那时才知道应用名称；没有窗口的连接始终不启动。
+    // AppKit starts when the program first asks for a window, since only then is its name known.
+    // Connections without windows never start it.
     while !ui::app_kit_started() {
         wait_readable(fd)?;
         ui::pump();
     }
     std::thread::spawn(move || watch_client(fd));
     ui::run_app(mtm);
-    unreachable!("NSApplication.run 不会返回")
+    unreachable!("NSApplication.run never returns")
 }
 
-/// 开始接收 X11 程序的输入框状态，见 `ibus.rs`。
+/// Starts receiving the state of X11 programs' text fields, see `ibus.rs`.
 fn connect_ibus() -> io::Result<Option<UnixStream>> {
     let stream = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
     if stream.local_addr().is_err() {
-        return Ok(None); // 不是 socket
+        return Ok(None); // not a socket
     }
     ibus::read_lines(stream.try_clone()?, |input| {
         DispatchQueue::main().exec_async(move || ui::post(ui::Event::IbusInput(input)));
@@ -153,13 +162,14 @@ fn connect_ibus() -> io::Result<Option<UnixStream>> {
     Ok(Some(stream))
 }
 
-/// 让显示进程 `pid` 的窗口到最前面。系统不允许后台进程激活别的程序，只能请它自己来。
+/// Brings the windows of display process `pid` to the front. The system does not let background
+/// processes activate other programs, so it has to do it itself.
 pub fn bring_forward(pid: libc::pid_t) {
     unsafe { libc::kill(pid, COME_FORWARD) };
 }
 
 fn come_forward_on_signal() {
-    // 默认会终止进程，要先忽略；kqueue 仍能收到。
+    // The default action would end the process, so ignore it first; kqueue still receives it.
     unsafe { libc::signal(COME_FORWARD, libc::SIG_IGN) };
     std::thread::spawn(|| {
         let mut event = libc::kevent {
@@ -174,16 +184,17 @@ fn come_forward_on_signal() {
         while unsafe { libc::kevent(queue, &event, 1, &mut event, 1, std::ptr::null()) } == 1 {
             event.flags = libc::EV_ADD;
             DispatchQueue::main()
-                .exec_async(|| ui::come_forward(MainThreadMarker::new().expect("在主队列上")));
+                .exec_async(|| ui::come_forward(MainThreadMarker::new().expect("on the main queue")));
         }
     });
 }
 
-/// 主进程退出时跟着退出。不能只靠连接断开：waypipe 被终止后，它启动的 ssh 可能还连着。
+/// Exit together with the main process. The connection closing is not enough: after waypipe is
+/// killed, the ssh it started may still be connected.
 pub fn exit_with_parent() {
     let parent = std::os::unix::process::parent_id();
     if parent == 1 {
-        unsafe { libc::_exit(0) } // 还没开始监听，主进程就已经不在了
+        unsafe { libc::_exit(0) } // the main process was already gone before we started watching
     }
     let mut event = libc::kevent {
         ident: parent as usize,
@@ -193,18 +204,20 @@ pub fn exit_with_parent() {
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    // 注册失败也说明主进程已经不在了，同样退出。
+    // A failed registration also means the main process is gone, so exit as well.
     unsafe {
         let queue = libc::kqueue();
         while libc::kevent(queue, &event, 1, &mut event, 1, std::ptr::null()) < 0
             && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
         {}
-        // 主线程可能正忙，不运行 exit 的清理函数以免和它冲突；本进程也没有要清理的东西。
+        // The main thread may be busy, so skip exit's cleanup functions to avoid clashing with it;
+        // this process has nothing to clean up anyway.
         libc::_exit(0)
     }
 }
 
-/// 主进程换上新的外观文件，或标明断线时，通知主线程。都是增减文件，所以盯着会话目录。
+/// Notifies the main thread when the main process replaces the appearance file or marks a
+/// disconnection. Both add or remove files, so watch the session directory.
 fn watch_session(appearance: &Path) {
     let Some(session_dir) = appearance.parent() else { return };
     let Ok(dir) = fs::File::open(session_dir) else { return };
@@ -221,7 +234,7 @@ fn watch_session(appearance: &Path) {
         return;
     }
     loop {
-        // 开始监听之后先读一次，免得漏掉在那之前的改动。
+        // Read once after starting to watch, so that earlier changes are not missed.
         if let Some(new) = Appearance::load(appearance) {
             DispatchQueue::main().exec_async(move || ui::post(ui::Event::Appearance(new)));
         }
@@ -231,12 +244,13 @@ fn watch_session(appearance: &Path) {
     }
 }
 
-/// 后台线程只负责等数据；协议状态和窗口全部在主线程上处理。
+/// The background thread only waits for data; protocol state and windows are handled on the main
+/// thread.
 fn watch_client(fd: RawFd) {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     loop {
         if let Err(err) = wait_readable(fd) {
-            tracing::error!("poll 失败: {err}");
+            tracing::error!("poll failed: {err}");
             return;
         }
         let done = done_tx.clone();
@@ -244,7 +258,8 @@ fn watch_client(fd: RawFd) {
             ui::pump();
             let _ = done.send(());
         });
-        // 等主线程读完再 poll，否则同一批数据会反复唤醒。
+        // Poll again only after the main thread has read the data, or the same data would keep
+        // waking us up.
         if done_rx.recv().is_err() {
             return;
         }

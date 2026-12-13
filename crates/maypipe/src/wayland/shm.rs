@@ -1,11 +1,12 @@
-//! 共享内存 buffer 的安全访问。尺寸和偏移都来自客户端，统一在这里校验一次。
+//! Safe access to shared-memory buffers. Sizes and offsets come from the client and are all
+//! validated once here.
 
 use smithay::{
     reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm},
     wayland::shm::with_buffer_contents,
 };
 
-/// 每像素 4 字节的画面。只在 [`with_pixels`] 的回调里有效。
+/// A picture with 4 bytes per pixel. Only valid inside the callback of [`with_pixels`].
 pub struct Pixels {
     start: *const u8,
     stride: usize,
@@ -15,12 +16,13 @@ pub struct Pixels {
 }
 
 impl Pixels {
-    /// 把一块矩形紧密排列地拷到 `dst`，返回写入的字节数。
+    /// Copies a rectangle to `dst` without gaps and returns the number of bytes written.
     pub fn copy_rect(&self, rect: Rect, dst: &mut [u8]) -> usize {
         assert!(rect.x + rect.width <= self.width && rect.y + rect.height <= self.height);
         let row = rect.width * 4;
         for (line, out) in dst[..row * rect.height].chunks_exact_mut(row).enumerate() {
-            // 客户端可能同时在写这块内存，所以用裸指针拷贝，不构造引用。
+            // The client may be writing to this memory at the same time, so copy with raw pointers
+            // and never create a reference.
             unsafe {
                 let src = self.start.add((rect.y + line) * self.stride + rect.x * 4);
                 std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), row);
@@ -43,7 +45,8 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// 客户端给的区域可以超出画面，裁到 `width`×`height` 以内；完全在外面则返回 `None`。
+    /// Areas given by the client may exceed the picture. Clips them to `width`×`height`, returning
+    /// `None` if they are entirely outside.
     pub fn clipped(x: i32, y: i32, w: i32, h: i32, width: usize, height: usize) -> Option<Self> {
         let edge = |start: i32, len: i32, max: usize| {
             let end = (start as i64 + len as i64).clamp(0, max as i64) as usize;
@@ -94,7 +97,7 @@ mod tests {
 
     #[test]
     fn copy_rect_skips_stride_padding() {
-        // 2x2 像素，每行末尾有 4 字节填充
+        // 2x2 pixels, with 4 bytes of padding at the end of each row
         let memory: Vec<u8> = (0..24).collect();
         let pixels = Pixels {
             start: memory.as_ptr(),

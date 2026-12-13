@@ -1,6 +1,8 @@
-# 在仓库根目录构建：docker build -f crates/maypipe-web/docker/Dockerfile -t maypipe-web .
-# 运行：docker run --rm -p 127.0.0.1:8080:8080 maypipe-web
-# 内容不加密，要让别的机器访问，请放在 HTTPS 反向代理后面，不要直接公开端口。
+# Build from the repository root: docker build -f crates/maypipe-web/docker/Dockerfile -t
+# maypipe-web .
+# Run: docker run --rm -p 127.0.0.1:8080:8080 maypipe-web
+# Traffic is not encrypted. To reach it from other machines, put it behind an HTTPS reverse proxy;
+# do not expose the port directly.
 FROM rust:1-slim-trixie AS build
 WORKDIR /src
 COPY . .

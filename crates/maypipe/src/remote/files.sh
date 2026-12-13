@@ -1,8 +1,10 @@
-# 在远端收发文件：sh files.sh upload|sizes|download，数据走标准输入和标准输出。
-# 先输出一行 maypipe-files，登录 shell 可能在它之前打印别的内容。然后：
-#   upload    输入一行旧文件保留的天数，然后是若干个「大小 文件名\n内容」，全部存好后每行输出一个路径
-#   sizes     输入每行一个路径，每行输出一个大小，不是普通文件的输出 -
-#   download  输入每行一个路径，输出若干个「大小\n内容」
+# Sends and receives files on the remote side: sh files.sh upload|sizes|download, with data on
+# standard input and output.
+# First prints the line maypipe-files, as the login shell may print other things before it. Then:
+#   upload    reads a line with the number of days to keep old files, then any number of "size
+#             name\ncontent"; once all are stored, prints one path per line
+#   sizes     reads one path per line and prints one size per line, or - if it is not a regular file
+#   download  reads one path per line and prints any number of "size\ncontent"
 set -e
 export LC_ALL=C
 umask 077

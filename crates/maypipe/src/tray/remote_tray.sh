@@ -1,6 +1,8 @@
-# 在远端执行，逐行回答关于托盘程序的提问，见 tray/mod.rs。整段放在单引号里，不能出现单引号。
-# session 进程号：程序是从哪个 maypipe 启动的，不是就回空行。
-# icon 名称 目录：图标文件的内容，base64 编码成一行，找不到就回空行。
+# Runs on the remote side and answers questions about tray programs line by line, see tray/mod.rs.
+# All of this goes inside single quotes, so it must not contain any.
+# session PID: which maypipe the program was started from, or an empty line if none.
+# icon NAME DIRECTORY: the content of the icon file as one line of base64, or an empty line if not
+# found.
 find_icon() {
     case $1 in
         "") return ;;

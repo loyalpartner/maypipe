@@ -1,4 +1,5 @@
-//! 读取 Mac 当前的键盘布局，生成等价的 XKB keymap，让远端按同样的布局打字。
+//! Reads the Mac's current keyboard layout and builds an equivalent XKB keymap, so that typing
+//! works the same on the remote side.
 
 use std::{collections::HashMap, ffi::c_void, fmt::Write};
 
@@ -29,22 +30,23 @@ extern "C" {
 const SHIFT: u32 = 0x02;
 const SPACE: u16 = 0x31;
 
-/// 一个键在某一档（是否按住 Shift）上的输出。
+/// What a key produces at one level (with or without Shift).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Symbol {
     Char(char),
-    /// 死键，带的是它单独显示时的符号，如 ´。
+    /// A dead key, with the symbol it shows on its own, such as ´.
     Dead(char),
 }
 
 pub struct Layout {
-    /// 字符 → Mac 键码（不按 Shift 时），用于反查快捷键。
+    /// Character → Mac key code (without Shift), for looking up shortcuts.
     keys: HashMap<char, u16>,
     pub keymap: String,
 }
 
 impl Layout {
-    /// 必须在主线程调用。用输入法时，得到的是输入法底下的键盘布局。
+    /// Must be called on the main thread. With an input method active, this is the keyboard layout
+    /// underneath it.
     pub fn current() -> Option<Self> {
         let source = unsafe { CFRetained::from_raw(TISCopyCurrentKeyboardLayoutInputSource()?) };
         let data = unsafe {
@@ -106,7 +108,7 @@ unsafe fn translate(layout: *const u8, key: u16, modifiers: u32) -> Option<Symbo
     };
     match press(key, modifiers)? {
         Some(c) => (!c.is_control()).then_some(Symbol::Char(c)),
-        // 没有输出说明是死键，补一个空格就得到它本身的符号。
+        // No output means a dead key; adding a space gives the symbol itself.
         None => press(SPACE, 0)?.map(Symbol::Dead),
     }
 }
@@ -140,7 +142,7 @@ fn keysym(symbol: Symbol) -> String {
     format!("U{:04X}", c as u32)
 }
 
-/// 会随布局变化的键（字母、数字、符号）在 XKB 里的名字。
+/// XKB names of the keys that vary with the layout (letters, digits, symbols).
 fn xkb_name(evdev: u32) -> Option<String> {
     Some(match evdev {
         2..=13 => format!("AE{:02}", evdev - 1),
@@ -159,7 +161,7 @@ mod tests {
     use super::*;
     use smithay::input::keyboard::xkb;
 
-    /// 从系统里取指定布局，不改用户当前的设置。
+    /// Takes the given layout from the system without changing the user's settings.
     fn apple(id: &str) -> Layout {
         use objc2_core_foundation::{CFArray, CFDictionary};
         extern "C" {
@@ -169,7 +171,7 @@ mod tests {
         unsafe {
             let id = CFString::from_str(id);
             let filter = CFDictionary::from_slices(&[kTISPropertyInputSourceID], &[&*id]);
-            let list = TISCreateInputSourceList(filter.as_opaque(), true).expect("找不到布局");
+            let list = TISCreateInputSourceList(filter.as_opaque(), true).expect("layout not found");
             let list = CFRetained::from_raw(list);
             assert!(list.count() > 0);
             let source = &*list.value_at_index(0).cast::<CFType>();
@@ -186,7 +188,7 @@ mod tests {
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )
-        .expect("keymap 编译失败");
+        .expect("keymap does not compile");
         let mut state = xkb::State::new(&map);
         if shift {
             state.update_key((42u32 + 8).into(), xkb::KeyDirection::Down);
@@ -194,18 +196,19 @@ mod tests {
         keys.iter().map(|k| state.key_get_utf8((to_evdev(*k).unwrap() + 8).into())).collect()
     }
 
-    // 物理键位 Q W E R T Y，以及 A S D F
+    // The physical keys Q W E R T Y and A S D F
     const TOP: [u16; 6] = [0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x10];
     const HOME: [u16; 4] = [0x00, 0x01, 0x02, 0x03];
 
-    // TIS 只能在主线程用，而测试跑在子线程；合成一个测试以避免并发调用。
+    // TIS only works on the main thread, but tests run on other threads; a single test avoids
+    // concurrent calls.
     #[test]
     fn remote_keymap_matches_the_mac_layout() {
         let dvorak = apple("com.apple.keylayout.Dvorak");
         assert_eq!(type_keys(&dvorak, &TOP, false), "',.pyf");
         assert_eq!(type_keys(&dvorak, &TOP, true), "\"<>PYF");
         assert_eq!(type_keys(&dvorak, &HOME, false), "aoeu");
-        // Dvorak 的 c 在 QWERTY 的 i 键上
+        // Dvorak's c is on the QWERTY i key
         assert_eq!(dvorak.key_for('c'), Some(0x22));
 
         let us = apple("com.apple.keylayout.US");

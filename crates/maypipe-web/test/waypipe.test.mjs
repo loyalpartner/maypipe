@@ -6,25 +6,26 @@ import { Waypipe, decompress, stored } from "../static/waypipe.ts";
 const bytes = (...values) => new Uint8Array(new Uint32Array(values).buffer);
 const join = (...parts) => Uint8Array.from(parts.flatMap((part) => [...part]));
 
-/** 一条 waypipe 消息：长度和类型，加内容，补齐到 4 字节。 */
+/** One waypipe message: length and type, then the content, padded to 4 bytes. */
 function frame(type, ...parts) {
   const body = join(...parts);
   const length = body.length + 4;
   return join(bytes(length * 32 + type), body, new Uint8Array(-length & 3));
 }
 
-// 协议版本 0x11，zstd
+// protocol version 0x11, zstd
 const GREETING = join(bytes((1 << 16) | (3 << 8) | (1 << 3)), new Uint8Array(12));
 
-test("只包装不压缩的内容能解回原样", () => {
+test("wrapped but uncompressed content decodes to the original", () => {
   for (const length of [0, 1, 5000, 1 << 17, (1 << 17) + 1, 400000]) {
     const content = Uint8Array.from({ length }, (_, i) => i * 7);
     assert.deepEqual(decompress(stored(content), length), content);
-    assert.deepEqual(new Uint8Array(zstdDecompressSync(stored(content))), content); // 标准的实现也认
+    // the standard implementation accepts it too
+    assert.deepEqual(new Uint8Array(zstdDecompressSync(stored(content))), content);
   }
 });
 
-test("数据不管怎么分段，消息和画面都正确", () => {
+test("messages and pictures are correct however the data is split", () => {
   const message = bytes(5, 8 << 16);
   const stream = join(
     GREETING,
@@ -43,11 +44,11 @@ test("数据不管怎么分段，消息和画面都正确", () => {
     const rects = [[0, 0, 20, 5], [0, 5, 10, 5]];
     const flags = { opaque: true, video: true, key: false };
     assert.deepEqual(updates, [{ surface: 3, width: 20, height: 10, ...flags, rects, data: [7, 8, 9] }]);
-    assert.equal(waypipe.received, 4); // 画面不是 waypipe 发的，不能算
+    assert.equal(waypipe.received, 4); // pictures do not come from waypipe and must not be counted
   }
 });
 
-test("管道两个方向的内容都完整", async () => {
+test("pipes carry complete content in both directions", async () => {
   const sent = [];
   const waypipe = new Waypipe((message) => sent.push(message), () => {});
   const messages = () => sent.splice(0).map((message) => [message[0] & 31, message.slice(4, new Uint32Array(message.slice(0, 4).buffer)[0] >>> 5)]);
@@ -77,7 +78,7 @@ test("管道两个方向的内容都完整", async () => {
   assert.equal(sent.length, 0);
 });
 
-test("连接断开时，正在等内容的一方收到空内容", async () => {
+test("whoever waits for content gets nothing when the connection closes", async () => {
   const waypipe = new Waypipe(() => {}, () => {});
   const content = new Promise((done) => waypipe.postMessages(new Uint8Array(), [done]));
   waypipe.close();

@@ -1,7 +1,9 @@
-//! 把远端程序里的文件拖到访达。
+//! Drags files out of remote programs to Finder.
 //!
-//! 鼠标离开远端窗口后，另外发起一次 Mac 的拖放，这时 Mac 不再把鼠标事件交给窗口，由它转告远端程序。
-//! 远端的拖放并不中断，拖回来仍能放进原来的程序。松手之后才去取文件，取到后放进用户选的文件夹。
+//! When the mouse leaves the remote window, a separate Mac drag is started. The Mac then no longer
+//! sends mouse events to the window, so the drag relays them to the remote program. The remote drag
+//! is not interrupted, and dragging back still drops into the original program. Files are only
+//! fetched after letting go, and then go into the folder the user chose.
 
 use std::{
     fs,
@@ -34,11 +36,11 @@ use crate::{
     wayland::state::App,
 };
 
-/// 远端程序正在拖的东西
+/// What the remote program is dragging
 pub struct Drag {
-    /// 没有的话，只在程序自己的窗口之间有意义
+    /// Without it, the drag only makes sense between the program's own windows
     pub source: Option<WlDataSource>,
-    /// 已经问过拖的是哪些文件；值是起点的窗口
+    /// Already asked which files are being dragged; the value is the window it started in
     asked: Option<u64>,
 }
 
@@ -48,25 +50,25 @@ impl Drag {
     }
 }
 
-/// 拖到 Mac 上的一批文件
+/// A batch of files dragged to the Mac
 pub struct Outgoing {
     id: u32,
     paths: Vec<String>,
     state: State,
-    /// 系统不持有它，要留到文件都放好
+    /// The system does not retain it; keep it until all files are in place
     _session: Retained<DragSession>,
 }
 
 enum State {
-    /// 还没有人要
+    /// Nobody has asked for them yet
     Dragging,
-    /// 正在取，取到后要放到这些地方
+    /// Being fetched; put them in these places afterwards
     Fetching(Vec<Promise>),
     Fetched(Vec<PathBuf>),
     Failed,
 }
 
-/// 访达要我们把第 `index` 个文件写到 `to`，写好后告诉它。
+/// Finder wants us to write file number `index` to `to` and report back when done.
 #[derive(Debug)]
 pub struct Promise {
     id: u32,
@@ -75,7 +77,7 @@ pub struct Promise {
     done: RcBlock<dyn Fn(*mut NSError)>,
 }
 
-// AppKit 允许在任何线程上调用 `done`。
+// AppKit allows `done` to be called on any thread.
 unsafe impl Send for Promise {}
 
 impl Promise {
@@ -83,13 +85,14 @@ impl Promise {
         match place(fetched, &self.to) {
             Ok(()) => self.done.call((std::ptr::null_mut(),)),
             Err(err) => {
-                tracing::warn!("保存到 {} 失败: {err}", self.to.display());
+                tracing::warn!("failed to save to {}: {err}", self.to.display());
                 self.fail(NSFileWriteUnknownError);
             }
         }
     }
 
-    /// 原因已经在窗口里提示过，告诉访达是用户取消的，它就不再弹窗。
+    /// The reason was already shown in the window. Telling Finder that the user cancelled keeps it
+    /// from showing a dialog.
     fn cancel(self) {
         self.fail(NSUserCancelledError);
     }
@@ -100,23 +103,26 @@ impl Promise {
     }
 }
 
-/// 磁盘不同时要复制，可能很久，所以不在主线程上调用。
+/// Across disks this has to copy and may take long, so do not call it on the main thread.
 fn place(from: &Path, to: &Path) -> io::Result<()> {
     let to = free_path(to);
     if fs::rename(from, &to).is_ok() {
         return Ok(());
     }
     fs::copy(from, &to).map(drop).inspect_err(|_| {
-        let _ = fs::remove_file(&to); // 不留下只有一半的文件
+        let _ = fs::remove_file(&to); // do not leave half a file behind
     })
 }
 
-/// 已经有同名文件时，像访达那样在后面加数字，不覆盖用户的文件。
+/// If the name is taken, add a number like Finder does instead of overwriting the user's file.
 fn free_path(path: &Path) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let extension = path.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
     let numbered = (2..).map(|n| path.with_file_name(format!("{stem} {n}{extension}")));
-    std::iter::once(path.to_owned()).chain(numbered).find(|path| !path.exists()).expect("数字用不完")
+    std::iter::once(path.to_owned())
+        .chain(numbered)
+        .find(|path| !path.exists())
+        .expect("numbers never run out")
 }
 
 fn deliver(promises: Vec<Promise>, fetched: &[PathBuf]) {
@@ -126,7 +132,8 @@ fn deliver(promises: Vec<Promise>, fetched: &[PathBuf]) {
 }
 
 impl App {
-    /// 拖着东西离开了窗口 `win`，可能要拖到 Mac 上。先问程序拖的是哪些文件。
+    /// A drag left the window `win` and may be heading for the Mac. First ask the program which
+    /// files it holds.
     pub fn dragged_out(&mut self, win: u64) {
         let Some(drag) = self.drag.as_mut().filter(|drag| drag.asked.is_none()) else { return };
         drag.asked = Some(win);
@@ -146,16 +153,17 @@ impl App {
                     let paths = paths_from_uris(&list);
                     DispatchQueue::main().exec_async(move || ui::post(Event::DraggedFiles(source, paths)));
                 }
-                Err(err) => tracing::debug!("不知道拖的是哪些文件: {err}"),
+                Err(err) => tracing::debug!("cannot tell which files are being dragged: {err}"),
             }
         });
     }
 
-    /// 知道拖的是哪些文件了，发起 Mac 的拖放。
+    /// Now that the files are known, start the Mac drag.
     pub fn drag_files_to_mac(&mut self, source: ObjectId, paths: Vec<String>) {
-        let Some(drag) = &self.drag else { return }; // 已经松手了
+        let Some(drag) = &self.drag else { return }; // already let go
         let is_same = drag.source.as_ref().is_some_and(|current| current.id() == source);
-        // 已经松手时不能发起，否则系统等不到松手，这次拖放就一直不结束。
+        // Must not be started after letting go: the system would never see the release and the drag
+        // would never end.
         if !is_same || paths.is_empty() || !left_button_is_down() {
             return;
         }
@@ -172,7 +180,8 @@ impl App {
         self.files.outgoing.push(Outgoing { id, paths, state: State::Dragging, _session: session });
     }
 
-    /// 用户在访达里松手了。每个文件各来一次，第一次时把这一批都取过来。
+    /// The user let go in Finder. This is called once per file; the first call fetches the whole
+    /// batch.
     pub fn file_promised(&mut self, promise: Promise) {
         let id = promise.id;
         let Some(outgoing) = self.files.outgoing.iter_mut().find(|outgoing| outgoing.id == id) else {
@@ -190,7 +199,7 @@ impl App {
         }
     }
 
-    /// 这一批取到了；没取成或者用户取消了时是 `None`。
+    /// The batch has arrived; `None` if it failed or the user cancelled.
     pub fn dragged_files_fetched(&mut self, id: u32, files: Option<Vec<PathBuf>>) {
         let Some(outgoing) = self.files.outgoing.iter_mut().find(|outgoing| outgoing.id == id) else {
             return;
@@ -235,7 +244,7 @@ define_class!(
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _session: &NSDraggingSession, at: NSPoint, operation: NSDragOperation) {
-            // 按 Esc 取消时鼠标还按着。
+            // When cancelled with Esc, the mouse button is still down.
             let released = !left_button_is_down();
             match self.in_view(at).filter(|_| released && operation.is_empty()) {
                 Some(at) => ui::post(Event::Button {
@@ -274,14 +283,14 @@ fn left_button_is_down() -> bool {
     NSEvent::pressedMouseButtons() & 1 != 0
 }
 
-/// 是这一批里的第几个文件
+/// Which file of the batch this is
 fn index_of(provider: &NSFilePromiseProvider) -> usize {
     let index = provider.userInfo().and_then(|info| info.downcast::<NSNumber>().ok());
-    index.expect("创建时都写了编号").as_usize()
+    index.expect("numbered on creation").as_usize()
 }
 
 impl DragSession {
-    /// 上一次 Mac 的拖放还没结束时，不能再发起，返回 `None`。
+    /// Cannot be started while the previous Mac drag has not ended; returns `None` then.
     fn start(mtm: MainThreadMarker, session: Session, event: &NSEvent) -> Option<Retained<Self>> {
         let this = Self::alloc(mtm).set_ivars(session);
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -289,7 +298,7 @@ impl DragSession {
 
         let at = view.convertPoint_fromView(event.locationInWindow(), None);
         let frame = NSRect::new(at, NSSize::new(1.0, 1.0));
-        // 图标由我们自己的窗口显示，见 [`super::drag::DragIcon`]。
+        // Our own window shows the icon, see [`super::drag::DragIcon`].
         let image = NSImage::initWithSize(NSImage::alloc(), frame.size);
         let items = (0..paths.len()).map(|index| {
             let provider = NSFilePromiseProvider::initWithFileType_delegate(
@@ -306,7 +315,7 @@ impl DragSession {
             item
         });
         let items = NSArray::from_retained_slice(&items.collect::<Vec<_>>());
-        // objc2 生成的接口以为不会返回空，遇到了会崩溃。
+        // The objc2 binding assumes this never returns null, and would crash if it did.
         let dragging: Option<Retained<NSDraggingSession>> = unsafe {
             msg_send![&**view, beginDraggingSessionWithItems: &*items, event: event, source: &*this]
         };
@@ -314,7 +323,8 @@ impl DragSession {
         Some(this)
     }
 
-    /// 屏幕上的位置换成起点窗口里的；窗口已经关了时没有。
+    /// Converts a position on the screen to one in the window where the drag started; none if that
+    /// window has closed.
     fn in_view(&self, at: NSPoint) -> Option<NSPoint> {
         let view = &self.ivars().view;
         Some(view.convertPoint_fromView(view.window()?.convertPointFromScreen(at), None))

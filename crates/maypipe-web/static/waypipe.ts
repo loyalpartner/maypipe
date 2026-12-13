@@ -1,5 +1,5 @@
-// waypipe 的传输格式：把一条字节流还原成 Wayland 消息和共享内存，反过来也一样。
-// 远端是原版 waypipe，这里相当于它的 `waypipe client`。
+// waypipe's wire format: turns a byte stream back into Wayland messages and shared memory, and the
+// reverse. The remote side runs the original waypipe; this plays the part of `waypipe client`.
 import type { Rect } from "./renderer.ts";
 import { ZSTDDecoder } from "zstddec";
 
@@ -9,33 +9,39 @@ await zstd.init();
 const VERSION = 0x11;
 const PROTOCOL = 0, INJECT = 1, OPEN_FILE = 2, FILL = 5;
 const OPEN_READ_PIPE = 7, OPEN_WRITE_PIPE = 8, PIPE_DATA = 10, PIPE_READER_CLOSED = 11, PIPE_END = 12, ACK = 16, RESTART = 17, CLOSE = 18, VERSION_REPLY = 23;
-// 这一种是转发程序加的，不是 waypipe 的，见 src/screen.rs
+// Added by the forwarder, not part of waypipe, see src/screen.rs
 const PICTURE = 31;
 const OPAQUE = 1, VIDEO = 2, KEY = 4;
 
 const PIPE_CHUNK = 1 << 17;
 
-/** 远端的一个文件。画面所在的共享内存由转发程序处理，这里只用到剪贴板的管道。 */
+/**
+ * A file on the remote side. The forwarder handles the shared memory that holds pictures; only
+ * clipboard pipes are used here.
+ */
 export interface File {
   id: number;
 }
 
-/** 某个 surface 的画面有了变化。 */
+/** A surface's picture changed. */
 export interface Update {
   surface: number;
   width: number;
   height: number;
   opaque: boolean;
-  /** `data` 是一帧 H.264，否则是压缩过的像素 */
+  /** `data` is an H.264 frame, otherwise compressed pixels */
   video: boolean;
-  /** 新的一路视频的第一帧 */
+  /** The first frame of a new video stream */
   key: boolean;
-  /** 只更新这些范围 */
+  /** Only these areas are updated */
   rects: Rect[];
   data: Uint8Array;
 }
 
-/** 随消息发给程序的文件：给出内容，或者给一个函数，接收程序写进管道的全部内容。 */
+/**
+ * A file sent to the program with a message: either its content, or a function that receives
+ * everything the program writes into the pipe.
+ */
 export type Outgoing = Uint8Array | ((bytes: Uint8Array<ArrayBuffer>) => void);
 
 export class Waypipe {
@@ -46,17 +52,20 @@ export class Waypipe {
   start = 0;
   end = 0;
   connected = false;
-  received = 0; // 收到的消息数，旧版 waypipe 要求确认
+  received = 0; // messages received; older versions of waypipe want them acknowledged
   acknowledged = 0;
   needsAck = false;
-  /** 程序正在读的管道 */
+  /** Pipes the program is reading from */
   files = new Map<number, File>();
-  /** 程序正在写的管道 */
+  /** Pipes the program is writing to */
   pipes = new Map<number, { chunks: Uint8Array<ArrayBuffer>[]; done: (bytes: Uint8Array<ArrayBuffer>) => void }>();
-  queue: File[] = []; // 远端随消息附带的文件
-  nextId = -1; // 显示端的编号为负
+  queue: File[] = []; // files the remote side attached to messages
+  nextId = -1; // numbers from the display side are negative
 
-  /** `send(bytes)` 发往远端；`onMessage(view, files)` 收到一条 Wayland 消息，`files` 是排队中的文件。 */
+  /**
+   * `send(bytes)` sends to the remote side; `onMessage(view, files)` receives a Wayland message,
+   * where `files` are the queued files.
+   */
   constructor(send: Waypipe["send"], onMessage: Waypipe["onMessage"]) {
     this.send = send;
     this.onMessage = onMessage;
@@ -102,7 +111,7 @@ export class Waypipe {
   greet(header: number) {
     this.connected = true;
     const version = (((header >> 16) & 0xff) << 4) | ((header >> 3) & 0xf);
-    if (((header >> 8) & 7) !== 3) throw new Error("远端的 waypipe 没有用 zstd");
+    if (((header >> 8) & 7) !== 3) throw new Error("the remote waypipe does not use zstd");
     this.needsAck = version <= 0x10;
     if (!this.needsAck) this.post(VERSION_REPLY, words(Math.min(version, VERSION)));
   }
@@ -114,7 +123,7 @@ export class Waypipe {
       case PROTOCOL:
         for (let at = 4; at < message.length; ) {
           const length = view.getUint16(at + 6, true);
-          if (length < 8) throw new Error("Wayland 消息长度不对");
+          if (length < 8) throw new Error("wrong length of a Wayland message");
           this.onMessage(new DataView(message.buffer, message.byteOffset + at, length), this.queue);
           at += length;
         }
@@ -148,13 +157,15 @@ export class Waypipe {
     }
   }
 
-  /** 连接断了，没传完的内容不要了，但要让等着的一方知道。 */
+  /**
+   * The connection is gone and unfinished content is dropped, but whoever is waiting has to know.
+   */
   close() {
     for (const { done } of this.pipes.values()) done(new Uint8Array());
     this.pipes.clear();
   }
 
-  /** 发送 Wayland 消息。`files` 是要附带的文件。 */
+  /** Sends Wayland messages. `files` are the files to attach. */
   postMessages(bytes: Uint8Array, files: Outgoing[] = []) {
     const ids = files.map((content) => {
       const id = this.nextId--;
@@ -171,9 +182,9 @@ export class Waypipe {
     this.post(PROTOCOL, bytes);
   }
 
-  /** 把内容写进程序正在读的管道，然后关闭。 */
+  /** Writes content to the pipe the program is reading from, then closes it. */
   fill(file: File, bytes: Uint8Array) {
-    if (!this.files.delete(file.id)) return; // 程序已经不读了
+    if (!this.files.delete(file.id)) return; // the program has stopped reading
     for (let at = 0; at < bytes.length; at += PIPE_CHUNK) {
       this.post(PIPE_DATA, words(file.id), bytes.subarray(at, at + PIPE_CHUNK));
     }
@@ -193,7 +204,7 @@ export class Waypipe {
   }
 }
 
-/** `Blob.bytes()` 要很新的浏览器才有。 */
+/** `Blob.bytes()` needs a very recent browser. */
 export async function bytesOf(blob: Blob) {
   return new Uint8Array(await blob.arrayBuffer());
 }
@@ -204,19 +215,22 @@ function words(...values: number[]) {
 
 export function decompress(source: Uint8Array, length: number) {
   const content = zstd.decode(source, length);
-  if (content.length !== length) throw new Error(`解压出 ${content.length} 字节，应为 ${length}`);
+  if (content.length !== length) throw new Error(`decompressed ${content.length} bytes instead of ${length}`);
   return content;
 }
 
 const BLOCK = 1 << 17;
 
-/** 不压缩，只包装成 zstd 的格式（RFC 8878）：文件头、内容长度，再是若干原样的块。 */
+/**
+ * Wraps data as zstd (RFC 8878) without compressing it: frame header, content size, then a number
+ * of raw blocks.
+ */
 export function stored(content: Uint8Array) {
   const blocks = Math.max(1, Math.ceil(content.length / BLOCK));
   const frame = new Uint8Array(9 + blocks * 3 + content.length);
   const view = new DataView(frame.buffer);
   view.setUint32(0, 0xfd2fb528, true);
-  frame[4] = 0xa0; // 只有一段，长度占 4 字节
+  frame[4] = 0xa0; // single segment, 4-byte size
   view.setUint32(5, content.length, true);
   for (let i = 0, to = 9; i < blocks; i++) {
     const block = content.subarray(i * BLOCK, (i + 1) * BLOCK);

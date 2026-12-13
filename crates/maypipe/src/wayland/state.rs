@@ -1,4 +1,4 @@
-//! compositor 状态：接 Smithay 的协议回调，维护 surface 与 Mac 窗口的对应关系。
+//! The compositor's state: receives Smithay's protocol callbacks and maps surfaces to Mac windows.
 
 use std::{
     collections::HashMap,
@@ -76,9 +76,11 @@ impl ClientData for ClientState {
     fn initialized(&self, _id: ClientId) {}
     fn disconnected(&self, _id: ClientId, reason: DisconnectReason) {
         match reason {
-            DisconnectReason::ConnectionClosed => tracing::debug!("客户端断开"),
-            // 窗口会突然消失，得让用户知道原因。
-            DisconnectReason::ProtocolError(err) => tracing::error!("程序违反协议，已断开: {err}"),
+            DisconnectReason::ConnectionClosed => tracing::debug!("client disconnected"),
+            // Its windows will vanish suddenly, so let the user know why.
+            DisconnectReason::ProtocolError(err) => {
+                tracing::error!("the program violated the protocol and was disconnected: {err}")
+            }
         }
         std::process::exit(0);
     }
@@ -96,29 +98,29 @@ pub struct App {
     pub output: Output,
     pub renderer: Renderer,
     pub windows: Vec<Win>,
-    /// 各个标题的窗口关闭时的位置，见 [`App::close_window`]
+    /// Where windows were when they closed, by title, see [`App::close_window`]
     pub closed_frames: HashMap<String, NSRect>,
     pub next_id: u64,
-    /// 当前拿着键盘焦点的 Mac 窗口。
+    /// The Mac window that currently has keyboard focus.
     pub key_window: Option<u64>,
     pub pointer_window: Option<u64>,
-    /// 远端以为还按着的鼠标键。
+    /// Mouse buttons the remote side believes are still held.
     pub pressed_buttons: Vec<u32>,
     pub cursor: CursorImageStatus,
     pub drag: Option<Drag>,
     pub drag_icon: Option<DragIcon>,
     pub pasteboard_seen: isize,
-    /// 最后一次由我们写入时的版本
+    /// The version when we last wrote to it
     pub pasteboard_written: isize,
-    /// 远端程序第几次复制
+    /// How many times remote programs have copied something
     pub remote_copies: u32,
     pub files: Files,
     pub layout: Option<Layout>,
     pub dock: Dock,
     pub config: Config,
-    /// 远端主机名，问到之后才有。
+    /// The remote host name, once known.
     pub host_name: Option<String>,
-    /// 和远端断开了，正在重连
+    /// Disconnected from the remote side and reconnecting
     pub disconnected: bool,
     pub text_inputs: TextInputs,
     pub quitting: bool,
@@ -136,12 +138,13 @@ impl App {
         dock: Dock,
         config: Config,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        // 这里不能用 NSScreen 和键盘布局接口：它们会提前以旧文件名登记本进程，见 `start_app_kit`。
-        let screen = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or("没有可用的显示器")?;
+        // NSScreen and the keyboard layout functions must not be used here: they would register
+        // this process too early under its old file name, see `start_app_kit`.
+        let screen = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or("no usable display")?;
         let screen = Some(&*screen);
         let points = (CGDisplayMode::width(screen) as i32, CGDisplayMode::height(screen) as i32);
         let scale = config.display.remote_scale(CGDisplayMode::pixel_width(screen) as f64 / points.0 as f64);
-        // 有的显示器报告 0，表示没有固定刷新率。
+        // Some displays report 0, meaning they have no fixed refresh rate.
         let hz = Some(CGDisplayMode::refresh_rate(screen)).filter(|&hz| hz >= 30.0).unwrap_or(60.0);
 
         let output = Output::new(
@@ -172,7 +175,8 @@ impl App {
         let mut seat = seat_state.new_wl_seat(dh, "seat0");
         let delay = (NSEvent::keyRepeatDelay() * 1000.0).round() as i32;
         let rate = (1.0 / NSEvent::keyRepeatInterval().max(0.01)).round() as i32;
-        seat.add_keyboard(XkbConfig::default(), delay, rate).map_err(|e| format!("加载键盘布局失败: {e}"))?;
+        seat.add_keyboard(XkbConfig::default(), delay, rate)
+            .map_err(|e| format!("failed to load the keyboard layout: {e}"))?;
         seat.add_pointer();
 
         let now = Instant::now();
@@ -216,18 +220,18 @@ impl App {
     }
 
     pub fn keyboard(&self) -> KeyboardHandle<Self> {
-        self.seat.get_keyboard().expect("启动时已添加键盘")
+        self.seat.get_keyboard().expect("the keyboard is added at startup")
     }
 
     pub fn pointer(&self) -> PointerHandle<Self> {
-        self.seat.get_pointer().expect("启动时已添加鼠标")
+        self.seat.get_pointer().expect("the pointer is added at startup")
     }
 
     pub fn now_ms(&self) -> u32 {
         self.start.elapsed().as_millis() as u32
     }
 
-    // ---- 画面节奏 ----
+    // ---- Frame pacing ----
 
     pub fn request_tick(&mut self) {
         self.needs_tick = true;
@@ -240,7 +244,8 @@ impl App {
         self.needs_tick = true;
     }
 
-    /// 离上一帧够久就立刻画（打字延迟最低），否则等到下一个刷新周期。
+    /// Draw right away if the last frame was long enough ago (for the lowest typing latency),
+    /// otherwise wait for the next refresh.
     pub fn maybe_tick(&mut self) {
         if !self.needs_tick {
             return;
@@ -248,7 +253,8 @@ impl App {
         if self.last_tick.elapsed() >= self.frame_interval {
             self.tick();
         }
-        // 刚画完又需要画，说明有窗口没画成，同样等下一个周期重试。
+        // Needing to draw right after drawing means some window failed; retry on the next refresh
+        // as well.
         if self.needs_tick && !self.timer_pending {
             self.timer_pending = true;
             let wait = self.frame_interval.saturating_sub(self.last_tick.elapsed()).as_nanos() as i64;
@@ -265,8 +271,10 @@ impl App {
         self.last_tick = Instant::now();
         let time = self.start.elapsed();
         let output = self.output.clone();
-        // 先催下一帧再画：画一帧要好几毫秒，让远端在这段时间里就开始准备，滚动更快。
-        // 看不见的窗口不画也不催，远端会自己停下来，省流量。
+        // Request the next frame before drawing. Drawing takes several milliseconds, and letting
+        // the remote side start preparing meanwhile makes scrolling faster. Windows that cannot be
+        // seen are neither drawn nor requested, so the remote side stops by itself and saves
+        // traffic.
         let shown: Vec<usize> = (0..self.windows.len())
             .filter(|&i| self.windows[i].native.is_none() || self.windows[i].visible())
             .collect();
@@ -282,7 +290,7 @@ impl App {
             send_frames_surface_tree(&icon.surface, &output, time, None, |_, _| Some(output.clone()));
         }
         if let Err(err) = self.dh.flush_clients() {
-            tracing::warn!("发送画面回执失败: {err}");
+            tracing::warn!("failed to send presentation feedback: {err}");
         }
         for i in shown {
             if self.windows[i].dirty {
@@ -292,7 +300,8 @@ impl App {
         self.draw_drag_icon();
     }
 
-    /// `with_resize`：窗口尺寸刚变，画面要和新边框在同一帧上屏。
+    /// `with_resize`: the window just changed size, so the picture must appear in the same frame as
+    /// the new border.
     pub fn draw(&mut self, i: usize, with_resize: bool) {
         let win = &mut self.windows[i];
         let Some(native) = &win.native else { return };
@@ -311,9 +320,10 @@ impl App {
         }
     }
 
-    // ---- 焦点 ----
+    // ---- Focus ----
 
-    /// 键盘焦点：最上层的抓取式弹窗优先，否则是当前 Mac 窗口。断线期间没有焦点。
+    /// Keyboard focus: the topmost grabbing popup if there is one, otherwise the current Mac
+    /// window. There is none while disconnected.
     pub fn refresh_focus(&mut self) {
         let focus = self.key_window.filter(|_| !self.disconnected).and_then(|key| {
             self.windows
@@ -325,13 +335,16 @@ impl App {
         });
         let keyboard = self.keyboard();
         if keyboard.current_focus() != focus {
-            // 输入法焦点要先到：Chrome 一得到键盘焦点就上报光标位置，那时没有输入法焦点就丢掉，也不再补报。
+            // Input method focus has to come first: Chrome reports the cursor as soon as it gets
+            // keyboard focus, and without input method focus it drops the report and never repeats
+            // it.
             self.focus_text_input(focus.as_ref());
             keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
         }
     }
 
-    /// 关掉所有抓取式弹窗，后开的先关（协议要求）。`except` 是刚被点击的客户端。
+    /// Closes all grabbing popups, the latest first as the protocol requires. `except` is the
+    /// client that was just clicked.
     pub fn dismiss_popups(&mut self, except: Option<ClientId>) {
         for win in self.windows.iter().rev().filter(|w| w.grabbed) {
             let client = win.surface().client().map(|c| c.id());
@@ -344,7 +357,7 @@ impl App {
     }
 }
 
-// ---- 协议回调 ----
+// ---- Protocol callbacks ----
 
 impl CompositorHandler for App {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -352,13 +365,13 @@ impl CompositorHandler for App {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().expect("每个客户端都带 ClientState").compositor
+        &client.get_data::<ClientState>().expect("every client has a ClientState").compositor
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         if is_sync_subsurface(surface) {
-            return; // 等父 surface 提交时一起生效
+            return; // takes effect together with the parent surface's commit
         }
         self.request_tick();
         let mut root = surface.clone();
@@ -384,7 +397,7 @@ impl CompositorHandler for App {
             }
             Role::Popup(p) if !p.is_initial_configure_sent() => {
                 if let Err(err) = p.send_configure() {
-                    tracing::warn!("弹窗 configure 失败: {err}");
+                    tracing::warn!("failed to configure a popup: {err}");
                 }
                 return;
             }
@@ -483,7 +496,9 @@ impl XdgShellHandler for App {
         self.cancel_pointer();
         let Some(win) = self.index_of(surface.wl_surface()).map(|i| &self.windows[i]) else { return };
         if let Some(native) = &win.native {
-            let at = at - win.geo.loc; // 协议给的是 surface 坐标，视图从 geometry 的左上角开始
+            // the protocol uses surface coordinates, while the view starts at the geometry's
+            // top-left corner
+            let at = at - win.geo.loc;
             ui::pop_up_window_menu(&native.view, NSPoint::new(at.x as f64, at.y as f64));
         }
     }

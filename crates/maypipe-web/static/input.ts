@@ -1,4 +1,4 @@
-// 把网页的鼠标和键盘事件交给 Wayland 程序。
+// Passes the page's mouse and keyboard events to Wayland programs.
 import { extentOf, type AppWindow, type Compositor, type Surface } from "./compositor.ts";
 import type { Ime } from "./ime.ts";
 import type { Selection } from "./selection.ts";
@@ -7,7 +7,7 @@ import type { Resource } from "./wayland.ts";
 
 type Point = [x: number, y: number];
 
-// KeyboardEvent.code（按键位置，与布局无关）对应的 Linux 键码
+// Linux key codes for KeyboardEvent.code (physical position, independent of the layout)
 const KEYCODES: Record<string, number> = {};
 const row = (first: number, codes: string) => codes.split(" ").forEach((code, i) => (KEYCODES[code] = first + i));
 row(1, "Escape Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal Backspace Tab");
@@ -21,12 +21,13 @@ row(96, "NumpadEnter ControlRight NumpadDivide");
 row(102, "Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete");
 KEYCODES.AltRight = 100;
 
-// 依次对应 MouseEvent.buttons 的各个二进制位：左、右、中、后退、前进
+// One per bit of MouseEvent.buttons: left, right, middle, back, forward
 const BUTTONS = [0x110, 0x111, 0x112, 0x113, 0x114];
 const SHIFT = 1, LOCK = 2, CONTROL = 4, ALT = 8, NUM = 16, SUPER = 64;
 const MODIFIER_KEYCODES = new Set([29, 42, 54, 56, 58, 97, 100, 125, 126]);
-const MAC = /^Mac/.test(navigator.platform); // 没有数字锁定，小键盘总是数字
-// 桌面的快捷键大多用 Super，而浏览器和 macOS 会拦下 Cmd，所以用 Option 当 Super、Cmd 当 Alt。
+const MAC = /^Mac/.test(navigator.platform); // there is no Num Lock; the keypad always types digits
+// Desktop shortcuts mostly use Super, but browsers and macOS intercept Cmd, so Option acts as Super
+// and Cmd as Alt.
 const DESKTOP_KEYCODES: typeof KEYCODES = { ...KEYCODES, AltLeft: 125, AltRight: 126, MetaLeft: 56, MetaRight: 100 };
 
 export class Input {
@@ -34,16 +35,19 @@ export class Input {
   selection: Selection;
   textInputs: TextInputs;
   ime: Ime;
-  focus: Surface | null = null; // 鼠标所在的 surface
+  focus: Surface | null = null; // the surface under the mouse
   keyboardFocus: Surface | null = null;
   pressed = new Set<number>();
-  at: Point | null = null; // 鼠标在画布上的位置，不在画布上时为空
+  at: Point | null = null; // the mouse's position on the canvas, or null when outside
   buttons = 0;
   modifiers = 0;
   locked = MAC ? NUM : 0;
-  /** 最近一次按的是 Cmd+Shift+V */
+  /** The last press was Cmd+Shift+V */
   pasteWithShift = false;
-  /** 正在移动或缩放的窗口，开始时鼠标的位置，以及窗口当时的位置和大小 */
+  /**
+   * The window being moved or resized, where the mouse started, and the window's position and size
+   * at that time
+   */
   grab: { window: AppWindow; edge: number; start: Point; from: [...Point, ...Point] } | null = null;
   onKey = () => {};
 
@@ -61,12 +65,13 @@ export class Input {
     compositor.onDestroy = (surface) => this.forget(surface);
     compositor.onGrab = (window, edge) => this.startGrab(window, edge);
     compositor.onDevice = (device) => {
-      // 窗口先得到焦点、程序后取键盘时，补发一次。
+      // Sent again when a program requests the keyboard after its window already has focus.
       const surface = this.keyboardFocus;
       if (device.type === "wl_keyboard" && surface?.client === device.client) this.enterKeyboard(device, surface);
     };
     canvas.addEventListener("pointermove", (event) => this.move(event));
-    canvas.addEventListener("mousedown", (event) => event.preventDefault()); // 焦点留在输入法的输入框上
+    // keep the focus on the input method's text field
+    canvas.addEventListener("mousedown", (event) => event.preventDefault());
     canvas.addEventListener("pointerdown", (event) => {
       ime.finish();
       canvas.setPointerCapture(event.pointerId);
@@ -99,7 +104,7 @@ export class Input {
     return [offsetX * density, offsetY * density];
   }
 
-  // ---- 鼠标 ----
+  // ---- Mouse ----
 
   pointers(surface: Surface | null, send: (pointer: Resource<"wl_pointer">) => void) {
     for (const pointer of surface?.client.all("wl_pointer") ?? []) {
@@ -117,14 +122,17 @@ export class Input {
     if (!surface) this.compositor.onCursor(undefined);
   }
 
-  /** 鼠标移动，或按键有变化。已按住一个键时，其他键的变化也只通过移动事件通知。 */
+  /**
+   * The mouse moved or its buttons changed. While one button is held, changes to the others are
+   * also only reported through move events.
+   */
   move(event: PointerEvent) {
     event.preventDefault();
     const [px, py] = (this.at = this.position(event));
     if (this.grab) {
       this.dragTo(this.grab, px, py);
     } else if (this.buttons) {
-      // 按住时一直由同一个 surface 接收
+      // The same surface keeps receiving events while a button is held
       const layer = this.compositor.layers().find((layer) => layer.surface === this.focus);
       if (layer) this.motion(event, px - layer.x, py - layer.y);
     } else {
@@ -141,7 +149,7 @@ export class Input {
     this.refocus();
   }
 
-  /** 鼠标没动，但它下面的窗口可能变了。 */
+  /** The mouse did not move, but the window under it may have changed. */
   refocus() {
     if (!this.at || this.buttons || this.grab) return;
     const hit = this.compositor.surfaceAt(...this.at);
@@ -173,7 +181,7 @@ export class Input {
     });
   }
 
-  /** 程序请求移动或缩放窗口，之后的鼠标移动不再发给它。 */
+  /** The program asked to move or resize its window; it gets no mouse movement after that. */
   startGrab(window: AppWindow, edge: number) {
     if (!this.at || !this.buttons || (window.fills && !edge)) return;
     const [width, height] = extentOf(window);
@@ -198,7 +206,7 @@ export class Input {
     this.grab = null;
   }
 
-  // ---- 键盘 ----
+  // ---- Keyboard ----
 
   keyboards(send: (keyboard: Resource<"wl_keyboard">) => void) {
     this.keyboardFocus?.client.all("wl_keyboard").forEach(send);
@@ -244,21 +252,25 @@ export class Input {
   key(event: KeyboardEvent, down: boolean) {
     const { desktop } = this.compositor;
     if (MAC && down && event.metaKey && event.key.toLowerCase() === "v") {
-      // Cmd 在桌面里是 Alt。中间夹一个 Ctrl 再松开，否则有的程序以为是单按 Alt，会打开菜单。
+      // Cmd is Alt in a desktop. Press Ctrl in between before releasing, or some programs take it
+      // for a lone Alt and open their menu.
       this.sendKey(event.timeStamp, KEYCODES.ControlLeft, true);
       this.releaseKeys();
       this.sendKey(event.timeStamp, KEYCODES.ControlLeft, false);
       this.pasteWithShift = event.shiftKey;
-      // 交给浏览器，它随后发出 paste 事件；有的浏览器要求焦点在输入框上。
+      // Leave it to the browser, which then fires a paste event. Some browsers need the focus on a
+      // text field.
       return this.ime.box.focus({ preventScroll: true });
     }
-    // macOS 上按着 Cmd 时收不到其他键的松开，所以先松开已按下的键。
+    // macOS does not report other keys being released while Cmd is held, so release the pressed
+    // ones first.
     if (down && event.key === "Meta") this.releaseKeys((code) => !MODIFIER_KEYCODES.has(code));
     const code = (desktop ? DESKTOP_KEYCODES : KEYCODES)[event.code];
-    // 窗口模式下 Cmd 组合键留给浏览器。
+    // In window mode, Cmd combinations are left to the browser.
     if (!code || (event.metaKey && down && !desktop)) return;
     event.preventDefault();
-    if (event.repeat || down === this.pressed.has(code)) return; // 重复由程序自己处理
+    // programs handle key repeat themselves
+    if (event.repeat || down === this.pressed.has(code)) return;
     if (down) {
       this.pressed.add(code);
       this.onKey();
@@ -269,11 +281,14 @@ export class Input {
     if (!modifier) this.updateModifiers(event);
     this.sendKey(event.timeStamp, code, down);
     if (modifier) this.updateModifiers(event);
-    // 同上，之后按下的键立即松开。
+    // As above; keys pressed from here on are released immediately.
     if (down && event.metaKey && !modifier) this.key(event, false);
   }
 
-  /** 内容已经准备好，替用户按下程序的粘贴快捷键；`code` 是当前布局里 V 的位置。终端要的 Shift 照旧。 */
+  /**
+   * The content is ready, so press the program's paste shortcut for the user. `code` is where V is
+   * in the current layout. Shift is kept for terminals.
+   */
   paste(code: string) {
     const modifiers = this.pasteWithShift ? ["ControlLeft", "ShiftLeft"] : ["ControlLeft"];
     const send = (down: boolean, ...codes: string[]) => codes.forEach((code) => this.sendKey(performance.now(), KEYCODES[code], down));

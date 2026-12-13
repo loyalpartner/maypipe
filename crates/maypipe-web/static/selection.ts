@@ -1,9 +1,11 @@
-// 剪贴板协议（wl_data_device）：程序之间复制粘贴，以及和浏览器交换内容。
+// The clipboard protocol (wl_data_device): copy and paste between programs, and exchange with the
+// browser.
 import type { Compositor } from "./compositor.ts";
 import type { Client, Resource } from "./wayland.ts";
 
 export const TEXT = "text/plain;charset=utf-8", PNG = "image/png";
-// 按优先顺序排列。两者都有时只取文本：多半是表格、文档之类，图片只是它的预览。
+// In order of preference. If both are present only the text is taken: it is probably a table or
+// document, and the image just a preview.
 const TEXT_MIMES = [TEXT, "UTF8_STRING", "text/plain"];
 const IMAGE_MIMES = [PNG, "image/jpeg", "image/webp", "image/bmp"];
 
@@ -20,15 +22,18 @@ declare module "./wayland.ts" {
 }
 
 export class Selection {
-  /** 有键盘焦点的程序，只有它能粘贴 */
+  /** The program with keyboard focus, the only one that may paste */
   focus: Client | null = null;
-  /** 复制了内容的程序 */
+  /** The program that copied something */
   source: Resource<"wl_data_source"> | null = null;
-  /** 来自浏览器的内容；或者从 `source` 取回的，它退出后还能粘贴 */
+  /**
+   * Content from the browser, or fetched from `source` so that it can still be pasted after that
+   * program exits
+   */
   contents: Content[] = [];
-  /** 一共复制过几次 */
+  /** How many times something has been copied */
   version = 0;
-  /** 取到了程序复制的内容 */
+  /** The content copied by a program has been fetched */
   onCopy: (content: Content) => void = () => {};
 
   constructor(compositor: Compositor) {
@@ -36,7 +41,7 @@ export class Selection {
     compositor.onDisconnect = (client) => this.source?.client === client && this.lost();
     handlers.wl_data_device_manager = {
       create_data_source: (_, source) => (source.mimes = []),
-      // 窗口先得到焦点、程序后取剪贴板时，补发一次。
+      // Sent again when a program requests the clipboard after its window already has focus.
       get_data_device: (_, device) => device.client === this.focus && this.announce(),
     };
     handlers.wl_data_source = {
@@ -45,16 +50,19 @@ export class Selection {
       destroy: (source) => source === this.source && this.lost(),
     };
     handlers.wl_data_device = {
-      // 还不支持拖放，但要告诉程序已经结束，不然它会一直等。
+      // Drag and drop is not supported yet, but the program must be told it ended or it would wait
+      // forever.
       start_drag: (_, source) => source?.send("cancelled"),
       set_selection: ({ client }, source, serial) => {
         if (source === this.source) return;
-        // 序号 0 表示不是用户操作引起的：桌面每次连上都会重新拿出以前复制的内容。
+        // Serial 0 means no user action was involved: a desktop offers its old content again every
+        // time it connects.
         if (source && !serial && this.contents.length) {
           source.send("cancelled");
           this.announce();
         } else if (source) this.copied(source, serial > 0);
-        else if (client === this.source?.client) this.replace(null, []); // 主动清空，例如密码管理器
+        // cleared on purpose, for example by a password manager
+        else if (client === this.source?.client) this.replace(null, []);
       },
     };
     handlers.wl_data_offer = {
@@ -65,14 +73,14 @@ export class Selection {
     };
   }
 
-  /** 跟随键盘焦点。 */
+  /** Follows the keyboard focus. */
   setFocus(client: Client | null) {
     if (client === this.focus) return;
     this.focus = client;
     this.announce();
   }
 
-  /** `byUser`：是用户复制的，要交给浏览器。 */
+  /** `byUser`: copied by the user, so the browser should get it. */
   copied(source: Resource<"wl_data_source">, byUser: boolean) {
     this.replace(source, []);
     const mime = [...TEXT_MIMES, ...IMAGE_MIMES].find((mime) => source.mimes.includes(mime));
@@ -82,18 +90,18 @@ export class Selection {
       if (!bytes.length || version !== this.version) return;
       const content = { mime: TEXT_MIMES.includes(mime) ? TEXT : mime, bytes };
       this.contents = [content];
-      if (!this.source) this.announce(); // 程序复制完就退出了
+      if (!this.source) this.announce(); // the program exited right after copying
       if (byUser) this.onCopy(content);
     });
   }
 
-  /** 复制的程序退出了，改用从它那里取回的内容。 */
+  /** The program that copied has exited; use what was fetched from it instead. */
   lost() {
     this.source = null;
     this.announce();
   }
 
-  /** 换成新的内容，来自程序或浏览器。 */
+  /** Switches to new content from a program or the browser. */
   replace(source: Resource<"wl_data_source"> | null, contents: Content[]) {
     this.source?.send("cancelled");
     Object.assign(this, { source, contents });
@@ -101,7 +109,7 @@ export class Selection {
     this.announce();
   }
 
-  /** 告诉有焦点的程序现在能粘贴什么。 */
+  /** Tells the focused program what can be pasted now. */
   announce() {
     const mimes = this.source?.mimes ?? this.contents.flatMap(({ mime }) => (mime === TEXT ? TEXT_MIMES : [mime]));
     for (const device of this.focus?.all("wl_data_device") ?? []) {
@@ -117,7 +125,7 @@ export class Selection {
     }
   }
 
-  /** 有程序粘贴。 */
+  /** A program is pasting. */
   read(mime: string, done: (bytes: Uint8Array) => void) {
     if (this.source) return this.source.send("send", mime, done);
     const wanted = TEXT_MIMES.includes(mime) ? TEXT : mime;

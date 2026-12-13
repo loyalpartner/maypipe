@@ -43,7 +43,7 @@ function window() {
   return { program, surface, video, lossless, painted, frame };
 }
 
-test("视频后面的更新等视频解码完再画", () => {
+test("updates after a video frame wait until it is decoded", () => {
   const { program, video, lossless, painted, frame } = window();
   lossless(1);
   video(true);
@@ -52,34 +52,34 @@ test("视频后面的更新等视频解码完再画", () => {
   assert.deepEqual(painted(), [1]);
   const [decoder] = decoders;
   assert.deepEqual(decoder.chunks, ["key", "delta"]);
-  const first = frame("第一帧");
+  const first = frame("first");
   decoder.output(first);
-  assert.deepEqual(painted(), [1, "第一帧", 2]);
+  assert.deepEqual(painted(), [1, "first", 2]);
   assert.ok(first.closed);
-  decoder.output(frame("第二帧"));
-  assert.deepEqual(painted(), [1, "第一帧", 2, "第二帧"]);
+  decoder.output(frame("second"));
+  assert.deepEqual(painted(), [1, "first", 2, "second"]);
   assert.deepEqual(program.controls, Array(4).fill([SHOWN]));
 });
 
-test("大小改变后不再画以前的视频，每份更新仍然都有确认", () => {
+test("after a size change old video is not drawn, yet every update is acknowledged", () => {
   const { program, surface, video, painted, frame } = window();
   video(true);
   video(false);
   program.draw(surface, 500, 300);
   assert.equal(decoders[0].state, "closed");
-  const late = frame("迟到的");
+  const late = frame("late");
   decoders[0].output(late);
   assert.ok(late.closed);
   assert.deepEqual(painted(), [0]);
   assert.deepEqual(program.controls, Array(3).fill([SHOWN]));
 });
 
-test("视频解码失败就重新要画面，失败三次后只用无损", () => {
+test("a decoding failure requests the picture again; after three only lossless is used", () => {
   const { program, video, lossless, painted } = window();
   for (let i = 0; i < 3; i++) {
     video(true);
-    decoders.at(-1).error(new Error("坏了"));
-    video(false); // 失败前已经发出的
+    decoders.at(-1).error(new Error("broken"));
+    video(false); // sent before the failure
   }
   lossless(3);
   assert.deepEqual(painted(), [3]);
@@ -87,7 +87,7 @@ test("视频解码失败就重新要画面，失败三次后只用无损", () =>
   assert.deepEqual(program.controls, [...failure, ...failure, [SHOWN], [PLAYS_VIDEO, 0], [REFRESH], [SHOWN], [SHOWN]]);
 });
 
-test("解码器一直没有结果时也算失败", ({ mock }) => {
+test("a decoder that never answers counts as failed", ({ mock }) => {
   mock.timers.enable({ apis: ["setTimeout"] });
   const { program, video, lossless, painted } = window();
   video(true);

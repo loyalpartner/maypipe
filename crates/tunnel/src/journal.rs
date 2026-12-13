@@ -1,22 +1,24 @@
-//! 断线后从哪里接着传：记住已发出但对端还没确认的数据，和已经收到多少。
+//! Where to continue after a disconnection: remembers data that was sent but not yet acknowledged,
+//! and how much was received.
 
 use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-/// 没确认的数据最多留这么多，满了就不再发新的。断线期间程序会因此停住，而不是一直占内存。
+/// Keep at most this much unacknowledged data and send nothing new once full. Programs then stall
+/// while disconnected instead of using ever more memory.
 const LIMIT: usize = 8 * 1024 * 1024;
-/// 收到这么多就告诉对端一次，好让它删掉留存的数据。
+/// Report to the other side after receiving this much, so that it can drop the data it kept.
 const ACK_EVERY: u64 = 256 * 1024;
 
 #[derive(Default)]
 pub struct Journal {
     unacked: VecDeque<Bytes>,
     unacked_len: usize,
-    /// 对端确认收到的总字节数，也就是 `unacked` 从哪里开始。
+    /// Total bytes the other side has acknowledged, which is where `unacked` starts.
     confirmed: u64,
     received: u64,
-    /// 上一条消息里告诉对端的 `received`
+    /// The `received` value reported in the last message
     reported: u64,
 }
 
@@ -33,7 +35,7 @@ impl Journal {
         self.received += len as u64;
     }
 
-    /// 每条消息都带上已收到的总字节数，`data` 可以为空。
+    /// Every message carries the total number of bytes received; `data` may be empty.
     pub fn message(&mut self, data: &[u8]) -> Bytes {
         self.reported = self.received;
         let mut message = BytesMut::with_capacity(8 + data.len());
@@ -42,7 +44,7 @@ impl Journal {
         message.freeze()
     }
 
-    /// 记下新数据，返回要发出的消息。
+    /// Records new data and returns the message to send.
     pub fn record(&mut self, data: &[u8]) -> Bytes {
         let message = self.message(data);
         self.unacked.push_back(message.slice(8..));
@@ -50,12 +52,13 @@ impl Journal {
         message
     }
 
-    /// 换了消息流之后要重发的数据。
+    /// Data to send again after switching to a new message stream.
     pub fn unacked(&self) -> Vec<Bytes> {
         self.unacked.iter().cloned().collect()
     }
 
-    /// 取出对端确认的位置并删掉对应的留存，返回消息里的数据。对不上时返回 `None`。
+    /// Takes out the position the other side acknowledged, drops the data kept for it and returns
+    /// the data in the message. Returns `None` if they do not match.
     pub fn open(&mut self, mut message: Bytes) -> Option<Bytes> {
         let confirmed = message.try_get_u64_le().ok()?;
         let mut len = usize::try_from(confirmed.checked_sub(self.confirmed)?).ok()?;
@@ -101,9 +104,9 @@ mod tests {
     fn impossible_positions_are_rejected() {
         let mut journal = Journal::default();
         journal.record(b"abc");
-        assert_eq!(confirm(&mut journal, 4), None); // 比发出的还多
+        assert_eq!(confirm(&mut journal, 4), None); // more than was sent
         assert!(confirm(&mut journal, 2).is_some());
-        assert_eq!(confirm(&mut journal, 1), None); // 倒退
+        assert_eq!(confirm(&mut journal, 1), None); // went backwards
         assert_eq!(journal.open(Bytes::from_static(b"short")), None);
     }
 }

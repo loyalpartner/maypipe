@@ -1,4 +1,4 @@
-//! D-Bus 消息的收发，只实现输入法和托盘用得到的部分。
+//! Sending and receiving D-Bus messages, limited to what input methods and the tray need.
 
 use std::{
     io::{self, BufRead, Read, Write},
@@ -19,10 +19,10 @@ pub const METHOD_RETURN: u8 = 2;
 pub const ERROR: u8 = 3;
 pub const SIGNAL: u8 = 4;
 const NO_REPLY_EXPECTED: u8 = 1;
-/// 最大的是托盘图标，几种大小合在一起可能有几百 KB。
+/// Tray icons are the largest; several sizes together can take a few hundred KB.
 const MAX_MESSAGE: usize = 8 << 20;
 
-// 消息头各字段的编号
+// Numbers of the header fields
 const PATH: u8 = 1;
 const INTERFACE: u8 = 2;
 const MEMBER: u8 = 3;
@@ -34,12 +34,12 @@ const SIGNATURE: u8 = 8;
 
 type Header<'a> = (u8, u8, u8, u8, u32, u32, Vec<(u8, Value<'a>)>);
 
-/// 收到的一条消息，只留下用得到的部分。
+/// A received message, reduced to the parts that are used.
 pub struct Message {
     pub kind: u8,
     flags: u8,
     serial: u32,
-    /// 回答的是哪一次调用
+    /// The call this is a reply to
     pub reply_to: u32,
     pub path: String,
     pub member: String,
@@ -50,14 +50,15 @@ pub struct Message {
 }
 
 impl Message {
-    /// 按类型取出参数。
+    /// Extracts the arguments by type.
     pub fn body<T: serde::de::DeserializeOwned + zvariant::Type>(&self) -> Result<T, AnyError> {
         let data = Data::new(&self.body[..], Context::new_dbus(self.endian, 0));
         Ok(data.deserialize::<T>()?.0)
     }
 }
 
-/// 连接本身已由 ssh 认证，socket 也只有本人能连，所以来者不拒。
+/// ssh has already authenticated the connection and only the user can reach the socket, so accept
+/// everyone.
 pub fn authenticate(reader: &mut impl BufRead, client: &Client) -> Result<(), AnyError> {
     const GUID: &str = "6d617970697065206d61797069706520";
     let mut line = String::new();
@@ -71,25 +72,27 @@ pub fn authenticate(reader: &mut impl BufRead, client: &Client) -> Result<(), An
             (Some("BEGIN"), _) => return Ok(()),
             (Some("AUTH"), Some(_)) => format!("OK {GUID}\r\n"),
             (Some("AUTH"), None) => "REJECTED EXTERNAL\r\n".into(),
-            _ => "ERROR\r\n".into(), // 包括传文件描述符的请求：过不了 ssh
+            // includes requests to pass file descriptors, which cannot cross ssh
+            _ => "ERROR\r\n".into(),
         };
         client.stream().0.write_all(answer.as_bytes())?;
     }
 }
 
-/// 请求认证。对面是 `systemd-stdio-bridge`，身份已由 ssh 确认，匿名即可。
+/// Requests authentication. The other end is `systemd-stdio-bridge` and ssh has already confirmed
+/// our identity, so anonymous will do.
 pub fn request_login(mut stream: &UnixStream) -> io::Result<()> {
     stream.write_all(b"\0AUTH ANONYMOUS 6d617970697065\r\n")
 }
 
-/// 等总线同意认证，然后作为客户端连上它。
+/// Waits for the bus to accept authentication, then connects to it as a client.
 pub fn connect(reader: &mut impl BufRead, client: &Client) -> Result<(), AnyError> {
     let mut line = String::new();
-    // 远端的 shell 启动文件可能先打印别的内容。
+    // The remote shell's startup files may print something first.
     while !line.starts_with("OK ") {
         line.clear();
         if reader.by_ref().take(4096).read_line(&mut line)? == 0 || line.starts_with("REJECTED") {
-            return Err("没有总线或被拒绝".into());
+            return Err("no bus, or access denied".into());
         }
     }
     client.stream().0.write_all(b"BEGIN\r\n")?;
@@ -97,7 +100,7 @@ pub fn connect(reader: &mut impl BufRead, client: &Client) -> Result<(), AnyErro
     Ok(())
 }
 
-/// 连接断开时返回 `None`。
+/// Returns `None` when the connection closes.
 pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, AnyError> {
     let mut buf = vec![0; 16];
     match reader.read_exact(&mut buf) {
@@ -107,10 +110,10 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, AnyError>
     let endian = match buf[0] {
         b'l' => Endian::Little,
         b'B' => Endian::Big,
-        _ => return Err("不是 D-Bus 消息".into()),
+        _ => return Err("not a D-Bus message".into()),
     };
     let word = |at: usize| {
-        let bytes = buf[at..at + 4].try_into().expect("正好四字节");
+        let bytes = buf[at..at + 4].try_into().expect("exactly four bytes");
         match endian {
             Endian::Little => u32::from_le_bytes(bytes),
             Endian::Big => u32::from_be_bytes(bytes),
@@ -118,7 +121,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, AnyError>
     };
     let (body_len, fields_len) = (word(4) as usize, word(12) as usize);
     if body_len.saturating_add(fields_len) > MAX_MESSAGE {
-        return Err("消息过长".into());
+        return Err("message too long".into());
     }
     let header_len = (16 + fields_len).next_multiple_of(8);
     buf.resize(header_len + body_len, 0);
@@ -155,7 +158,8 @@ fn encode<B: Serialize + DynamicType>(
     let header: Header = (b'l', kind, 0, 1, body.len() as u32, serial, fields);
     let mut message = to_bytes(context, &header)?.to_vec();
     if signature != Signature::Unit {
-        // 消息体是各参数依次排列，签名不能有外层括号，而 zvariant 总会加上，所以自己写这个字段。
+        // The body is just the arguments one after another and the signature must not have outer
+        // parentheses, but zvariant always adds them, so write this field ourselves.
         let signature = signature.to_string_no_parens();
         message.resize(message.len().next_multiple_of(8), 0);
         message.extend([SIGNATURE, 1, b'g', 0, signature.len() as u8]);
@@ -169,21 +173,21 @@ fn encode<B: Serialize + DynamicType>(
     Ok(message)
 }
 
-/// 调用的对象。
+/// The object to call.
 pub struct Target<'a> {
     pub service: &'a str,
     pub path: &'a str,
     pub interface: &'a str,
 }
 
-/// 总线自己。
+/// The bus itself.
 pub const BUS: Target = Target {
     service: "org.freedesktop.DBus",
     path: "/org/freedesktop/DBus",
     interface: "org.freedesktop.DBus",
 };
 
-/// 一条连接的写入端和上一条消息的序号。
+/// The writing end of a connection and the serial of the last message.
 pub struct Client(Mutex<(UnixStream, u32)>);
 
 impl Client {
@@ -208,7 +212,7 @@ impl Client {
         Ok(*serial)
     }
 
-    /// 返回这次调用的序号，回答里的 `reply_to` 与它相同。
+    /// Returns the serial of this call; `reply_to` in the reply will be the same.
     pub fn call<B: Serialize + DynamicType>(
         &self,
         target: &Target,
@@ -236,7 +240,7 @@ impl Client {
         }
         fields.push((REPLY_SERIAL, call.serial.into()));
         if call.sender.is_empty() {
-            // 程序直接连到这里，中间没有总线
+            // Programs connect here directly, with no bus in between
             fields.push((SENDER, call.destination.as_str().into()));
         } else {
             fields.push((DESTINATION, call.sender.as_str().into()));
@@ -249,7 +253,7 @@ impl Client {
         self.answer(METHOD_RETURN, call, Vec::new(), body)
     }
 
-    /// 不支持的方法。
+    /// An unsupported method.
     pub fn reply_unknown(&self, call: &Message) -> Result<(), AnyError> {
         let name = "org.freedesktop.DBus.Error.UnknownMethod";
         self.answer(ERROR, call, vec![(ERROR_NAME, name.into())], &())
@@ -274,7 +278,7 @@ impl Client {
     }
 }
 
-/// 以程序的身份发起调用，供测试用。
+/// Makes a call as a program would, for tests.
 #[cfg(test)]
 pub fn encode_call<B: Serialize + DynamicType>(serial: u32, path: &str, member: &str, body: &B) -> Vec<u8> {
     let path = ObjectPath::try_from(path).unwrap();

@@ -22,8 +22,8 @@ class Maypipe < Formula
 
   def caveats
     <<~EOS
-      远端的 Linux 需要安装 waypipe，然后:
-        maypipe ssh user@host 程序
+      Install waypipe on the remote Linux machine, then run:
+        maypipe ssh user@host PROGRAM
     EOS
   end
 

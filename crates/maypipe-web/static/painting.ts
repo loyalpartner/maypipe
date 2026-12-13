@@ -1,19 +1,23 @@
-// 一个 surface 的画面：按顺序画上服务端发来的更新，见 src/screen.rs。
-// 视频要等浏览器解码，它后面的更新也跟着等，不然旧的会盖住新的。
+// One surface's picture: draws the server's updates in order, see src/screen.rs. Video has to be
+// decoded by the browser, and later updates wait for it; otherwise old content would cover the new.
 import type { Renderer, Texture } from "./renderer.ts";
 import { decompress, type Update } from "./waypipe.ts";
 
 const CODEC: VideoDecoderConfig = {
-  codec: "avc1.640033", // High，5.1 级，够 4096×2304
+  codec: "avc1.640033", // High profile, level 5.1, enough for 4096×2304
   optimizeForLatency: true,
-  // 颜色只做矩阵换算，不改变亮度曲线，这样和无损的画面一致
+  // Only the matrix is converted, not the transfer curve, so that colors match the lossless
+  // picture
   colorSpace: { matrix: "bt709", primaries: "bt709", transfer: "iec61966-2-1", fullRange: false },
 };
 
-/** 这么久没有解出来，就当作解码器坏了；不然后面的更新会一直等下去。 */
+/**
+ * With no output for this long the decoder is considered broken; otherwise later updates would wait
+ * forever.
+ */
 const STUCK = 2000;
 
-/** 没有加密的网页（HTTP）和旧的浏览器不支持。 */
+/** Not available on unencrypted (HTTP) pages or in old browsers. */
 export async function canPlayVideo() {
   if (!globalThis.VideoDecoder) return false;
   const answer = await VideoDecoder.isConfigSupported(CODEC).catch(() => null);
@@ -21,7 +25,7 @@ export async function canPlayVideo() {
 }
 
 export interface Events {
-  /** 处理完一份更新，画上了或者不要了 */
+  /** An update is done with, whether drawn or dropped */
   shown(): void;
   changed(): void;
   videoFailed(error: unknown): void;
@@ -58,14 +62,17 @@ export class Painting {
     this.texture = null;
   }
 
-  /** 显卡重置后贴图全部丢失，换一张空的，等服务端重新发内容。 */
+  /**
+   * A GPU reset loses all textures. Start with an empty one and wait for the server to send the
+   * content again.
+   */
   restore() {
     this.stop();
     const { width, height, opaque } = this.texture!;
     this.texture = this.renderer.create(width, height, opaque);
   }
 
-  /** 丢掉还没画的。 */
+  /** Drops what has not been drawn yet. */
   private stop() {
     clearTimeout(this.timer);
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
@@ -79,7 +86,8 @@ export class Painting {
   private decode({ key, data }: Update) {
     try {
       if (key) this.start();
-      // 重置后，还会收到几帧接着以前画面的，解不了，也用不上。
+      // After a reset a few frames that continue the old picture still arrive; they cannot be
+      // decoded and are not needed.
       if (!this.decoder) {
         this.waiting.pop();
         return this.events.shown();
@@ -115,7 +123,7 @@ export class Painting {
     for (let next; (next = this.waiting[0]); ) {
       const { update, frame } = next;
       if (update.video && !frame) {
-        this.timer = setTimeout(() => this.fail(new Error("太久没有解出画面")), STUCK) as unknown as number;
+        this.timer = setTimeout(() => this.fail(new Error("the decoder produced nothing for too long")), STUCK) as unknown as number;
         return;
       }
       this.waiting.shift();

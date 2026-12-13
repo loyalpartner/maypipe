@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { drawFrame, start } from "./setup.mjs";
 
-/** 打开一个有输入框的窗口，光标在窗口的 (10, 20)。 */
+/** Opens a window with a text field whose cursor is at (10, 20). */
 function editing({ purpose = 0 } = {}) {
   const context = start();
   const { program, box, page } = context;
@@ -17,7 +17,7 @@ function editing({ purpose = 0 } = {}) {
   commit(["enable"], ["set_content_type", 0, purpose], ["set_cursor_rectangle", 10, 20, 1, 16]);
   const key = (code, key, extra = {}) => page.fire("keydown", { code, key, keyCode: 0, ...extra });
   const ime = { keyCode: 229 };
-  /** 输入法显示拼写内容 */
+  /** The input method shows composed text */
   const compose = (value) => {
     if (!context.ime.composing) box.fire("compositionstart");
     Object.assign(box, { value, selectionStart: value.length, selectionEnd: value.length });
@@ -31,7 +31,7 @@ function editing({ purpose = 0 } = {}) {
   return { ...context, window, textInput: input, commit, key, ime, compose, text, keys };
 }
 
-test("输入框跟着程序的光标，失去焦点后按键不经过输入法", () => {
+test("the text field follows the cursor, and keys bypass the input method without focus", () => {
   const { box, commit, window } = editing();
   assert.equal(document.activeElement, box);
   assert.deepEqual([box.style.left, box.style.top], [`${window.x + 10}px`, `${window.y + 20}px`]);
@@ -39,7 +39,7 @@ test("输入框跟着程序的光标，失去焦点后按键不经过输入法",
   assert.equal(document.activeElement, null);
 });
 
-test("拼写时只发文字，不发按键", () => {
+test("composing sends text but no keys", () => {
   const { key, ime, compose, box, text, keys } = editing();
   const before = text().length;
   key("KeyN", "n", ime);
@@ -51,7 +51,7 @@ test("拼写时只发文字，不发按键", () => {
   assert.equal(box.value, "");
 });
 
-test("输入法原样放行的字符发按键，改过的发文字", () => {
+test("unchanged characters are sent as keys, changed ones as text", () => {
   const { key, ime, box, text, keys } = editing();
   const before = text().length;
   key("KeyA", "a", ime);
@@ -66,7 +66,7 @@ test("输入法原样放行的字符发按键，改过的发文字", () => {
   assert.deepEqual(keys(), [[30, 1]]);
 });
 
-test("描述没变或正在拼写时不应答", () => {
+test("no answer while composing or when the description is unchanged", () => {
   const { commit, compose, text } = editing();
   const answers = () => text().filter(([name]) => name === "done").length;
   assert.equal(answers(), 1);
@@ -80,12 +80,12 @@ test("描述没变或正在拼写时不应答", () => {
   assert.equal(answers(), 3);
 });
 
-test("密码框不经过输入法", () => {
+test("password fields bypass the input method", () => {
   editing({ purpose: 8 });
   assert.equal(document.activeElement, null);
 });
 
-test("按着 Option 时是快捷键，松开后恢复", () => {
+test("Option makes shortcuts until it is released", () => {
   const { key, page, box, keys } = editing();
   key("AltLeft", "Alt", { altKey: true });
   assert.equal(document.activeElement, null);
@@ -95,7 +95,7 @@ test("按着 Option 时是快捷键，松开后恢复", () => {
   assert.equal(document.activeElement, box);
 });
 
-test("点击时先留下没拼完的文字", () => {
+test("clicking keeps the unfinished text first", () => {
   const { program, canvas, compose, text } = editing();
   const pointer = program.device("wl_pointer");
   compose("ni");
@@ -107,7 +107,7 @@ test("点击时先留下没拼完的文字", () => {
   assert.equal(program.received(pointer, "button").length, 1);
 });
 
-test("没在拼写时，Ctrl 组合键总是发给程序", () => {
+test("when not composing, Ctrl combinations always reach the program", () => {
   const { key, compose, keys } = editing();
   key("ControlLeft", "Control", { ctrlKey: true });
   key("KeyC", "c", { ctrlKey: true, keyCode: 229 });

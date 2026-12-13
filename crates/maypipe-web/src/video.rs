@@ -1,8 +1,10 @@
-//! 把画面交给编码服务压成 H.264。
+//! Has an encoding service compress pictures into H.264.
 //!
-//! 编码要用显卡和不少系统库，所以是单独的程序，用 Unix socket 连接，每条连接压一路视频：
-//! 先发宽和高（都是偶数），之后每发一帧 NV12（BT.709，亮度 16–235）就收到一帧 H.264，
-//! 前面带 4 字节长度。整数都是小端。第一帧是关键帧，之后的最多依赖前一帧。
+//! Encoding needs the GPU and many system libraries, so it is a separate program reached over a
+//! Unix socket, with one video stream per connection: first send the width and height (both even),
+//! then for every NV12 frame sent (BT.709, luma 16–235) one H.264 frame comes back, preceded by its
+//! 4-byte length. All integers are little-endian. The first frame is a key frame; later ones depend
+//! on at most the previous frame.
 
 use std::{io, path::Path, time::Duration};
 
@@ -13,7 +15,7 @@ use tokio::{
 };
 use yuv::{BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
-/// 等待期间这条连接的其他数据也停着，不能太久。
+/// Everything else on this connection stops while waiting, so it must not take long.
 const TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_FRAME: usize = 64 << 20;
 

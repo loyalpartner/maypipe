@@ -1,4 +1,4 @@
-//! 把 Mac 的输入和窗口事件转成 Wayland 事件。
+//! Turns the Mac's input and window events into Wayland events.
 
 pub mod clipboard;
 pub mod drop;
@@ -30,7 +30,7 @@ use crate::{
     wayland::state::App,
 };
 
-/// evdev 的编号
+/// evdev numbers
 pub const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 
@@ -38,7 +38,7 @@ fn is_mouse(event: &Event) -> bool {
     matches!(event, Event::Motion { .. } | Event::Leave { .. } | Event::Button { .. } | Event::Scroll { .. })
 }
 
-/// 不含窗口操作和退出，断线时它们仍然有效。
+/// Excludes window operations and quitting, which still work while disconnected.
 fn is_user_input(event: &Event) -> bool {
     matches!(
         event,
@@ -130,7 +130,7 @@ impl App {
         }
     }
 
-    /// 断线期间不接受输入，否则重连后会一下子全发出去。
+    /// Ignore input while disconnected, or it would all be sent at once after reconnecting.
     fn set_disconnected(&mut self, disconnected: bool) {
         if self.disconnected == disconnected {
             return;
@@ -149,7 +149,8 @@ impl App {
         }
     }
 
-    /// 第一次 Cmd+Q 请程序自行关闭；没有窗口或再按一次，就直接断开这个程序。
+    /// The first Cmd+Q asks the program to close itself; with no windows, or on a second press,
+    /// just disconnect it.
     fn quit(&mut self) {
         let toplevels: Vec<_> = self.windows.iter().filter_map(|w| w.toplevel()).collect();
         if self.quitting || toplevels.is_empty() {
@@ -161,18 +162,20 @@ impl App {
         self.quitting = true;
     }
 
-    // ---- 窗口 ----
+    // ---- Windows ----
 
     fn resized(&mut self, id: u64) {
         let Some(i) = self.windows.iter().position(|w| w.id == id) else { return };
         let win = &mut self.windows[i];
         let live = win.native.as_ref().is_some_and(|n| n.view.inLiveResize());
         if live {
-            // 用户手动拖了边框：不再算最大化，还没完成的切换也作废。
+            // The user dragged an edge: the window no longer counts as maximized, and any
+            // unfinished change is void.
             win.restore_frame = None;
             win.pending_frame = None;
         }
-        // 正在等程序画好另一个尺寸时，不能用当前尺寸盖掉它。
+        // While waiting for the program to draw another size, do not replace it with the current
+        // one.
         let waiting = win.pending_frame.is_some();
         if let (Some(toplevel), Some(native), false) = (win.toplevel(), &win.native, waiting) {
             let size = native.view.bounds().size;
@@ -190,7 +193,8 @@ impl App {
             });
             toplevel.send_pending_configure();
         }
-        // 立刻按新尺寸重画旧画面，边框和内容才贴合；新画面到了再换。
+        // Redraw the old picture at the new size right away so that the border fits the content,
+        // and swap when the new picture arrives.
         self.draw(i, true);
     }
 
@@ -207,7 +211,8 @@ impl App {
         }
         if focused {
             if self.key_window != Some(id) {
-                self.dismiss_popups(None); // 别的窗口留下的菜单，不能继续占着键盘
+                // menus left open by another window must not keep the keyboard
+                self.dismiss_popups(None);
             }
             self.key_window = Some(id);
             self.sync_caps_lock(NSEvent::modifierFlags_class());
@@ -224,10 +229,11 @@ impl App {
         self.update_progress();
     }
 
-    // ---- 鼠标 ----
+    // ---- Mouse ----
 
     fn motion(&mut self, id: u64, x: f64, y: f64) {
-        // 拖到窗口外面时不算在任何窗口上，但仍按起点窗口记位置，图标要跟着走。
+        // Outside of any window the drag is over nothing, but positions still count from the window
+        // it started in, as the icon has to follow.
         let hit = if self.drag.is_some() { self.window_under_drag(id, x, y) } else { Some((id, x, y)) };
         if hit.is_none() {
             self.dragged_out(id);
@@ -247,12 +253,14 @@ impl App {
     }
 
     fn leave(&mut self, id: u64) {
-        // 移进菜单时，菜单的进入可能先于原窗口的离开到达。
+        // When moving into a menu, its enter event may arrive before the original window's leave
+        // event.
         if self.pointer_window != Some(id) {
             return;
         }
         let pointer = self.pointer();
-        // 拖拽中移出窗口仍归原 surface，Smithay 的抓取会处理。
+        // While dragging, leaving the window still belongs to the original surface; Smithay's grab
+        // handles this.
         if !pointer.is_grabbed() {
             let location = pointer.current_location();
             let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.now_ms() };
@@ -264,12 +272,13 @@ impl App {
     fn button(&mut self, button: u32, pressed: bool) {
         let was_pressed = self.pressed_buttons.contains(&button);
         if pressed {
-            // 按下之后窗口就关掉的话，收不到松开事件，这里补上，否则远端会以为一直按着。
+            // If the window closes while a button is down, no release event arrives. Send one here,
+            // or the remote side would think it is still held.
             if was_pressed {
                 self.button(button, false);
             }
             self.pressed_buttons.push(button);
-            self.offer_pasteboard(); // 可能是要用菜单粘贴
+            self.offer_pasteboard(); // maybe to paste from a menu
         } else if was_pressed {
             self.pressed_buttons.retain(|b| *b != button);
         } else {
@@ -286,7 +295,7 @@ impl App {
         pointer.frame(self);
     }
 
-    /// 系统接管了鼠标，之后收不到松开事件，这里替它收尾。
+    /// The system took over the mouse and will not report its release, so finish up for it here.
     pub fn cancel_pointer(&mut self) {
         let pointer = self.pointer();
         let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now_ms());
@@ -309,7 +318,8 @@ impl App {
                 if precise {
                     frame = frame.value(axis, delta * speed);
                 } else {
-                    // 普通滚轮：一格约等于 15 个逻辑像素、120 个高精度单位。
+                    // A regular wheel: one notch is about 15 logical pixels, or 120 high-resolution
+                    // units.
                     frame = frame.value(axis, delta * 15.0).v120(axis, (delta * 120.0).round() as i32);
                 }
             } else if precise && ended {
@@ -320,20 +330,21 @@ impl App {
         pointer.frame(self);
     }
 
-    /// 触控板滑一个点，发给远端多少单位。
+    /// How many units to send to the remote side per point of trackpad movement.
     fn trackpad_speed(&self) -> f64 {
-        // 终端大多按原样滚动；其他程序大多把 10 个单位当成滚轮一格，会走 50 到 120 个点，要缩小。
+        // Terminals mostly scroll as told. Most other programs treat 10 units as a wheel notch and
+        // move 50 to 120 points, so scale down.
         let base = if self.in_terminal(self.pointer_window) { 1.0 } else { 0.2 };
         base * self.config.scroll.trackpad_speed
     }
 
-    // ---- 键盘 ----
+    // ---- Keyboard ----
 
     fn key(&mut self, evdev: u32, pressed: bool) {
         let keyboard = self.keyboard();
-        // XKB 键码 = evdev + 8
+        // XKB key code = evdev + 8
         let code = (evdev + 8).into();
-        // 重复按下或没按过就松开的，都不发。
+        // Do not send repeated presses, or releases of keys that were not pressed.
         if keyboard.pressed_keys().contains(&code) == pressed {
             return;
         }
@@ -344,13 +355,15 @@ impl App {
         });
     }
 
-    /// 让远端使用和 Mac 一样的键盘布局；用户用环境变量指定了布局时不干预。
+    /// Makes the remote side use the Mac's keyboard layout, unless the user chose one with an
+    /// environment variable.
     pub fn follow_mac_layout(&mut self) {
         let Some(layout) = Layout::current() else {
-            tracing::warn!("读取 Mac 键盘布局失败，远端沿用之前的布局");
+            tracing::warn!("failed to read the Mac keyboard layout; the remote side keeps the previous one");
             return;
         };
-        // 切换输入法也会走到这里，但底下的键盘布局通常没变。
+        // Switching input methods ends up here too, but the layout underneath usually stays the
+        // same.
         if self.layout.as_ref().is_some_and(|old| old.keymap == layout.keymap) {
             return;
         }
@@ -361,18 +374,18 @@ impl App {
         }
         self.release_all_keys();
         if let Err(err) = self.keyboard().set_keymap_from_string(self, keymap) {
-            tracing::warn!("应用键盘布局失败: {err}");
+            tracing::warn!("failed to apply the keyboard layout: {err}");
         }
         self.sync_caps_lock(NSEvent::modifierFlags_class());
     }
 
-    /// `cmd` 是按住 Cmd 时这个键对应的字符。
+    /// `cmd` is the character this key stands for while Cmd is held.
     fn mac_key(&mut self, code: u16, pressed: bool, cmd: Option<char>) {
         let Some(evdev) = to_evdev(code) else { return };
         if pressed && cmd.is_some_and(|c| self.cmd_shortcut(c)) {
             return;
         }
-        // 照 Linux 的习惯按 Ctrl+V 也行；终端里它不是粘贴。
+        // Ctrl+V works too, as is usual on Linux; in terminals it does not paste.
         let ctrl_v = pressed && self.keyboard().modifier_state().ctrl && Some(evdev) == self.evdev_for('v');
         if ctrl_v && !self.in_terminal(self.key_window) && self.paste_files_first() {
             return;
@@ -384,7 +397,8 @@ impl App {
         self.layout.as_ref()?.key_for(c).and_then(to_evdev)
     }
 
-    /// Cmd+C/V 等按 Mac 习惯转成 Ctrl；终端里 Ctrl+C 是中断，改用 Ctrl+Shift。
+    /// Cmd+C, Cmd+V and so on become Ctrl, as Mac users expect. In terminals Ctrl+C interrupts, so
+    /// use Ctrl+Shift.
     fn cmd_shortcut(&mut self, c: char) -> bool {
         let terminal = self.in_terminal(self.key_window);
         let allowed = if terminal { "cv" } else { "acvxz" };
@@ -397,7 +411,7 @@ impl App {
         self.send_shortcut(c)
     }
 
-    /// 替用户按下 Ctrl 加 `c`，终端里是 Ctrl+Shift。
+    /// Presses Ctrl plus `c` for the user, or Ctrl+Shift in terminals.
     fn send_shortcut(&mut self, c: char) -> bool {
         let Some(key) = self.evdev_for(c) else { return false };
         let terminal = self.in_terminal(self.key_window);
@@ -425,16 +439,20 @@ impl App {
         let Some(mask) = modifier_device_mask(code) else { return };
         let pressed = flags.0 & mask != 0;
         if pressed {
-            self.offer_pasteboard(); // 可能是要粘贴；截图之类不切换窗口也会改变剪贴板
+            // maybe to paste; screenshots and the like change the clipboard without switching
+            // windows
+            self.offer_pasteboard();
         }
         if !pressed && (evdev == LEFTMETA || evdev == RIGHTMETA) {
-            // 按住 Cmd 时系统不发其他键的松开事件，这里补上，否则远端会一直重复。
+            // The system does not report other keys being released while Cmd is held. Release them
+            // here, or they would repeat forever on the remote side.
             self.release_non_modifiers();
         }
         self.key(evdev, pressed);
     }
 
-    /// 以 Mac 的大写锁定状态为准，而不是转发按键：很多人用 Caps Lock 切输入法，那时它并不锁定大写。
+    /// Go by the Mac's Caps Lock state instead of forwarding the key: many people use Caps Lock to
+    /// switch input methods, and it does not lock capitals then.
     fn sync_caps_lock(&mut self, flags: NSEventModifierFlags) {
         let on = flags.contains(NSEventModifierFlags::CapsLock);
         if self.keyboard().modifier_state().caps_lock != on {

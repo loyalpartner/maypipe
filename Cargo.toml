@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*"]
-# 根目录没有程序包，要写明，否则会用旧版规则
+# The root has no package, so this must be explicit; otherwise the old resolver is used
 resolver = "2"
 
 [profile.release]

@@ -5,7 +5,7 @@ import { drawFrame, start } from "./setup.mjs";
 const LEFT = 0x110, RIGHT = 0x111;
 const mouse = (x, y, buttons = 0) => ({ offsetX: x, offsetY: y, buttons });
 
-test("同时按两个鼠标键，按下和松开都不丢", () => {
+test("no press or release is lost with two mouse buttons down", () => {
   const { program, canvas } = start();
   const pointer = program.device("wl_pointer");
   program.window(400, 200);
@@ -19,7 +19,7 @@ test("同时按两个鼠标键，按下和松开都不丢", () => {
   assert.deepEqual(buttons, [[LEFT, 1], [RIGHT, 1], [LEFT, 0], [RIGHT, 0]]);
 });
 
-test("鼠标不动，窗口出现或关闭后也会换到下面的窗口", () => {
+test("the pointer moves to the window underneath when windows open or close", () => {
   const { program, canvas, input } = start();
   const below = program.window(600, 600);
   canvas.fire("pointermove", mouse(500, 400));
@@ -32,7 +32,7 @@ test("鼠标不动，窗口出现或关闭后也会换到下面的窗口", () =>
   assert.equal(input.focus, below.surface);
 });
 
-test("没有声明窗口范围时，从实际大小开始缩放", () => {
+test("without a declared geometry, resizing starts from the actual size", () => {
   const { program, canvas } = start();
   const window = program.window(400, 200);
   canvas.fire("pointermove", mouse(500, 400));
@@ -45,7 +45,7 @@ test("没有声明窗口范围时，从实际大小开始缩放", () => {
   assert.deepEqual(program.received(window.toplevel, "configure").at(-1).slice(0, 2), [410, 200]);
 });
 
-/** 打开一个窗口，返回按键函数和程序收到的键盘事件。 */
+/** Opens a window and returns key functions and the keyboard events the program received. */
 function typing(options) {
   const context = start(options);
   const keyboard = context.program.device("wl_keyboard");
@@ -59,7 +59,7 @@ function typing(options) {
   return { ...context, log, press };
 }
 
-test("大写锁定在第一个字母之前生效，小键盘总是数字", () => {
+test("Caps Lock applies before the first letter, and the keypad always types digits", () => {
   const { log, press } = typing();
   const before = log();
   assert.deepEqual(before.at(-1), ["modifiers", 0, 16]);
@@ -67,7 +67,7 @@ test("大写锁定在第一个字母之前生效，小键盘总是数字", () =>
   assert.deepEqual(log().slice(before.length), [["modifiers", 0, 18], [30, 1]]);
 });
 
-test("修饰键先发按键再发状态，字母相反", () => {
+test("modifiers send the key before the state, letters the other way round", () => {
   const { log, press } = typing();
   const before = log().length;
   press("keydown", "ShiftLeft", { shiftKey: true });
@@ -76,14 +76,14 @@ test("修饰键先发按键再发状态，字母相反", () => {
   assert.deepEqual(log().slice(before), [[42, 1], ["modifiers", 1, 16], [30, 1], [42, 0], ["modifiers", 0, 16]]);
 });
 
-test("按着字母再按 Cmd，字母会松开", () => {
+test("pressing Cmd releases a held letter", () => {
   const { log, press } = typing();
   press("keydown", "KeyJ");
   press("keydown", "MetaLeft", { metaKey: true });
   assert.deepEqual(log().at(-1), [36, 0]);
 });
 
-test("Cmd+V 等浏览器给出内容后，换成 Ctrl+V；单按的 Alt 不会打开菜单", () => {
+test("Cmd+V becomes Ctrl+V once the browser provides the content, and a lone Alt opens no menu", () => {
   const { log, press, input } = typing({ desktop: true });
   const keys = () => log().filter(([name]) => name !== "modifiers");
   press("keydown", "MetaLeft", { metaKey: true });
@@ -99,7 +99,7 @@ test("Cmd+V 等浏览器给出内容后，换成 Ctrl+V；单按的 Alt 不会�
   assert.deepEqual(keys().slice(10), [[29, 1], [42, 1], [52, 1], [52, 0], [29, 0], [42, 0]]);
 });
 
-test("桌面模式下 Cmd 组合键按下后立即松开，Cmd 当作 Alt", () => {
+test("in desktop mode Cmd acts as Alt and its combinations are released at once", () => {
   const { log, press } = typing({ desktop: true });
   const before = log().length;
   press("keydown", "MetaLeft", { metaKey: true });
