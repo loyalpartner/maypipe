@@ -3,7 +3,7 @@ class Maypipe < Formula
   homepage "https://github.com/loyalpartner/maypipe"
   url "https://github.com/loyalpartner/maypipe/releases/download/v0.1.0/maypipe-0.1.0.arm64_sonoma.bottle.tar.gz"
   sha256 "7541f841b56da992eee9ba843ad2b59c035796faea9b68df2ceea45fe14e2989"
-  license all_of: ["MIT", "GPL-3.0-or-later"]
+  license all_of: ["MIT", "GPL-3.0-or-later", "MPL-2.0"]
 
   bottle do
     root_url "https://github.com/loyalpartner/maypipe/releases/download/v0.1.0"
@@ -22,7 +22,7 @@ class Maypipe < Formula
 
   def caveats
     <<~EOS
-      Install waypipe on the remote Linux machine, then run:
+      Show a program from a remote Linux machine:
         maypipe ssh user@host PROGRAM
     EOS
   end

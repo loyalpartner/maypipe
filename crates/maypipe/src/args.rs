@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, path::Path};
 
-use crate::i18n::pick;
+use crate::{i18n::pick, remote::tools};
 
 /// Single-letter ssh options that take a value, see `man ssh`.
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
@@ -59,11 +59,11 @@ pub fn set_remote_environment(
         args.splice(start..start, ["-R".into(), format!("{remote}:{}", local.display()).into()]);
         variables = format!("ibus={remote}");
     }
-    let mut waypipe = start_script(&variables);
+    let mut command = start_script(&variables);
     if let Some(session) = tray {
-        waypipe.insert_str(0, &format!("env MAYPIPE_SESSION={session} "));
+        command.insert_str(0, &format!("env MAYPIPE_SESSION={session} "));
     }
-    args.splice(0..0, ["--remote-bin".into(), waypipe.into()]);
+    args.splice(0..0, ["--remote-bin".into(), command.into()]);
     args
 }
 
@@ -90,7 +90,8 @@ fn has_remote_bin(options: &[OsString]) -> bool {
 fn start_script(variables: &str) -> String {
     let chinese = pick("", "1");
     let script = include_str!("remote/start.sh");
-    format!("{} sh", inline_script(&format!("chinese={chinese} check= ibus= {variables}\n{script}")))
+    let tools = tools::variables();
+    format!("{} sh", inline_script(&format!("chinese={chinese} check= ibus= {tools} {variables}\n{script}")))
 }
 
 /// Turns a script into a single command, to be followed by `$0` and the other arguments.

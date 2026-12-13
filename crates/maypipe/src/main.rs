@@ -29,7 +29,7 @@ use std::{
 
 use i18n::{pick, tr};
 use input::ibus;
-use remote::{files, shared, websocket};
+use remote::{files, shared, tools, websocket};
 
 const USAGE: &str = "\
 maypipe - show remote Linux Wayland programs as native Mac windows
@@ -42,7 +42,7 @@ Examples:
   maypipe ssh user@host                   # open a remote shell; its graphical programs show up on the Mac
   maypipe ssh user@host foot              # start a program directly
   maypipe -c zstd ssh -p 2222 user@host firefox
-  maypipe --xwls ssh user@host xterm      # X11 programs; needs xwayland-satellite on the remote side
+  maypipe --xwls ssh user@host xterm      # X11 programs; needs Xwayland on the remote side
   maypipe --tray ssh user@host wechat     # put tray icons in the Mac menu bar
   maypipe -d ssh user@host                # keep a connection and tray in the background for later commands
   maypipe -d ssh user@host wechat         # as above, and start a program without occupying the terminal
@@ -69,7 +69,7 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
   maypipe ssh user@host                   # 进入远端 shell，在里面启动的图形程序都显示到 Mac
   maypipe ssh user@host foot              # 直接启动一个程序
   maypipe -c zstd ssh -p 2222 user@host firefox
-  maypipe --xwls ssh user@host xterm      # X11 程序，远端需要 xwayland-satellite
+  maypipe --xwls ssh user@host xterm      # X11 程序，远端需要 Xwayland
   maypipe --tray ssh user@host wechat     # 把程序的托盘图标放到 Mac 菜单栏
   maypipe -d ssh user@host                # 多路复用：在后台保持连接和托盘，之后的命令自动共用
   maypipe -d ssh user@host wechat         # 同上，并在后台启动程序，不占着终端
@@ -167,12 +167,9 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
             // nothing it prints in the background is seen, so find problems first
             if let Some(check) = args::remote_check(&args) {
                 let shared = shared::find(ssh).map(|dir| shared::ssh_options(&dir));
-                let status = Command::new("ssh")
-                    .args(shared.iter().flatten())
-                    .args(check)
-                    .stdin(Stdio::null())
-                    .status()?;
-                if !status.success() {
+                let shared = shared.as_ref().map_or(&[][..], |options| options);
+                let status = Command::new("ssh").args(shared).args(check).stdin(Stdio::null()).status()?;
+                if !status.success() && !tools::send_if_missing(status, &[shared, ssh].concat())? {
                     std::process::exit(status.code().unwrap_or(1));
                 }
             }
@@ -185,6 +182,8 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         args::add_ssh_options(&mut args, shared::ssh_options(shared));
     }
 
+    let starts_remote_waypipe = args::remote_check(&args).is_some();
+
     let parent = shared.clone().unwrap_or_else(std::env::temp_dir);
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir_in(parent)?;
     let waypipe_socket = dir.path().join("waypipe");
@@ -196,6 +195,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         }
         None => args::ssh_destination(&args),
     };
+    let destination = remote.clone();
     let connection = web.map(websocket::Connection::open).transpose()?;
 
     let socket_path = dir.path().join("wayland-0");
@@ -289,6 +289,11 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         // This side is leaving first, so tell the remote side.
         drop(stop);
         let _ = outcome.recv_timeout(Duration::from_secs(2));
+    }
+    if let Some(ssh) = destination.filter(|_| starts_remote_waypipe) {
+        if tools::send_if_missing(status, &ssh)? {
+            return Err(tools::start_over().into());
+        }
     }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }

@@ -4,27 +4,21 @@
 #   chinese  show messages in Chinese
 #   check    only look for what is missing, do not start anything
 #   ibus     the socket of the IBus service for X11 programs
+#   tools    the name of the directory with the programs maypipe sends here, see tools.rs
+#   x86_64, aarch64
+#            the status to exit with to have them sent for that architecture
 
+stop() {
+  [ "$ibus" ] && rm -f "$ibus"
+  exit "$1"
+}
 fail() {
   if [ "$chinese" ]; then echo "maypipe: $2" >&2; else echo "maypipe: $1" >&2; fi
-  [ "$ibus" ] && rm -f "$ibus"
-  exit 127
+  stop 127
 }
 has() { command -v "$1" > /dev/null 2>&1; }
 
-if ! has waypipe; then
-  install="sudo apt install waypipe"
-  if has pacman; then install="sudo pacman -S waypipe"
-  elif has dnf; then install="sudo dnf install waypipe"
-  elif has zypper; then install="sudo zypper install waypipe"
-  elif has apk; then install="sudo apk add waypipe"
-  elif ! has apt; then install=waypipe
-  fi
-  fail "waypipe is not installed on the remote machine. Install it there: $install" \
-    "远端没有安装 waypipe，请在远端安装: $install"
-fi
-
-x11= server= program=
+x11= socket= server= program= previous=
 for arg; do
   if [ "$server" ]; then
     [ "$arg" = -- ] && continue
@@ -32,17 +26,40 @@ for arg; do
     break
   fi
   case $arg in --xwls) x11=1 ;; server) server=1 ;; esac
+  [ "$previous" = --socket ] && socket=$arg
+  previous=$arg
 done
-if [ "$x11" ]; then
-  waypipe --help 2>&1 | grep -q -e --xwls || fail \
-    "waypipe on the remote machine is too old for X11 programs (--xwls). Install a newer version there." \
-    "远端的 waypipe 版本太旧，不支持 X11 程序（--xwls），请在远端换成新版本。"
-  has xwayland-satellite || fail \
-    "X11 programs (--xwls) need xwayland-satellite on the remote machine: https://github.com/Supreeeme/xwayland-satellite" \
-    "X11 程序（--xwls）需要在远端安装 xwayland-satellite: https://github.com/Supreeeme/xwayland-satellite"
+if [ "$socket" ] && ! [ -S "$socket" ]; then
+  fail "the ssh server does not allow forwarding. Set AllowTcpForwarding yes in its sshd_config." \
+    "远端的 ssh 服务禁止转发，请在它的 sshd_config 里设置 AllowTcpForwarding yes。"
 fi
 if [ "$program" ] && ! has "$program"; then
   fail "$program was not found on the remote machine." "远端找不到程序 $program。"
+fi
+if [ "$x11" ] && ! has Xwayland; then
+  fail "X11 programs (--xwls) need Xwayland, which is not installed on the remote machine." \
+    "X11 程序（--xwls）需要 Xwayland，远端没有安装。"
+fi
+
+# Prefer what is installed here. waypipe before 0.10 cannot run X11 programs.
+tools=${XDG_CACHE_HOME:-$HOME/.cache}/maypipe/$tools
+waypipe=waypipe missing=
+if ! has waypipe || { [ "$x11" ] && ! waypipe --help 2>&1 | grep -q -e --xwls; }; then
+  waypipe=$tools/waypipe
+  missing=waypipe
+fi
+if [ "$x11" ] && ! has xwayland-satellite; then
+  PATH=$PATH:$tools
+  missing="$missing xwayland-satellite"
+fi
+if [ "$missing" ] && ! [ -x "$tools/waypipe" ]; then
+  case $(uname -sm) in
+    "Linux x86_64") [ "$x86_64" ] && stop "$x86_64" ;;
+    "Linux aarch64") [ "$aarch64" ] && stop "$aarch64" ;;
+  esac
+  missing=$(echo $missing)
+  fail "the remote machine has no suitable $missing, and maypipe has none for $(uname -sm)." \
+    "远端没有可用的 $missing，maypipe 也没有适合 $(uname -sm) 的版本。"
 fi
 [ "$check" ] && exit
 
@@ -70,8 +87,10 @@ if [ "$ibus" ]; then
     IBUS_ADDRESS="unix:path=$ibus" IBUS_ADDRESS_FILE="$address"
 fi
 trap : HUP INT TERM
-waypipe "$@"
+"$waypipe" "$@"
 status=$?
+# the program must not be mistaken for a request to send the tools
+case $status in "$x86_64" | "$aarch64") status=1 ;; esac
 [ "$ibus" ] && rm -f "$ibus" "$address"
 [ "$temporary" ] && rm -rf "$temporary"
 exit $status

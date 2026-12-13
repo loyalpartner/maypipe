@@ -21,9 +21,9 @@ brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
 brew install loyalpartner/maypipe/maypipe
 ```
 
-On the remote machine, install `waypipe`.
+Nothing needs to be installed on the remote machine. If it has no `waypipe`, maypipe copies one to `~/.cache/maypipe` there (Linux on x86_64 or ARM64).
 
-To build from source instead, you need Rust and waypipe-darwin 0.11.3 or later:
+To build from source instead, you need Rust and waypipe-darwin 0.11.3 or later. Builds from source don't copy anything, so install `waypipe` on the remote machine yourself:
 
 ```bash
 brew install libxkbcommon J-x-Z/tap/waypipe-darwin
@@ -35,7 +35,7 @@ cargo install --path crates/maypipe
 ```bash
 maypipe ssh user@host                # open a shell; graphical programs started in it show up on the Mac
 maypipe ssh user@host foot           # start one program
-maypipe --xwls ssh user@host xterm   # X11 programs; needs xwayland-satellite on the remote machine
+maypipe --xwls ssh user@host xterm   # X11 programs; needs Xwayland on the remote machine
 maypipe --tray ssh user@host wechat  # show tray icons; needs systemd and ssh without a password prompt
 maypipe -d ssh user@host             # keep a connection in the background for later commands to share
 ```

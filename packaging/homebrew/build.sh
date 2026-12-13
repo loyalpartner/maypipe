@@ -27,6 +27,10 @@ fi
 WAYPIPE_REPO=J-x-Z/waypipe-darwin
 WAYPIPE_COMMIT=b293606dc1ad88a14ac9409cb0d948a6ea901750
 
+# The static Linux builds of these two are sent to remote machines that do not have them.
+SATELLITE_REPO=Supreeeme/xwayland-satellite
+SATELLITE_COMMIT=b83eab900644e4c7c77982ce3d44cb490f0c5e1d # v0.8.3
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/maypipe/Cargo.toml)
 # sonoma in the file name is macOS 14, meaning it installs on that and anything newer.
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -37,6 +41,9 @@ trap 'rm -rf "$work"' EXIT
 
 curl -fsSL "https://github.com/$WAYPIPE_REPO/archive/$WAYPIPE_COMMIT.tar.gz" | tar xz -C "$work"
 waypipe=$work/waypipe-darwin-$WAYPIPE_COMMIT
+curl -fsSL "https://github.com/$SATELLITE_REPO/archive/$SATELLITE_COMMIT.tar.gz" | tar xz -C "$work"
+satellite=$work/xwayland-satellite-$SATELLITE_COMMIT
+packaging/homebrew/remote-tools.sh "$waypipe" "$satellite" "$work/remote-tools"
 
 # Keep local paths out of the binaries.
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$work=/build"
@@ -52,7 +59,7 @@ cargo build --release --locked -p maypipe
 
 # The open source libraries used require their licenses to be distributed along.
 licenses() {
-    cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin |
+    cargo metadata --format-version 1 --locked --filter-platform "$1" |
         jq -r '.packages[] | select(.source) | "\(.name) \(.version) (\(.license // "see below"))\t\(.manifest_path)"' |
         while IFS=$'\t' read -r package manifest; do
             printf '\n==== %s ====\n' "$package"
@@ -69,8 +76,19 @@ strip "$keg/libexec/"{maypipe,waypipe}
 "$keg/libexec/maypipe" --version
 "$keg/libexec/waypipe" --version
 cp LICENSE "$waypipe/LICENSE.GPLv3" "$keg/"
-{ licenses; (cd "$waypipe" && licenses); } > "$keg/THIRD-PARTY-LICENSES"
-echo "waypipe source: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT" > "$keg/WAYPIPE-SOURCE"
+cp "$satellite/LICENSE" "$keg/LICENSE.MPLv2"
+cp "$work/remote-tools/"linux-*.tar.gz "$keg/libexec/"
+{
+    licenses aarch64-apple-darwin
+    (cd "$waypipe" && licenses aarch64-apple-darwin)
+    (cd "$satellite" && licenses aarch64-unknown-linux-gnu)
+    cat "$work/remote-tools/licenses"
+} > "$keg/THIRD-PARTY-LICENSES"
+cat > "$keg/SOURCES" <<END
+waypipe: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT
+xwayland-satellite: https://github.com/$SATELLITE_REPO/tree/$SATELLITE_COMMIT
+Both are unmodified and built by https://github.com/loyalpartner/maypipe/tree/main/packaging/homebrew
+END
 # Uses the bundled waypipe without affecting one the user installed; the environment variable of the
 # same name still overrides it.
 cat > "$keg/bin/maypipe" <<'END'

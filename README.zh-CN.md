@@ -21,9 +21,9 @@ brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
 brew install loyalpartner/maypipe/maypipe
 ```
 
-远端安装 `waypipe`。
+远端不用装任何东西。如果没有 `waypipe`，maypipe 会自动传一份到远端的 `~/.cache/maypipe`（支持 x86_64 和 ARM64 的 Linux）。
 
-也可以从源码安装，需要 Rust 和 waypipe-darwin 0.11.3 或更新版本：
+也可以从源码安装，需要 Rust 和 waypipe-darwin 0.11.3 或更新版本。这样装的不会自动传，要自己在远端安装 `waypipe`：
 
 ```bash
 brew install libxkbcommon J-x-Z/tap/waypipe-darwin
@@ -35,7 +35,7 @@ cargo install --path crates/maypipe
 ```bash
 maypipe ssh user@host                # 进入远端 shell，在里面启动的图形程序都显示到 Mac
 maypipe ssh user@host foot           # 直接启动一个程序
-maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satellite
+maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 Xwayland
 maypipe --tray ssh user@host wechat  # 显示托盘图标，远端需要 systemd，且 ssh 不用输密码
 maypipe -d ssh user@host             # 在后台保持连接，之后的命令自动共用
 ```
