@@ -1,0 +1,95 @@
+# maypipe
+
+[English](README.md) | 中文
+
+一条命令，把远程 Linux 上的 Wayland 程序显示成原生 Mac 窗口。相当于 Mac 上的 `waypipe`。
+
+![演示：远程 Linux 上的程序显示成 Mac 窗口](docs/demo-zh.webp)
+
+- 每个程序在 Dock 和 Cmd+Tab 里都有自己的名称和图标
+- 直接用 Mac 的输入法和键盘布局打字
+- 复制粘贴文本、图片和文件，也可以和访达互相拖放文件
+- 托盘图标显示在 Mac 菜单栏
+- 退出后不留任何后台程序
+
+## 安装
+
+Mac 上：
+
+```bash
+brew install libxkbcommon J-x-Z/tap/waypipe-darwin
+cargo install --path crates/maypipe
+```
+
+远端安装 `waypipe`。
+
+## 使用
+
+```bash
+maypipe ssh user@host                # 进入远端 shell，在里面启动的图形程序都显示到 Mac
+maypipe ssh user@host foot           # 直接启动一个程序
+maypipe --xwls ssh user@host xterm   # X11 程序，远端需要 xwayland-satellite
+maypipe --tray ssh user@host wechat  # 显示托盘图标，远端需要 systemd，且 ssh 不用输密码
+maypipe -d ssh user@host             # 在后台保持连接，之后的命令自动共用
+```
+
+其他选项和 `waypipe` 一样，只是它的 `-d` 要写成 `--debug`。更多用法见 `maypipe --help`。
+
+| 按键 | 作用 |
+|---|---|
+| Cmd+C / V | 复制粘贴，终端里也能用 |
+| Cmd+W | 关闭窗口 |
+| Cmd+Q | 退出程序，再按一次强制断开 |
+
+### 小提示
+
+- **滚动卡顿**：先试 `maypipe -c zstd=6 ssh ...`，还不够再打开下面的 `low_resolution`。
+- **ssh 要输密码**：先运行一次 `maypipe -d ssh user@host`，之后不用再输。传文件也需要这样。
+- **X11 程序用输入法**：GTK 程序需要远端装有 `ibus` 软件包。
+- **排查问题**：设置 `MAYPIPE_LOG=debug` 查看日志。
+
+## 配置
+
+写在 `~/.config/maypipe/config.toml`，可以没有。下面都是默认值：
+
+```toml
+[display]
+low_resolution = false        # 只传四分之一的像素：网络慢时更流畅，文字没那么锐利
+
+[scroll]
+trackpad_speed = 1            # 0.1 到 10
+
+[border]                      # 彩色边框，和本地窗口区分
+enabled = false
+color = "pink"                # red、orange、yellow、green、cyan、blue、purple、pink 或 "#rrggbb"
+width = 3
+
+[watermark]                   # 在窗口角落显示远端主机名
+enabled = false
+opacity = 0.6
+
+[clipboard]
+auto_transfer_limit = "2MB"   # 超过这个大小，传之前先问
+keep_days = 7                 # 传过的文件保留几天
+```
+
+## 限制
+
+- 不适合视频和 3D。
+- 不能传文件夹，要先压缩；一次最多传 1 GB。
+- 只支持 XIM 的 X11 程序（如 xterm）不能用输入法。
+- 不支持老式的 X11 托盘图标。
+
+## 工作原理
+
+`waypipe` 只转发 Wayland 协议，另一头要有合成器来接，而 Mac 上没有。maypipe 就是这个合成器：把每个远端窗口变成一个 Mac 窗口。
+
+```
+远端程序 → waypipe → ssh → waypipe → maypipe → macOS
+```
+
+仓库里还有 `crates/maypipe-web`，可以改在浏览器里显示远端程序。
+
+## 许可证
+
+[MIT](LICENSE)。waypipe 是独立的程序，以 GPLv3 授权。`crates/maypipe-web/static` 里有参考 waypipe 和取自 xkeyboard-config 的内容，见那里的 `COPYING` 文件。
