@@ -172,6 +172,9 @@ export class Compositor {
     return ++this.serial;
   }
 
+  /** 一个 CSS 像素对应屏幕上几个像素，画布大小改变时更新。 */
+  private pixelRatio = currentPixelRatio();
+
   get size(): Size {
     const { canvas } = this.renderer;
     return [Math.round(canvas.clientWidth * this.density), Math.round(canvas.clientHeight * this.density)];
@@ -179,13 +182,14 @@ export class Compositor {
 
   /** 一个 CSS 像素对应几个窗口坐标。 */
   get density() {
-    return this.unscaled ? devicePixelRatio : 1;
+    return this.unscaled ? this.pixelRatio : 1;
   }
 
   resize() {
     const { canvas } = this.renderer;
-    canvas.width = Math.round(canvas.clientWidth * devicePixelRatio);
-    canvas.height = Math.round(canvas.clientHeight * devicePixelRatio);
+    this.pixelRatio = currentPixelRatio();
+    canvas.width = Math.round(canvas.clientWidth * this.pixelRatio);
+    canvas.height = Math.round(canvas.clientHeight * this.pixelRatio);
     for (const client of this.clients) client.all("wl_output").forEach((output) => this.describeOutput(output));
     for (const window of this.windows) {
       if (window.fills) this.configure(window, ...this.size);
@@ -195,7 +199,7 @@ export class Compositor {
   }
 
   describeOutput(output: Resource<"wl_output">) {
-    const scale = this.unscaled ? 1 : Math.ceil(devicePixelRatio);
+    const scale = this.unscaled ? 1 : Math.ceil(this.pixelRatio);
     const [width, height] = this.size.map((value) => value * scale);
     output.send("geometry", 0, 0, 300, 200, 0, "maypipe", "web", 0);
     output.send("mode", 1, width, height, 60000);
@@ -660,6 +664,11 @@ function fillBuffer(
 
 function emptyState(): Pending {
   return { damage: [], frames: [] };
+}
+
+/** 手机把网页缩小显示，只看 devicePixelRatio 会画出几倍于屏幕的像素，内存不够用。 */
+function currentPixelRatio() {
+  return devicePixelRatio * Math.min(1, globalThis.visualViewport?.scale ?? 1);
 }
 
 export function sizeOf({ texture, scale }: Surface): Size {

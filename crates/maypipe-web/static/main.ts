@@ -118,5 +118,20 @@ socket.onmessage = ({ data }) => {
   stats.busy += performance.now() - started;
 };
 socket.onopen = () => (status.textContent = "正在启动远端程序…");
-socket.onclose = () => (status.textContent += "\n连接已断开");
+socket.onclose = () => {
+  if (compositor.desktop && shown) return reconnect(); // 从没显示过的，留着出错的原因
+  status.textContent += "\n连接已断开";
+};
+
+/** 睡眠、手机切到后台或换网络时连接会断，重新打开网页就能接着用。 */
+async function reconnect() {
+  status.textContent = "连接已断开，正在重新连接…";
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (document.hidden) continue;
+    // 先确认连得上，不然刷新后只剩浏览器的错误页。登录过期时会得到跳转，也要刷新。
+    const reply = await fetch(location.href, { redirect: "manual", signal: AbortSignal.timeout(5000) }).catch(() => null);
+    if (reply?.ok || reply?.type === "opaqueredirect") return location.reload();
+  }
+}
 Object.assign(window, { compositor, stats }); // 调试用
