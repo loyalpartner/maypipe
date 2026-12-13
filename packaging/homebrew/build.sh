@@ -23,13 +23,17 @@ if [[ $(uname -m) != arm64 ]]; then
     exit 1
 fi
 
-# v0.11.3-darwin.1
-WAYPIPE_REPO=J-x-Z/waypipe-darwin
-WAYPIPE_COMMIT=b293606dc1ad88a14ac9409cb0d948a6ea901750
+# v0.11.3-darwin.1 of J-x-Z/waypipe-darwin, plus moving scrolled content instead of sending it again
+WAYPIPE_REPO=loyalpartner/waypipe-darwin
+WAYPIPE_COMMIT=0594e957aeaf332242c16caefec95e1162531bce
 
-# The static Linux builds of these two are sent to remote machines that do not have them.
+# The static Linux builds of these two are sent to remote machines.
 SATELLITE_REPO=Supreeeme/xwayland-satellite
 SATELLITE_COMMIT=b83eab900644e4c7c77982ce3d44cb490f0c5e1d # v0.8.3
+
+# Remote machines get the archive again when this changes. Also change it if they are built
+# differently from the same source.
+export MAYPIPE_TOOLS=tools-${WAYPIPE_COMMIT:0:7}-${SATELLITE_COMMIT:0:7}
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/maypipe/Cargo.toml)
 # sonoma in the file name is macOS 14, meaning it installs on that and anything newer.
@@ -87,7 +91,8 @@ cp "$work/remote-tools/"linux-*.tar.gz "$keg/libexec/"
 cat > "$keg/SOURCES" <<END
 waypipe: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT
 xwayland-satellite: https://github.com/$SATELLITE_REPO/tree/$SATELLITE_COMMIT
-Both are unmodified and built by https://github.com/loyalpartner/maypipe/tree/main/packaging/homebrew
+waypipe is https://github.com/J-x-Z/waypipe-darwin with faster scrolling; xwayland-satellite is
+unmodified. Both are built by https://github.com/loyalpartner/maypipe/tree/main/packaging/homebrew
 END
 # Uses the bundled waypipe without affecting one the user installed; the environment variable of the
 # same name still overrides it.

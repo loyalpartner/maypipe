@@ -36,31 +36,34 @@ if [ "$program" ] && ! has "$program"; then
   fail "$program was not found on the remote machine." "远端找不到程序 $program。"
 fi
 
-# Prefer what is installed here. Old versions of waypipe cannot run X11 programs.
 tools=${XDG_CACHE_HOME:-$HOME/.cache}/maypipe/$tools-$(uname -m)
-waypipe=waypipe missing=
-if ! has waypipe || { [ "$x11" ] && ! waypipe --help 2>&1 | grep -q -e --xwls; }; then
-  waypipe=$tools/waypipe
-  missing=waypipe
-fi
 if [ "$x11" ] && ! has xwayland-satellite; then
   # one installed here may know where to find Xwayland by itself
   has Xwayland || fail \
     "X11 programs (--xwls) need Xwayland, which is not installed on the remote machine." \
     "X11 程序（--xwls）需要 Xwayland，远端没有安装。"
   PATH=$PATH:$tools
-  missing="$missing xwayland-satellite"
 fi
-if [ "$missing" ] && [ -x "$tools/waypipe" ]; then
+
+# Prefer our own waypipe, which sends much less while scrolling, to one installed here.
+if [ -x "$tools/waypipe" ]; then
+  waypipe=$tools/waypipe
   touch "$tools" # still in use, see receive_tools.sh
-elif [ "$missing" ]; then
+else
   case $(uname -sm) in
     "Linux x86_64") [ "$x86_64" ] && stop "$x86_64" ;;
     "Linux aarch64") [ "$aarch64" ] && stop "$aarch64" ;;
   esac
-  missing=$(echo $missing)
-  fail "the remote machine has no suitable $missing, and maypipe has none for $(uname -sm)." \
-    "远端没有可用的 $missing，maypipe 也没有适合 $(uname -sm) 的版本。"
+  waypipe=waypipe missing=
+  # old versions cannot run X11 programs
+  if ! has waypipe || { [ "$x11" ] && ! waypipe --help 2>&1 | grep -q -e --xwls; }; then
+    missing=waypipe
+  elif [ "$x11" ] && ! has xwayland-satellite; then
+    missing=xwayland-satellite
+  fi
+  [ "$missing" ] && fail \
+    "the remote machine has no suitable $missing, and maypipe could not provide one for $(uname -sm)." \
+    "远端没有可用的 $missing，maypipe 也没能提供适合 $(uname -sm) 的版本。"
 fi
 [ "$check" ] && exit
 

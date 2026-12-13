@@ -21,7 +21,7 @@ brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
 brew install loyalpartner/maypipe/maypipe
 ```
 
-远端不用装任何东西。如果没有 `waypipe`，maypipe 会自动传一份到远端的 `~/.cache/maypipe`（支持 x86_64 和 ARM64 的 Linux）。
+远端不用装任何东西。第一次连接时，maypipe 会把自带的 `waypipe` 传到远端的 `~/.cache/maypipe`（支持 x86_64 和 ARM64 的 Linux），滚动更流畅。想用远端自己装的，加上 `--remote-bin waypipe`。
 
 也可以从源码安装，需要 Rust 和 waypipe-darwin 0.11.3 或更新版本。这样装的不会自动传，要自己在远端安装 `waypipe`：
 
@@ -50,7 +50,7 @@ maypipe -d ssh user@host             # 在后台保持连接，之后的命令�
 
 ### 小提示
 
-- **滚动卡顿**：先试 `maypipe -c zstd=6 ssh ...`，还不够再打开下面的 `low_resolution`。
+- **滚动卡顿**：先试 `maypipe -c zstd ssh ...`，还不够再打开下面的 `low_resolution`。
 - **ssh 要输密码**：先运行一次 `maypipe -d ssh user@host`，之后不用再输。传文件也需要这样。
 - **X11 程序用输入法**：GTK 程序需要远端装有 `ibus` 软件包。
 - **排查问题**：设置 `MAYPIPE_LOG=debug` 查看日志。

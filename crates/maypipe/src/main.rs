@@ -295,7 +295,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         let _ = outcome.recv_timeout(Duration::from_secs(2));
     }
     if let Some(args) = checked_args {
-        if tools::send_if_missing(status, &args)? {
+        if tools::send_if_missing(status, &args) {
             return Err(tools::start_over().into());
         }
     }

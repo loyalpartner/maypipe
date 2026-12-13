@@ -21,7 +21,7 @@ brew tap loyalpartner/maypipe https://github.com/loyalpartner/maypipe
 brew install loyalpartner/maypipe/maypipe
 ```
 
-Nothing needs to be installed on the remote machine. If it has no `waypipe`, maypipe copies one to `~/.cache/maypipe` there (Linux on x86_64 or ARM64).
+Nothing needs to be installed on the remote machine. The first time, maypipe copies its own `waypipe` to `~/.cache/maypipe` there (Linux on x86_64 or ARM64), which makes scrolling smoother. To use the installed one instead, add `--remote-bin waypipe`.
 
 To build from source instead, you need Rust and waypipe-darwin 0.11.3 or later. Builds from source don't copy anything, so install `waypipe` on the remote machine yourself:
 
@@ -50,7 +50,7 @@ Other options are the same as in `waypipe`; write its own `-d` as `--debug`. See
 
 ### Tips
 
-- **Choppy scrolling**: try `maypipe -c zstd=6 ssh ...`, then `low_resolution` below.
+- **Choppy scrolling**: try `maypipe -c zstd ssh ...`, then `low_resolution` below.
 - **Password logins**: run `maypipe -d ssh user@host` once, and later commands won't ask again. File transfers need this too.
 - **Input methods in X11 programs**: GTK programs need the `ibus` package on the remote machine.
 - **Problems**: set `MAYPIPE_LOG=debug` to see what is going on.

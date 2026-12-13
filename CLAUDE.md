@@ -50,7 +50,7 @@ Processes communicate through the session directory: sockets, plus files that di
 
 **Files.** Files are transferred over a separate connection by a shell script run on the remote side (`remote/files.rs`, `files.sh`), and only then pasted or dropped for the user (`input/files.rs`, `input/drop.rs`). Never take focus to finish a paste; leave a button in the notice instead.
 
-**Remote scripts.** Scripts run on the remote machine go through `args::inline_script`, which makes them safe for any login shell. `remote/start.sh` runs first: it checks what is missing, then starts waypipe. If waypipe is missing, `remote/tools.rs` sends the bundled one and starts over.
+**Remote scripts.** Scripts run on the remote machine go through `args::inline_script`, which makes them safe for any login shell. `remote/start.sh` runs first: it checks what is missing, then starts waypipe. If our own waypipe is not there yet, `remote/tools.rs` sends it and starts over.
 
 ## Conventions
 
