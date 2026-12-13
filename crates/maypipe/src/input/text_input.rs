@@ -253,6 +253,13 @@ impl Dispatch<ZwpTextInputV3, ()> for App {
             Request::Commit => {
                 if state.commit() {
                     resource.done(state.serial);
+                    // GPUI 启用时还没有键盘焦点，报不出光标位置，要到收到拼写内容才补报，
+                    // 那时候选框已经摆错了地方。补一份空的拼写内容让它现在就报；
+                    // 它只在序号和上次相同时才提交，所以另发一次 done。
+                    if state.current.cursor.is_none() {
+                        resource.preedit_string(Some(String::new()), 0, 0);
+                        resource.done(state.serial);
+                    }
                 }
                 app.sync_ime();
             }

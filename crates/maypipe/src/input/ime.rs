@@ -65,13 +65,24 @@ pub fn set_target(target: Option<Target>, mtm: MainThreadMarker) {
         (abandoned, moved)
     });
     // 这两个调用可能回调视图，不能在借用状态时进行。
-    if let Some(context) = NSTextInputContext::currentInputContext(mtm) {
-        if abandoned {
-            context.discardMarkedText();
-        } else if moved {
+    if abandoned {
+        cancel_composition(mtm);
+    } else if moved {
+        if let Some(context) = NSTextInputContext::currentInputContext(mtm) {
             context.invalidateCharacterCoordinates();
         }
     }
+}
+
+/// 让输入法停止拼写，并收起候选框。
+///
+/// 取当前的输入上下文：在拼写的总是主窗口的视图，输入框或点击却可能在弹窗里。
+fn cancel_composition(mtm: MainThreadMarker) {
+    let Some(context) = NSTextInputContext::currentInputContext(mtm) else { return };
+    context.discardMarkedText();
+    // 系统拼音收到上面的调用后候选框仍留在原处，停用一次才会收起。
+    context.deactivate();
+    context.activate();
 }
 
 /// 让输入法先看按键。返回 true 表示它已经处理，不要再把按键发给远端。
@@ -166,14 +177,10 @@ pub fn unmark() {
 }
 
 /// 点击别处时，和 Mac 程序一样把没拼完的内容原样留下。
-///
-/// 点的可能是弹窗，而在拼写的是主窗口的视图，所以取当前的输入上下文，不取被点视图的。
 pub fn finish_before_click(mtm: MainThreadMarker) {
     if with(|s| has_marked(s)) {
         unmark();
-        if let Some(context) = NSTextInputContext::currentInputContext(mtm) {
-            context.discardMarkedText();
-        }
+        cancel_composition(mtm);
     }
 }
 
