@@ -1,4 +1,4 @@
-//! 在远端程序里拖东西时，跟着鼠标走的图标。
+//! 在远端程序里拖东西：跟着鼠标走的图标，以及拖到同一程序的其他窗口。
 
 use objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSPopUpMenuWindowLevel, NSView, NSWindow, NSWindowStyleMask};
@@ -66,6 +66,19 @@ impl Drop for DragIcon {
 }
 
 impl App {
+    /// 拖动时 Mac 把鼠标事件都交给起点的窗口 `id`，这里换成鼠标下面的窗口和其中的位置。
+    /// 鼠标不在这个程序的窗口上时返回 `None`。
+    pub fn window_under_drag(&self, id: u64, x: f64, y: f64) -> Option<(u64, f64, f64)> {
+        let from = self.win(id)?.native.as_ref()?;
+        let at = from.window.convertPointToScreen(from.view.convertPoint_toView(NSPoint::new(x, y), None));
+        let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(at, 0, self.mtm);
+        self.windows.iter().find_map(|win| {
+            let native = win.native.as_ref().filter(|native| native.window.windowNumber() == number)?;
+            let at = native.view.convertPoint_fromView(native.window.convertPointFromScreen(at), None);
+            Some((win.id, at.x, at.y))
+        })
+    }
+
     /// 放到鼠标现在的位置。
     pub fn move_drag_icon(&self) {
         let Some(icon) = &self.drag_icon else { return };
@@ -111,10 +124,12 @@ impl ClientDndGrabHandler for App {
             self.send_scale(&surface);
             DragIcon::new(self.mtm, surface, self.renderer.new_layer())
         });
+        self.dragging = true;
         self.request_tick();
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.drag_icon = None;
+        self.dragging = false;
     }
 }

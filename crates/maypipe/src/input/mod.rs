@@ -223,9 +223,13 @@ impl App {
     // ---- 鼠标 ----
 
     fn motion(&mut self, id: u64, x: f64, y: f64) {
+        // 拖到窗口外面时不算在任何窗口上，但仍按起点窗口记位置，图标要跟着走。
+        let hit = if self.dragging { self.window_under_drag(id, x, y) } else { Some((id, x, y)) };
+        let (id, x, y) = hit.unwrap_or((id, x, y));
         let Some(win) = self.win(id) else { return };
         let location: Point<f64, Logical> = Point::from((x, y)) + win.geo.loc.to_f64();
         let under = under_from_surface_tree(win.surface(), location, (0, 0), WindowSurfaceType::ALL)
+            .filter(|_| hit.is_some())
             .map(|(s, loc)| (s, loc.to_f64()));
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.now_ms() };
         self.pointer_window = Some(id);

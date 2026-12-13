@@ -56,7 +56,7 @@ use crate::{
     input::{layout::Layout, text_input::TextInputs},
     mac::{
         dock::Dock,
-        drag_icon::DragIcon,
+        drag::DragIcon,
         metal::{Frame, Renderer},
         ui::{self, Event},
         window::{close_native, popup_frame, title_of, Role, Win},
@@ -99,6 +99,8 @@ pub struct App {
     /// 远端以为还按着的鼠标键。
     pub pressed_buttons: Vec<u32>,
     pub cursor: CursorImageStatus,
+    /// 远端程序正在拖东西，不一定有图标
+    pub dragging: bool,
     pub drag_icon: Option<DragIcon>,
     pub pasteboard_seen: isize,
     /// 最后一次由我们写入时的版本
@@ -186,6 +188,7 @@ impl App {
             pointer_window: None,
             pressed_buttons: Vec::new(),
             cursor: CursorImageStatus::default_named(),
+            dragging: false,
             drag_icon: None,
             pasteboard_seen: -1,
             pasteboard_written: -1,
