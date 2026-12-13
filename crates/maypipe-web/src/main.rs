@@ -1,7 +1,8 @@
-//! 在浏览器里显示远端的 Wayland 程序。
+//! Shows remote Wayland programs in a browser.
 //!
-//! 网页打开后启动 waypipe 和程序（在本机，或用 ssh 在远端），把它的连接转给网页；画面在这里挑出
-//! 变了的部分，重新压缩。Wayland 服务端和绘制都在网页里，见 `static/`。
+//! Opening the page starts waypipe and the program (locally, or remotely over ssh) and forwards its
+//! connections to the page. The changed parts of each picture are picked out and recompressed here.
+//! The Wayland server and the drawing live in the page, see `static/`.
 
 mod ime;
 mod links;
@@ -40,6 +41,18 @@ use tokio::{
 };
 
 const USAGE: &str = "\
+Usage:
+  maypipe-web [OPTIONS] PROGRAM [ARGS...]                              program on this machine (Linux)
+  maypipe-web [OPTIONS] ssh [SSH OPTIONS] user@host PROGRAM [ARGS...]  program on a remote machine
+Options:
+  --listen ADDR:PORT  defaults to this machine only, on a random port; /PATH listens on a Unix socket
+  --token TOKEN       the token in the address, random by default; only fix it behind a login
+  --gpu               let remote programs use the GPU
+  --desktop           runs a whole desktop: fills the page, and the Option key acts as Super
+  --unscaled          the desktop does not scale (such as Hyprland), so show it in real screen pixels
+  --ime PATH          connect to the desktop's input method so that it uses the browser's
+  --encoder PATH      socket of a video encoding service, used for large changes and then made lossless";
+const USAGE_ZH: &str = "\
 用法:
   maypipe-web [选项] 程序 [参数...]                           程序在本机（Linux）
   maypipe-web [选项] ssh [ssh 选项] user@host 程序 [参数...]  程序在远端
@@ -51,21 +64,36 @@ const USAGE: &str = "\
   --unscaled          桌面不会按屏幕缩放（如 Hyprland），改为按屏幕的真实像素显示
   --ime 路径          连到桌面里的输入法，让它用浏览器这边的输入法打字
   --encoder 路径      视频编码服务的 socket，画面大片变化时改用视频，停下后再补成无损的";
-/// 需要带值的 ssh 单字母选项，见 `man ssh`。
+const EXPOSED: &str = "Warning: listening on a non-local address. The token and content are not \
+    encrypted; put this behind an HTTPS reverse proxy.";
+const EXPOSED_ZH: &str = "注意：正在监听非本机地址，口令和内容都不加密，请放在 HTTPS 反向代理后面。";
+/// Tells the page that the program ended; the page shows it in its own language.
+const EXITED: &str = "exited";
+/// Single-letter ssh options that take a value, see `man ssh`.
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
-/// 睡眠或换网络后连接会无声断开，靠定时 ping 发现；浏览器会自动回复。
+/// Connections drop silently after sleep or a network change. Regular pings detect that; browsers
+/// answer them automatically.
 const PING: Duration = Duration::from_secs(20);
 const LOST: Duration = Duration::from_secs(60);
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 网页用到的文件，`main.js` 由 `build.rs` 打包。
+/// Files used by the page. `main.js` is bundled by `build.rs`.
 const PAGES: &[(&str, &str, &str)] = &[
     ("main.js", "text/javascript", include_str!(concat!(env!("OUT_DIR"), "/main.js"))),
     ("us.xkb", "text/plain", include_str!("../static/us.xkb")),
     ("dvorak.xkb", "text/plain", include_str!("../static/dvorak.xkb")),
 ];
 const INDEX: &str = include_str!("../static/index.html");
+
+/// Follows the system's locale: Chinese if it is the preferred one, otherwise English.
+fn pick<T>(english: T, chinese: T) -> T {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().filter_map(|name| std::env::var(name).ok());
+    match locale.into_iter().find(|value| !value.is_empty()) {
+        Some(value) if value.starts_with("zh") => chinese,
+        _ => english,
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -85,13 +113,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "--ime" if !args.is_empty() => ime = Some(args.remove(0).into()),
             "--encoder" if !args.is_empty() => encoder = Some(args.remove(0).into()),
             "--desktop" | "--unscaled" => page.push(option.trim_start_matches('-').to_owned()),
-            _ => return Err(USAGE.into()),
+            _ => return Err(pick(USAGE, USAGE_ZH).into()),
         }
     }
     let page = if page.is_empty() { String::new() } else { format!("?{}", page.join("&")) };
-    let source = Source { gpu, page, encoder, ..Source::parse(&args).ok_or(USAGE)? };
+    let source = Source { gpu, page, encoder, ..Source::parse(&args).ok_or(pick(USAGE, USAGE_ZH))? };
 
-    // 不知道地址里的口令，就连不上。
+    // Nobody can connect without knowing the token in the address.
     let token = match token {
         Some(token) => token,
         None => {
@@ -107,7 +135,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let relay = |upgrade: WebSocketUpgrade| async move {
             upgrade.on_upgrade(|page| async move {
                 if let Err(err) = ime::relay(page, &path).await {
-                    eprintln!("输入法: {err}");
+                    eprintln!("input method: {err}");
                 }
             })
         };
@@ -118,7 +146,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let site = site.with_state(Arc::new(source));
     if address.starts_with('/') {
-        let _ = std::fs::remove_file(&address); // 上次留下的
+        let _ = std::fs::remove_file(&address); // left over from last time
         let listener = UnixListener::bind(&address)?;
         println!("{address} {path}");
         axum::serve(listener, site).await?;
@@ -127,14 +155,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let local = listener.local_addr()?;
         println!("http://{local}{path}");
         if !local.ip().is_loopback() {
-            eprintln!("注意：正在监听非本机地址，口令和内容都不加密，请放在 HTTPS 反向代理后面。");
+            eprintln!("{}", pick(EXPOSED, EXPOSED_ZH));
         }
         axum::serve(listener.tap_io(|stream| _ = stream.set_nodelay(true)), site).await?;
     }
     Ok(())
 }
 
-/// 首页。直接打开时跳转一次，补上网址要带的参数。
+/// The front page. When opened directly it redirects once to add the parameters the address needs.
 async fn index(State(source): State<Arc<Source>>, RawQuery(query): RawQuery) -> Response {
     if query.is_none() && !source.page.is_empty() {
         return (StatusCode::FOUND, [(LOCATION, source.page.clone())]).into_response();
@@ -155,7 +183,7 @@ async fn open(State(source): State<Arc<Source>>, upgrade: WebSocketUpgrade) -> R
     })
 }
 
-/// 一个打开的网页对应一次远端会话，关掉网页就结束。
+/// Each open page is one remote session, which ends when the page is closed.
 async fn connect(mut socket: WebSocket, source: &Source) -> std::io::Result<()> {
     let dir = tempfile::Builder::new().prefix("maypipe-web-").tempdir()?;
     let path = dir.path().join("waypipe");
@@ -181,7 +209,7 @@ async fn connect(mut socket: WebSocket, source: &Source) -> std::io::Result<()> 
                 result.err().map(|err| err.to_string())
             }
             err = send => Some(err.to_string()),
-            _ = child.wait() => Some("远端程序已结束".to_owned()),
+            _ = child.wait() => Some(EXITED.to_owned()),
         }
     };
     let _ = child.kill().await;
@@ -195,7 +223,8 @@ async fn connect(mut socket: WebSocket, source: &Source) -> std::io::Result<()> 
     Ok(())
 }
 
-/// 网页发来的数据。太久没有任何消息（包括对 ping 的回复）就算断开。
+/// Data from the page. Too long without any message, including ping replies, counts as
+/// disconnected.
 fn contents(
     messages: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
 ) -> impl Stream<Item = Result<Bytes, axum::Error>> {
@@ -213,16 +242,16 @@ fn contents(
     })
 }
 
-/// 程序在哪里运行。
+/// Where the program runs.
 #[derive(Default)]
 struct Source {
-    /// ssh 选项和主机；在本机运行时为空
+    /// ssh options and host; empty when running locally
     destination: Vec<String>,
     program: Vec<String>,
     gpu: bool,
-    /// 视频编码服务的 socket
+    /// Socket of the video encoding service
     encoder: Option<PathBuf>,
-    /// 首页网址的参数
+    /// Parameters of the front page's address
     page: String,
 }
 
@@ -250,7 +279,8 @@ impl Source {
             waypipe.push("--no-gpu");
         }
         waypipe.push("--socket");
-        // 远端常设这些变量，程序会因此去找远端的输入法。
+        // Remote machines often set these variables, which would make programs look for the remote
+        // input method.
         const VARIABLES: [&str; 3] = ["GTK_IM_MODULE", "QT_IM_MODULE", "QT_IM_MODULES"];
         let mut command;
         if self.destination.is_empty() {
@@ -258,7 +288,7 @@ impl Source {
             command.args(&waypipe[1..]).arg(local).arg("server");
             VARIABLES.iter().for_each(|name| _ = command.env_remove(name));
         } else {
-            // 本地目录名是随机的，借来让远端的也不重名。
+            // The local directory name is random, so reuse it to keep the remote one unique too.
             let name = local.parent().and_then(Path::file_name).unwrap_or_default();
             let remote = format!("/tmp/{}.sock", name.to_string_lossy());
             command = Command::new("ssh");

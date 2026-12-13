@@ -1,6 +1,7 @@
-// 入口：连上本机的转发程序，把各条 waypipe 连接交给合成器。
+// Entry point: connects to the local forwarder and hands waypipe's connections to the compositor.
 import { Clipboard } from "./clipboard.ts";
 import { Compositor, PLAYS_VIDEO } from "./compositor.ts";
+import { tr } from "./i18n.ts";
 import { Ime, RemoteIme } from "./ime.ts";
 import { Input } from "./input.ts";
 import { canPlayVideo } from "./painting.ts";
@@ -10,7 +11,7 @@ import { TextInputs, type TextTarget } from "./text_input.ts";
 import type { Client } from "./wayland.ts";
 import { Waypipe } from "./waypipe.ts";
 
-// 只有 Chromium 有
+// Chromium only
 declare global {
   interface Navigator {
     keyboard?: { getLayoutMap(): Promise<Map<string, string>> };
@@ -21,7 +22,10 @@ const canvas = document.querySelector("canvas")!;
 const status = document.querySelector("#status")!;
 const options = new URLSearchParams(location.search);
 
-/** 跟随 Mac 的键盘布局：看 Q 键位上打出的是什么字符。浏览器查不到时用网址里的 `?layout=`。 */
+/**
+ * Follows the Mac's keyboard layout by looking at what the Q key types. If the browser cannot tell,
+ * uses `?layout=` from the address.
+ */
 async function layout() {
   const wanted = options.get("layout");
   if (wanted) return wanted === "dvorak" ? "dvorak" : "us";
@@ -46,7 +50,8 @@ const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
 const input = new Input(compositor, canvas, selection, textInputs, ime);
 clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
 new ResizeObserver(() => compositor.resize()).observe(canvas);
-// 拖到缩放比例不同的显示器上时，网页大小不变，要另外监听。
+// Moving to a display with a different scale does not change the page's size, so listen for it
+// separately.
 (function watchScale() {
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => {
     compositor.resize();
@@ -63,7 +68,7 @@ compositor.onCursor = (image, scale, x, y) => {
   canvas.style.cursor = `image-set(url(${picture.toDataURL()}) ${scale}x) ${x} ${y}, default`;
 };
 
-// 从按键到新画面画出来的时间，和收到的数据量
+// Time from a key press to the new picture being drawn, and the amount of data received
 const stats = { delays: [] as number[], bytes: 0, frames: 0, busy: 0 };
 let pressedAt = 0, drewNew = false, shown = false;
 input.onKey = () => {
@@ -82,14 +87,19 @@ compositor.onDraw = () => {
   stats.delays.push(performance.now() - pressedAt);
   pressedAt = 0;
   const recent = stats.delays.slice(-20).sort((a, b) => a - b);
-  status.textContent = `按键到画面 ${recent[recent.length >> 1].toFixed(0)} ms，已收 ${(stats.bytes / 1e6).toFixed(1)} MB`;
+  const delay = recent[recent.length >> 1].toFixed(0), megabytes = (stats.bytes / 1e6).toFixed(1);
+  status.textContent = tr(`Key to picture ${delay} ms, received ${megabytes} MB`, `按键到画面 ${delay} ms，已收 ${megabytes} MB`);
 };
 
+/** Sent by the server when the program has ended, see src/main.rs */
+const EXITED = "exited";
+status.textContent = tr("Connecting…", "正在连接…");
 const socket = new WebSocket(webSocketURL("connect"));
 socket.binaryType = "arraybuffer";
 const links = new Map<number, { waypipe: Waypipe; client: Client }>();
 
-// 每条消息是 4 字节的连接号加数据，没有数据表示连接关闭；连接号为 0 的是控制消息。见 src/links.rs。
+// Each message is a 4-byte connection number plus data; no data means the connection closed, and
+// number 0 is for control messages. See src/links.rs.
 function open(id: number) {
   const send = (bytes: Uint8Array) => {
     const message = new Uint8Array(4 + bytes.length);
@@ -110,6 +120,7 @@ function open(id: number) {
 }
 
 socket.onmessage = ({ data }) => {
+  if (data === EXITED) return (status.textContent = tr("The remote program has exited", "远端程序已结束"));
   if (typeof data === "string") return (status.textContent = data);
   const started = performance.now();
   const id = new DataView(data).getUint32(0, true);
@@ -128,21 +139,26 @@ socket.onmessage = ({ data }) => {
   }
   stats.busy += performance.now() - started;
 };
-socket.onopen = () => (status.textContent = "正在启动远端程序…");
+socket.onopen = () => (status.textContent = tr("Starting the remote program…", "正在启动远端程序…"));
 socket.onclose = () => {
-  if (compositor.desktop && shown) return reconnect(); // 从没显示过的，留着出错的原因
-  status.textContent += "\n连接已断开";
+  // if nothing was ever shown, keep the reason on screen
+  if (compositor.desktop && shown) return reconnect();
+  status.textContent += "\n" + tr("Disconnected", "连接已断开");
 };
 
-/** 睡眠、手机切到后台或换网络时连接会断，重新打开网页就能接着用。 */
+/**
+ * Connections drop after sleep, a network change, or when a phone puts the page in the background.
+ * Reopening the page picks up where it left off.
+ */
 async function reconnect() {
-  status.textContent = "连接已断开，正在重新连接…";
+  status.textContent = tr("Disconnected, reconnecting…", "连接已断开，正在重新连接…");
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
     if (document.hidden) continue;
-    // 先确认连得上，不然刷新后只剩浏览器的错误页。登录过期时会得到跳转，也要刷新。
+    // Make sure the server can be reached, or reloading would only show the browser's error page.
+    // An expired login answers with a redirect, which also needs a reload.
     const reply = await fetch(location.href, { redirect: "manual", signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (reply?.ok || reply?.type === "opaqueredirect") return location.reload();
   }
 }
-Object.assign(window, { compositor, stats }); // 调试用
+Object.assign(window, { compositor, stats }); // for debugging

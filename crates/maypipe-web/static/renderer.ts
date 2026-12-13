@@ -1,14 +1,16 @@
-// 用 WebGL 把各个 surface 画到同一块画布上。每个 surface 一张贴图，只更新变化的部分。
+// Draws all surfaces onto one canvas with WebGL. Each surface has a texture, and only changed parts
+// are updated.
+import { tr } from "./i18n.ts";
 
 const VERTEX = `#version 300 es
-uniform vec4 area; // 在画布上的位置和大小，0 到 1
+uniform vec4 area; // position and size on the canvas, from 0 to 1
 out vec2 point;
 void main() {
   point = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   vec2 at = area.xy + point * area.zw;
   gl_Position = vec4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0, 1);
 }`;
-// Wayland 的像素在内存里是 BGRA，颜色已乘过透明度。
+// Wayland pixels are BGRA in memory, with premultiplied alpha.
 const FRAGMENT = `#version 300 es
 precision mediump float;
 uniform sampler2D image;
@@ -20,7 +22,7 @@ void main() {
   color = opaque ? vec4(pixel.rgb, 1) : pixel;
 }`;
 
-// 把视频的一帧画到贴图上，像素一一对应。
+// Draws a video frame into a texture, pixel for pixel.
 const VIDEO = `#version 300 es
 precision highp float;
 uniform sampler2D image;
@@ -49,11 +51,11 @@ export interface Layer {
 export class Renderer {
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
-  /** 画窗口用的程序和它的参数 */
+  /** The program that draws windows, and its parameters */
   program!: WebGLProgram;
   area: WebGLUniformLocation | null = null;
   opaque: WebGLUniformLocation | null = null;
-  /** 画视频用的程序、它的参数，和存放视频画面的贴图 */
+  /** The program that draws video, its parameters, and the texture that holds the frame */
   videoProgram!: WebGLProgram;
   videoArea: WebGLUniformLocation | null = null;
   video!: WebGLTexture;
@@ -62,7 +64,7 @@ export class Renderer {
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false });
-    if (!gl) throw new Error("浏览器不支持 WebGL 2");
+    if (!gl) throw new Error(tr("This browser does not support WebGL 2", "浏览器不支持 WebGL 2"));
     this.gl = gl;
     canvas.addEventListener("webglcontextlost", (event) => event.preventDefault());
     canvas.addEventListener("webglcontextrestored", () => {
@@ -114,7 +116,7 @@ export class Renderer {
     return { handle, width, height, opaque };
   }
 
-  /** `pixels` 依次是各个 `rects` 的内容。 */
+  /** `pixels` holds the content of each of `rects` in turn. */
   upload({ handle }: Texture, pixels: Uint8Array, rects: Rect[]) {
     const { gl } = this;
     gl.bindTexture(gl.TEXTURE_2D, handle);
@@ -125,7 +127,7 @@ export class Renderer {
     }
   }
 
-  /** 把视频画面的 `rects` 部分画到贴图的同样位置。 */
+  /** Draws the `rects` parts of the video frame to the same places in the texture. */
   paintVideo({ handle, width, height }: Texture, frame: VideoFrame, rects: Rect[]) {
     const { gl } = this;
     gl.bindTexture(gl.TEXTURE_2D, this.video);
@@ -143,14 +145,14 @@ export class Renderer {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
     gl.disable(gl.SCISSOR_TEST);
-    gl.deleteFramebuffer(framebuffer); // 同时恢复成画到画布
+    gl.deleteFramebuffer(framebuffer); // also switches back to drawing on the canvas
   }
 
   remove(texture: Texture | null) {
     if (texture) this.gl.deleteTexture(texture.handle);
   }
 
-  /** 读回贴图的全部像素，格式同上传时。 */
+  /** Reads back all of a texture's pixels, in the format used for uploading. */
   read({ handle, width, height }: Texture) {
     const { gl } = this;
     const pixels = new Uint8Array(width * height * 4);
@@ -158,11 +160,14 @@ export class Renderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, handle, 0);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    gl.deleteFramebuffer(framebuffer); // 同时恢复成画到画布
+    gl.deleteFramebuffer(framebuffer); // also switches back to drawing on the canvas
     return pixels;
   }
 
-  /** `layers` 从下到上，位置和大小的单位同 `width`、`height`。 */
+  /**
+   * `layers` run from bottom to top, with positions and sizes in the same units as `width` and
+   * `height`.
+   */
   draw(layers: Layer[], width: number, height: number) {
     const { gl, canvas } = this;
     gl.viewport(0, 0, canvas.width, canvas.height);

@@ -1,12 +1,12 @@
 <!doctype html>
 <meta charset="utf-8">
-<!-- 手机上也留出放得下桌面的宽度，整体缩小显示 -->
+<!-- Leave room for a desktop on phones too, shown scaled down -->
 <meta name="viewport" content="width=980">
 <title>maypipe</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #21242b; }
   canvas { display: block; width: 100%; height: 100%; touch-action: none; }
-  /* 接收输入法的文字，看不见也点不到 */
+  /* Receives text from the input method; cannot be seen or clicked */
   textarea { position: fixed; width: 1px; padding: 0; border: 0; opacity: 0; resize: none; overflow: hidden; pointer-events: none; }
   #status { position: fixed; inset: auto 12px 12px auto; padding: 4px 10px; border-radius: 6px; white-space: pre-wrap;
     font: 12px/1.6 ui-monospace, monospace; color: #cdd3de; background: #0009; pointer-events: none; }
@@ -14,5 +14,5 @@
 </style>
 <canvas></canvas>
 <textarea autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
-<div id="status">正在连接…</div>
+<div id="status"></div>
 <script type="module" src="main.js"></script>
