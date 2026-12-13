@@ -41,7 +41,7 @@ const USAGE: &str = "\
   maypipe-web [选项] 程序 [参数...]                           程序在本机（Linux）
   maypipe-web [选项] ssh [ssh 选项] user@host 程序 [参数...]  程序在远端
 选项:
-  --listen 地址:端口  默认只能从本机访问，端口随机
+  --listen 地址:端口  默认只能从本机访问，端口随机；写成 /路径 就监听 Unix socket
   --token 口令        网址里的口令，默认随机；只在前面有登录验证时才适合写成固定的
   --gpu               让远端程序使用显卡
   --desktop           运行的是整个桌面：铺满网页，Option 键当作 Super
@@ -85,7 +85,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let page = if page.is_empty() { String::new() } else { format!("?{}", page.join("&")) };
     let source = Source { gpu, page, ..Source::parse(&args).ok_or(USAGE)? };
 
-    let listener = TcpListener::bind(&address).await?;
     // 不知道地址里的口令，就连不上。
     let token = match token {
         Some(token) => token,
@@ -95,12 +94,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             random.iter().map(|byte| format!("{byte:02x}")).collect()
         }
     };
-    let local = listener.local_addr()?;
-    println!("http://{local}/{token}/{}", source.page);
-    if !local.ip().is_loopback() {
-        eprintln!("注意：正在监听非本机地址，口令和内容都不加密，请放在 HTTPS 反向代理后面。");
-    }
-
+    let path = format!("/{token}/{}", source.page);
     let mut site =
         Router::new().route(&format!("/{token}/"), get(index)).route(&format!("/{token}/connect"), get(open));
     if let Some(path) = ime {
@@ -116,8 +110,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     for &(name, mime, content) in PAGES {
         site = site.route(&format!("/{token}/{name}"), get(move || async move { file(mime, content) }));
     }
-    let listener = listener.tap_io(|stream| _ = stream.set_nodelay(true));
-    axum::serve(listener, site.with_state(Arc::new(source))).await?;
+    let site = site.with_state(Arc::new(source));
+    if address.starts_with('/') {
+        let _ = std::fs::remove_file(&address); // 上次留下的
+        let listener = UnixListener::bind(&address)?;
+        println!("{address} {path}");
+        axum::serve(listener, site).await?;
+    } else {
+        let listener = TcpListener::bind(&address).await?;
+        let local = listener.local_addr()?;
+        println!("http://{local}{path}");
+        if !local.ip().is_loopback() {
+            eprintln!("注意：正在监听非本机地址，口令和内容都不加密，请放在 HTTPS 反向代理后面。");
+        }
+        axum::serve(listener.tap_io(|stream| _ = stream.set_nodelay(true)), site).await?;
+    }
     Ok(())
 }
 
