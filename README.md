@@ -92,6 +92,20 @@ keep_days = 7        # 1 到 365，默认 7；传过的文件在两边的缓存�
 - 托盘图标只支持 StatusNotifierItem 协议，老式的 X11 托盘图标不行。
 - 剪贴板支持文本、图片和文件，不支持文件夹和带格式的文本。
 
+## 工作原理
+
+maypipe 是一个运行在 Mac 上的无根（rootless）Wayland 合成器，负责把 Wayland 窗口桥接到 macOS。waypipe 只转发 Wayland 协议，另一头要有合成器来接，Mac 上没有，maypipe 就补在这里：
+
+```
+远端程序 → waypipe（远端）→ ssh 或 WebSocket → waypipe（Mac）→ maypipe → macOS
+```
+
+- 对远端程序来说，它就是 Wayland 服务端：管理窗口和焦点，把一个窗口里的多层画面合成到一起。
+- 它不管整个桌面：每个远端窗口对应一个 Mac 窗口，摆放、层叠和最终显示都由 macOS 负责。
+- 其余是两边的互相转换：键盘、输入法、剪贴板、拖放和托盘图标。
+
+它只认 Wayland，X11 程序由远端的 xwayland-satellite 先转成 Wayland。
+
 ## 代码结构
 
 - `crates/maypipe`：Mac 上的程序
