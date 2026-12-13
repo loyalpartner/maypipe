@@ -2,7 +2,7 @@
 //!
 //! 编码要用显卡和不少系统库，所以是单独的程序，用 Unix socket 连接，每条连接压一路视频：
 //! 先发宽和高（都是偶数），之后每发一帧 NV12（BT.709，亮度 16–235）就收到一帧 H.264，
-//! 前面带 4 字节长度。整数都是小端。第一帧是关键帧，其余的都只依赖前一帧。
+//! 前面带 4 字节长度。整数都是小端。第一帧是关键帧，之后的最多依赖前一帧。
 
 use std::{io, path::Path, time::Duration};
 
@@ -13,7 +13,8 @@ use tokio::{
 };
 use yuv::{BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
-const TIMEOUT: Duration = Duration::from_secs(3);
+/// 等待期间这条连接的其他数据也停着，不能太久。
+const TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_FRAME: usize = 64 << 20;
 
 pub struct Encoder {

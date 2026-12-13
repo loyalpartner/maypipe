@@ -5,7 +5,7 @@
 //! surface 编号、宽、高、标志、范围的个数、各个范围（x、y、宽、高），然后是内容。
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
 };
@@ -40,8 +40,8 @@ const XRGB8888: [u32; 2] = [1, u32::from_le_bytes(*b"XR24")];
 /// 网页还没确认的画面最多这么多，再多只会增加延迟。
 const MAX_IN_FLIGHT: usize = 4;
 const MAX_BYTES_IN_FLIGHT: usize = 256 * 1024;
-/// 太小的窗口不值得用视频，显卡也可能不支持。
-const MIN_VIDEO: usize = 256;
+/// waypipe 消息的长度只有 27 位。
+const MAX_MESSAGE: usize = 1 << 27;
 
 /// 网页发来的，与程序无关的消息。
 #[derive(Debug, PartialEq)]
@@ -98,6 +98,15 @@ enum Object {
     Surface(Surface),
 }
 
+impl Object {
+    fn picture(&mut self) -> Option<&mut Picture> {
+        match self {
+            Self::Surface(surface) => surface.picture.as_mut(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Surface {
     /// 下次提交时换成这个 buffer，0 表示不再显示
@@ -111,8 +120,10 @@ pub struct Screen {
     files: HashMap<i32, File>,
     /// 已经收到、还没有被 Wayland 消息取走的文件
     queue: VecDeque<i32>,
-    objects: HashMap<u32, Object>,
-    /// 编码服务的 socket；连不上就清空，只用无损
+    objects: BTreeMap<u32, Object>,
+    /// 上次发了哪个 surface 的画面
+    last_sent: u32,
+    /// 编码服务的 socket
     encoder: Option<PathBuf>,
     page_plays_video: bool,
     in_flight: VecDeque<usize>,
@@ -126,7 +137,8 @@ impl Screen {
             greeted: false,
             files: HashMap::new(),
             queue: VecDeque::new(),
-            objects: HashMap::new(),
+            objects: BTreeMap::new(),
+            last_sent: 0,
             encoder,
             page_plays_video: false,
             in_flight: VecDeque::new(),
@@ -190,7 +202,7 @@ impl Screen {
                         apply_diff(&mut file.content, compressed, a, b)?;
                     }
                 }
-                // 内容不用给网页，但旧版 waypipe 要它数收到了几条消息。
+                // 内容不用给网页，但旧版 waypipe 要它数收到了几条消息；多数几条没有影响，少了不行。
                 push_message(output, kind, &[&body[..4]]);
                 return Ok(());
             }
@@ -308,7 +320,7 @@ impl Screen {
         let mut picture = surface.picture.take();
         let Some(&Object::Buffer(buffer)) = self.objects.get(&attached) else { return Ok(None) };
         let source = self.files.get(&buffer.file).and_then(|file| buffer.content(&file.content));
-        let source = source.ok_or_else(|| invalid("画面超出了共享内存"))?;
+        let source = source.ok_or_else(|| invalid("画面的大小不对，或超出了共享内存"))?;
         let Buffer { width, height, stride, opaque, .. } = buffer;
         let now = Instant::now();
         let mut first = None;
@@ -332,7 +344,9 @@ impl Screen {
         match control {
             Control::Shown => _ = self.in_flight.pop_front(),
             Control::Video(playable) => self.page_plays_video = playable,
-            Control::Refresh => self.pictures().for_each(|(_, picture)| picture.forget_shown()),
+            Control::Refresh => {
+                self.objects.values_mut().filter_map(Object::picture).for_each(Picture::forget_shown)
+            }
             Control::Buffer { params, buffer } => {
                 if let Some(&Object::Params {
                     file,
@@ -355,11 +369,14 @@ impl Screen {
         }
         let now = Instant::now();
         let mut later: Option<Instant> = None;
-        for (&id, object) in &mut self.objects {
-            let Object::Surface(Surface { picture: Some(picture), .. }) = object else { continue };
-            let large = picture.width.min(picture.height) >= MIN_VIDEO;
+        // 从上次的下一个开始，免得一直在变的窗口占住所有机会。
+        let after = self.objects.range(self.last_sent + 1..).chain(self.objects.range(..=self.last_sent));
+        let surfaces: Vec<u32> =
+            after.filter(|(_, object)| matches!(object, Object::Surface(_))).map(|(&id, _)| id).collect();
+        for id in surfaces {
+            let Some(picture) = self.objects.get_mut(&id).and_then(Object::picture) else { continue };
+            let encoder = self.encoder.as_deref().filter(|_| self.page_plays_video);
             let message = loop {
-                let encoder = self.encoder.as_deref().filter(|_| self.page_plays_video && large);
                 match picture.next(now, encoder.is_some()) {
                     Update::Nothing => break None,
                     Update::Later(at) => {
@@ -372,26 +389,19 @@ impl Screen {
                     Update::Video(rects) => match encode(picture, encoder).await {
                         Ok((frame, flags)) => break Some(message(id, picture, flags, &rects, &frame)),
                         Err(err) => {
-                            eprintln!("视频编码: {err}，改用无损");
-                            self.encoder = None;
-                            picture.video_failed();
+                            eprintln!("视频编码: {err}，暂时改用无损");
+                            picture.video_failed(now);
                         }
                     },
                 }
             };
             if let Some(message) = message {
+                self.last_sent = id;
                 self.in_flight.push_back(message.len());
                 return Ok(Ok(message));
             }
         }
         Ok(Err(later))
-    }
-
-    fn pictures(&mut self) -> impl Iterator<Item = (u32, &mut Picture)> {
-        self.objects.iter_mut().filter_map(|(&id, object)| match object {
-            Object::Surface(surface) => surface.picture.as_mut().map(|picture| (id, picture)),
-            _ => None,
-        })
     }
 
     fn add_buffer(&mut self, id: u32, buffer: Buffer) {
@@ -449,7 +459,11 @@ fn lossless(
     picture: &Picture,
     rects: &[Rect],
 ) -> io::Result<Vec<u8>> {
-    Ok(message(id, picture, 0, rects, &compressor.compress(&picture.copy(rects))?))
+    let message = message(id, picture, 0, rects, &compressor.compress(&picture.copy(rects))?);
+    if message.len() >= MAX_MESSAGE {
+        return Err(invalid("画面太大"));
+    }
+    Ok(message)
 }
 
 fn message(id: u32, picture: &Picture, flags: u32, rects: &[Rect], content: &[u8]) -> Vec<u8> {
@@ -623,6 +637,24 @@ mod tests {
         assert_eq!(pixels[..8], [4, 0, 0, 0, 1, 1, 1, 1]);
         screen.control(Control::Shown);
         assert_eq!(screen.next().await.unwrap(), Err(None)); // 没有要补的了
+    }
+
+    #[tokio::test]
+    async fn busy_surface_leaves_turns_for_others() {
+        let (mut screen, _) = start();
+        let second = SURFACE + 10;
+        let show = [request(second, 1, 0, &[BUFFER, 0, 0]), request(second, COMMIT, 0, &[])].concat();
+        screen.receive(&frame(PROTOCOL, &[&request(3, 0, 0, &[second]), &show])).unwrap();
+        screen.in_flight = VecDeque::from([1; MAX_IN_FLIGHT]);
+        let mut sent = Vec::new();
+        for pixel in 2..8 {
+            draw(&mut screen, pixel);
+            screen.receive(&frame(PROTOCOL, &[&show])).unwrap();
+            screen.control(Control::Shown);
+            let picture = split(&screen.next().await.unwrap().unwrap()).remove(0).1;
+            sent.push(word(&picture, 0).unwrap());
+        }
+        assert_eq!(sent, [SURFACE, second].repeat(3));
     }
 
     #[test]

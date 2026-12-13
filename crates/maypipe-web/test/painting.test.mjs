@@ -74,12 +74,29 @@ test("大小改变后不再画以前的视频，每份更新仍然都有确认",
   assert.deepEqual(program.controls, Array(3).fill([SHOWN]));
 });
 
-test("视频解码失败时改用无损，重新要画面", () => {
+test("视频解码失败就重新要画面，失败三次后只用无损", () => {
   const { program, video, lossless, painted } = window();
-  video(true);
-  decoders[0].error(new Error("坏了"));
-  video(false); // 失败前已经发出的
+  for (let i = 0; i < 3; i++) {
+    video(true);
+    decoders.at(-1).error(new Error("坏了"));
+    video(false); // 失败前已经发出的
+  }
   lossless(3);
   assert.deepEqual(painted(), [3]);
-  assert.deepEqual(program.controls, [[SHOWN], [PLAYS_VIDEO, 0], [REFRESH], [SHOWN], [SHOWN]]);
+  const failure = [[SHOWN], [REFRESH], [SHOWN]];
+  assert.deepEqual(program.controls, [...failure, ...failure, [SHOWN], [PLAYS_VIDEO, 0], [REFRESH], [SHOWN], [SHOWN]]);
+});
+
+test("解码器一直没有结果时也算失败", ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { program, video, lossless, painted } = window();
+  video(true);
+  lossless(1);
+  mock.timers.tick(5000);
+  assert.deepEqual(painted(), []);
+  assert.deepEqual(program.controls, [[SHOWN], [SHOWN], [REFRESH]]);
+  lossless(2);
+  mock.timers.tick(5000);
+  assert.deepEqual(painted(), [2]);
+  assert.deepEqual(program.controls.slice(3), [[SHOWN]]);
 });

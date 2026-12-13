@@ -10,6 +10,9 @@ const CODEC: VideoDecoderConfig = {
   colorSpace: { matrix: "bt709", primaries: "bt709", transfer: "iec61966-2-1", fullRange: false },
 };
 
+/** 这么久没有解出来，就当作解码器坏了；不然后面的更新会一直等下去。 */
+const STUCK = 2000;
+
 /** 没有加密的网页（HTTP）和旧的浏览器不支持。 */
 export async function canPlayVideo() {
   if (!globalThis.VideoDecoder) return false;
@@ -30,6 +33,7 @@ export class Painting {
   texture: Texture | null = null;
   private waiting: { update: Update; frame?: VideoFrame }[] = [];
   private decoder: VideoDecoder | null = null;
+  private timer = 0;
 
   constructor(renderer: Renderer, events: Events) {
     this.renderer = renderer;
@@ -63,6 +67,7 @@ export class Painting {
 
   /** 丢掉还没画的。 */
   private stop() {
+    clearTimeout(this.timer);
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
     for (const { frame } of this.waiting.splice(0)) {
@@ -106,9 +111,13 @@ export class Painting {
   }
 
   private paint() {
+    clearTimeout(this.timer);
     for (let next; (next = this.waiting[0]); ) {
       const { update, frame } = next;
-      if (update.video && !frame) return;
+      if (update.video && !frame) {
+        this.timer = setTimeout(() => this.fail(new Error("太久没有解出画面")), STUCK) as unknown as number;
+        return;
+      }
       this.waiting.shift();
       if (frame) {
         this.renderer.paintVideo(this.texture!, frame, update.rects);

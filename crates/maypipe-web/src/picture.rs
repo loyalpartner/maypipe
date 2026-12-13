@@ -1,6 +1,9 @@
 //! 一个窗口的画面，分成小块记录网页上显示的是不是最新的。
 
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::{Range, RangeInclusive},
+    time::Duration,
+};
 
 use tokio::time::Instant;
 
@@ -15,6 +18,11 @@ const HEAT_HALF_LIFE: f32 = 0.3;
 const SETTLE: Duration = Duration::from_millis(150);
 /// 一次最多补这么多块，免得挡住新的变化。
 const REFINE_TILES: usize = 128;
+/// 编码失败后先用无损，过这么久再试。
+const VIDEO_RETRY: Duration = Duration::from_secs(10);
+/// 太小的窗口不值得用视频，显卡也可能不支持；太大的超出 H.264 的 5.1 级，单位是 16×16 的块。
+const VIDEO_SIDES: RangeInclusive<usize> = 256..=4096;
+const MAX_VIDEO_BLOCKS: usize = 36864;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
@@ -61,6 +69,9 @@ pub struct Picture {
     tiles: Vec<Tile>,
     heat: f32,
     heated: Instant,
+    /// 上次发的是新变化，下次轮到补无损
+    refine_next: bool,
+    video_from: Instant,
 }
 
 impl Picture {
@@ -84,6 +95,8 @@ impl Picture {
             tiles: vec![tile; columns * height.div_ceil(TILE)],
             heat: 0.0,
             heated: now,
+            refine_next: false,
+            video_from: now,
         };
         for (to, from) in picture.pixels.chunks_exact_mut(width * 4).zip(source.chunks(stride)) {
             to.copy_from_slice(&from[..width * 4]);
@@ -138,27 +151,37 @@ impl Picture {
     /// 决定接下来发哪些地方，并当作已经发出。视频没有编码成功时用 `video_failed` 撤回。
     pub fn next(&mut self, now: Instant, video: bool) -> Update {
         let outdated = self.indices(|tile| tile.shown == Shown::Outdated);
+        let mut settled = self.indices(|tile| tile.shown == Shown::Lossy && tile.changed + SETTLE <= now);
+        // 轮流发，不然有个角落一直在变，别处就总是补不上。
+        if !settled.is_empty() && (outdated.is_empty() || self.refine_next) {
+            self.refine_next = false;
+            settled.truncate(REFINE_TILES);
+            return Update::Lossless(self.mark(&settled, Shown::Exact));
+        }
         if !outdated.is_empty() {
+            self.refine_next = true;
             let elapsed = (now - self.heated).as_secs_f32();
             self.heat = self.heat * 0.5f32.powf(elapsed / HEAT_HALF_LIFE) + outdated.len() as f32;
             self.heated = now;
             let solid = self.indices(|tile| tile.shown == Shown::Outdated && tile.solid);
+            let video = video && self.fits_video() && now >= self.video_from;
             if video && self.heat >= VIDEO_TILES && !solid.is_empty() {
                 return Update::Video(self.mark(&solid, Shown::Lossy));
             }
             return Update::Lossless(self.mark(&outdated, Shown::Exact));
         }
-        let mut settled = self.indices(|tile| tile.shown == Shown::Lossy && tile.changed + SETTLE <= now);
-        if !settled.is_empty() {
-            settled.truncate(REFINE_TILES);
-            return Update::Lossless(self.mark(&settled, Shown::Exact));
-        }
         let lossy = self.tiles.iter().filter(|tile| tile.shown == Shown::Lossy);
         lossy.map(|tile| tile.changed + SETTLE).min().map_or(Update::Nothing, Update::Later)
     }
 
-    pub fn video_failed(&mut self) {
+    fn fits_video(&self) -> bool {
+        [self.width, self.height].iter().all(|side| VIDEO_SIDES.contains(side))
+            && self.width.div_ceil(16) * self.height.div_ceil(16) <= MAX_VIDEO_BLOCKS
+    }
+
+    pub fn video_failed(&mut self, now: Instant) {
         self.encoder = None;
+        self.video_from = now + VIDEO_RETRY;
         for tile in self.tiles.iter_mut().filter(|tile| tile.shown == Shown::Lossy) {
             tile.shown = Shown::Outdated;
         }
@@ -300,7 +323,33 @@ mod tests {
         pixels.fill(255);
         picture.update(&pixels, WIDTH * 4, now);
         assert!(matches!(picture.next(now, true), Update::Video(_)));
-        picture.video_failed();
-        assert_eq!(picture.next(now, false), Update::Lossless(vec![picture.whole()]));
+        picture.video_failed(now);
+        assert_eq!(picture.next(now, true), Update::Lossless(vec![picture.whole()]));
+        pixels.chunks_exact_mut(4).for_each(|pixel| pixel[0] = 1);
+        picture.update(&pixels, WIDTH * 4, now + VIDEO_RETRY);
+        assert!(matches!(picture.next(now + VIDEO_RETRY, true), Update::Video(_)));
+    }
+
+    #[test]
+    fn busy_corner_does_not_delay_refinement() {
+        let mut now = Instant::now();
+        let (mut picture, mut pixels) = start(now);
+        pixels.chunks_exact_mut(4).for_each(|pixel| pixel[0] = 1);
+        picture.update(&pixels, WIDTH * 4, now);
+        assert!(matches!(picture.next(now, true), Update::Video(_)));
+        now += SETTLE;
+        let corner = Rect { x: 0, y: 0, width: 64, height: 64 };
+        let mut refined = 0;
+        // 每次只有一个名额，而角落总是又变了
+        for value in 0..5 {
+            now += Duration::from_millis(30);
+            fill(&mut pixels, corner, value);
+            picture.update(&pixels, WIDTH * 4, now);
+            if let Update::Lossless(rects) = picture.next(now, true) {
+                refined += rects.iter().filter(|rect| **rect != corner).count();
+            }
+        }
+        assert!(refined > 0);
+        assert!(picture.tiles.iter().all(|tile| tile.shown != Shown::Lossy));
     }
 }

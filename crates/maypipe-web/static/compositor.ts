@@ -22,6 +22,7 @@ const DMABUF_DEVICE = new Uint8Array(new BigUint64Array([0xe280n]).buffer);
 const POINTER = 1, KEYBOARD = 2;
 // 给转发程序的消息，见 src/screen.rs 的 `Control`
 const SHOWN = 1, REFRESH = 3, BUFFER = 4;
+const MAX_VIDEO_FAILURES = 3;
 export const PLAYS_VIDEO = 2;
 /** 窗口至少留这么多在画布里，不然就拖不回来了。 */
 const VISIBLE = 48;
@@ -291,6 +292,7 @@ export class Compositor {
 
   createPainting(surface: Surface) {
     const { client } = surface;
+    let failures = 0;
     return new Painting(this.renderer, {
       shown: () => client.control(SHOWN),
       changed: () => {
@@ -299,8 +301,9 @@ export class Compositor {
         this.schedule();
       },
       videoFailed(error) {
-        console.warn("视频解码失败，改用无损画面", error);
-        client.control(PLAYS_VIDEO, 0);
+        console.warn("视频解码失败", error);
+        // 偶尔失败是正常的，如浏览器收回了后台标签页的解码器，重新开始就行。
+        if (++failures === MAX_VIDEO_FAILURES) client.control(PLAYS_VIDEO, 0);
         client.control(REFRESH);
       },
     });
