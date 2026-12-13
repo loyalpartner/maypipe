@@ -1,6 +1,5 @@
 # Runs on the remote side in place of waypipe, with the same arguments: says what is missing, then
-# starts waypipe. All of this goes inside single quotes, so it must not contain any. args.rs puts
-# these variables in front:
+# starts waypipe. args.rs puts these variables in front:
 #   chinese  show messages in Chinese
 #   check    only look for what is missing, do not start anything
 #   ibus     the socket of the IBus service for X11 programs
@@ -36,23 +35,25 @@ fi
 if [ "$program" ] && ! has "$program"; then
   fail "$program was not found on the remote machine." "远端找不到程序 $program。"
 fi
-if [ "$x11" ] && ! has Xwayland; then
-  fail "X11 programs (--xwls) need Xwayland, which is not installed on the remote machine." \
-    "X11 程序（--xwls）需要 Xwayland，远端没有安装。"
-fi
 
-# Prefer what is installed here. waypipe before 0.10 cannot run X11 programs.
-tools=${XDG_CACHE_HOME:-$HOME/.cache}/maypipe/$tools
+# Prefer what is installed here. Old versions of waypipe cannot run X11 programs.
+tools=${XDG_CACHE_HOME:-$HOME/.cache}/maypipe/$tools-$(uname -m)
 waypipe=waypipe missing=
 if ! has waypipe || { [ "$x11" ] && ! waypipe --help 2>&1 | grep -q -e --xwls; }; then
   waypipe=$tools/waypipe
   missing=waypipe
 fi
 if [ "$x11" ] && ! has xwayland-satellite; then
+  # one installed here may know where to find Xwayland by itself
+  has Xwayland || fail \
+    "X11 programs (--xwls) need Xwayland, which is not installed on the remote machine." \
+    "X11 程序（--xwls）需要 Xwayland，远端没有安装。"
   PATH=$PATH:$tools
   missing="$missing xwayland-satellite"
 fi
-if [ "$missing" ] && ! [ -x "$tools/waypipe" ]; then
+if [ "$missing" ] && [ -x "$tools/waypipe" ]; then
+  touch "$tools" # still in use, see receive_tools.sh
+elif [ "$missing" ]; then
   case $(uname -sm) in
     "Linux x86_64") [ "$x86_64" ] && stop "$x86_64" ;;
     "Linux aarch64") [ "$aarch64" ] && stop "$aarch64" ;;

@@ -905,9 +905,4 @@ mod tests {
         tray.loaded(key.clone(), properties(vec![("IconName", "firefox".into())])).unwrap();
         assert!(!tray.items[&key].loading && tray.requests.is_empty());
     }
-
-    #[test]
-    fn remote_script_can_be_quoted() {
-        assert!(!include_str!("remote_tray.sh").contains('\''));
-    }
 }

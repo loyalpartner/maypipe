@@ -17,9 +17,13 @@ mod wayland;
 use std::{
     convert::Infallible,
     ffi::OsString,
-    os::unix::{net::UnixListener, process::ExitStatusExt},
+    fs::File,
+    os::{
+        fd::AsFd,
+        unix::{fs::FileTypeExt, net::UnixListener, process::ExitStatusExt},
+    },
     path::Path,
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode},
     sync::{
         atomic::{AtomicI32, Ordering},
         mpsc,
@@ -163,26 +167,27 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     }
     if let Some(ssh) = ssh.as_ref().filter(|_| daemon) {
         shared::start(ssh).map_err(|err| err as Box<dyn std::error::Error>)?;
-        if args::has_program(&args) {
-            // nothing it prints in the background is seen, so find problems first
-            if let Some(check) = args::remote_check(&args) {
-                let shared = shared::find(ssh).map(|dir| shared::ssh_options(&dir));
-                let shared = shared.as_ref().map_or(&[][..], |options| options);
-                let status = Command::new("ssh").args(shared).args(check).stdin(Stdio::null()).status()?;
-                if !status.success() && !tools::send_if_missing(status, &[shared, ssh].concat())? {
-                    std::process::exit(status.code().unwrap_or(1));
-                }
-            }
-            shared::launch(&args)?;
+        if !args::has_program(&args) {
+            std::process::exit(0);
         }
-        std::process::exit(0);
     }
     let shared = ssh.as_deref().and_then(shared::find);
     if let Some(shared) = &shared {
         args::add_ssh_options(&mut args, shared::ssh_options(shared));
     }
-
-    let starts_remote_waypipe = args::remote_check(&args).is_some();
+    // Find problems first where the real start would not do: nothing printed in the background is
+    // seen, piped input can only be read once, and `foot | cat` exits with the status of `cat`.
+    if daemon || ssh.is_some() && (stdin_has_data() || args::runs_several(&args)) {
+        if let Some(status) = tools::prepare(&args)? {
+            std::process::exit(status);
+        }
+    }
+    if daemon {
+        shared::launch(&args)?;
+        std::process::exit(0);
+    }
+    // `start.sh` only runs if the user did not specify the remote waypipe
+    let checked_args = args::remote_check(&args).map(|_| args.clone());
 
     let parent = shared.clone().unwrap_or_else(std::env::temp_dir);
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir_in(parent)?;
@@ -195,7 +200,6 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         }
         None => args::ssh_destination(&args),
     };
-    let destination = remote.clone();
     let connection = web.map(websocket::Connection::open).transpose()?;
 
     let socket_path = dir.path().join("wayland-0");
@@ -290,12 +294,18 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         drop(stop);
         let _ = outcome.recv_timeout(Duration::from_secs(2));
     }
-    if let Some(ssh) = destination.filter(|_| starts_remote_waypipe) {
-        if tools::send_if_missing(status, &ssh)? {
+    if let Some(args) = checked_args {
+        if tools::send_if_missing(status, &args)? {
             return Err(tools::start_over().into());
         }
     }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// Whether standard input is a pipe or a file, not a terminal or `/dev/null`.
+fn stdin_has_data() -> bool {
+    let stdin = std::io::stdin().as_fd().try_clone_to_owned().map(File::from);
+    stdin.and_then(|stdin| stdin.metadata()).is_ok_and(|stdin| !stdin.file_type().is_char_device())
 }
 
 /// waypipe opens one connection per remote program; each goes to its own display process.

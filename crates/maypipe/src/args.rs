@@ -68,7 +68,7 @@ pub fn set_remote_environment(
 }
 
 /// The ssh arguments that check whether the program can be started, and explain what is missing if
-/// not. `None` if the user specified the remote waypipe.
+/// not. `None` if the user specified the remote waypipe. The arguments must already be in order.
 pub fn remote_check(args: &[OsString]) -> Option<Vec<OsString>> {
     let (start, host) = locate_host(args)?;
     if has_remote_bin(&args[..start]) {
@@ -78,8 +78,16 @@ pub fn remote_check(args: &[OsString]) -> Option<Vec<OsString>> {
     check.push(start_script("check=1").into());
     check.extend(runs_x11(args).then(|| "--xwls".into()));
     check.push("server".into());
-    check.extend(args[host + 1..].iter().find(|arg| *arg != "--").cloned());
+    check.extend(program_name(&args[host + 1..]).map(Into::into));
     Some(check)
+}
+
+/// The remote shell interprets the command, which can be a whole script such as `cd x && foot`. Only
+/// take a plain name out of it, so that checking runs none of it.
+fn program_name(command: &[OsString]) -> Option<&str> {
+    let first = command.iter().find(|arg| *arg != "--")?.to_str()?.split_whitespace().next()?;
+    let plain = |c: char| c.is_alphanumeric() || "/._-+~".contains(c);
+    first.chars().all(plain).then_some(first)
 }
 
 /// Whether the user specified the remote waypipe, which is then left alone.
@@ -91,14 +99,29 @@ fn start_script(variables: &str) -> String {
     let chinese = pick("", "1");
     let script = include_str!("remote/start.sh");
     let tools = tools::variables();
-    format!("{} sh", inline_script(&format!("chinese={chinese} check= ibus= {tools} {variables}\n{script}")))
+    inline_script(&format!("chinese={chinese} check= ibus= {tools} {variables}\n{script}"))
 }
 
-/// Turns a script into a single command, to be followed by `$0` and the other arguments.
+/// Turns a script into a single command that any remote login shell can run, to be followed by the
+/// script's arguments. csh does not allow line breaks inside quotes, and fish treats backslashes in
+/// them differently, so anything special is encoded for `printf`.
 pub fn inline_script(script: &str) -> String {
-    let lines: Vec<_> =
-        script.lines().filter(|line| !line.is_empty() && !line.trim_start().starts_with('#')).collect();
-    format!("sh -c '{}'", lines.join("\n"))
+    let mut encoded = String::new();
+    for c in script.chars() {
+        match c {
+            '\n' => encoded += "\\n",
+            '\\' | '\'' | '!' => encoded += &format!("\\0{:03o}", c as u32),
+            c => encoded.push(c),
+        }
+    }
+    format!(r#"sh -c 'script=$1; shift; eval "$(printf %b "$script")"' sh '{encoded}'"#)
+}
+
+/// The ssh program to run, which can be chosen with one of waypipe's options.
+pub fn ssh_program(args: &[OsString]) -> OsString {
+    let end = locate_host(args).map_or(0, |(start, _)| start);
+    let option = args[..end].iter().position(|arg| arg == "--ssh-bin");
+    option.map_or_else(|| "ssh".into(), |at| args[at + 1].clone())
 }
 
 /// Whether waypipe is asked for something that needs no remote machine.
@@ -115,6 +138,12 @@ pub fn runs_x11(args: &[OsString]) -> bool {
 /// Whether a program to run follows the host. The arguments must already be in order.
 pub fn has_program(args: &[OsString]) -> bool {
     locate_host(args).is_some_and(|(_, host)| args[host + 1..].iter().any(|arg| arg != "--"))
+}
+
+/// Whether the remote shell will run several commands, so the exit status may not be waypipe's.
+pub fn runs_several(args: &[OsString]) -> bool {
+    let Some((_, host)) = locate_host(args) else { return false };
+    args[host + 1..].iter().any(|arg| arg.to_string_lossy().contains([';', '&', '|', '\n']))
 }
 
 /// Takes out ssh's options and host, for opening another connection to the same machine. The
@@ -237,7 +266,7 @@ mod tests {
         assert!(runs_x11(&args));
         assert!(!runs_x11(&args[1..]));
         let args = set_remote_environment(args, Some(Path::new("/var/maypipe-ab/ibus")), None);
-        assert!(args[1].to_str().unwrap().contains("ibus=/tmp/maypipe-ab-ibus\n"));
+        assert!(args[1].to_str().unwrap().contains(r"ibus=/tmp/maypipe-ab-ibus\n"));
         assert_eq!(args[3..7], ["ssh", "-R", "/tmp/maypipe-ab-ibus:/var/maypipe-ab/ibus", "-p"]);
     }
 
@@ -252,12 +281,40 @@ mod tests {
     }
 
     #[test]
-    fn remote_script_can_be_quoted() {
-        assert!(!include_str!("remote/start.sh").contains('\''));
+    fn checking_runs_nothing() {
+        let name = |command: &str| program_name(&[command.into()]).map(str::to_owned);
+        assert_eq!(name("foot --title x").as_deref(), Some("foot"));
+        assert_eq!(name("cd x && foot").as_deref(), Some("cd"));
+        assert_eq!(name("foot; rm x"), None);
+        assert_eq!(name("$(rm x)"), None);
+        assert_eq!(name("foot>x"), None);
+    }
+
+    #[test]
+    fn several_commands_are_recognized() {
+        let several = |command: &str| runs_several(&["ssh", "u@h", command].map(OsString::from));
+        assert!(several("wayland-info | head"));
+        assert!(several("foot; true"));
+        assert!(!several("foot --title x"));
+    }
+
+    #[test]
+    fn scripts_survive_every_shell() {
+        let script = "# it's a comment\nprintf '%s|' \"$@\"; printf '100%% \\\\ ! \\t.'\nexit 3";
+        let command = format!("{} a 'b c'", inline_script(script));
+        assert!(!command.contains('\n'));
+        for shell in ["sh", "bash", "zsh", "tcsh"] {
+            let output = std::process::Command::new(shell).args(["-c", &command]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "a|b c|100% \\ ! \t.", "{shell}");
+            assert_eq!(output.status.code(), Some(3), "{shell}");
+        }
     }
 
     #[test]
     fn ssh_bin_value_is_not_the_mode() {
         assert_eq!(moved("--ssh-bin ssh ssh u@h -p1"), "--ssh-bin ssh ssh -p1 u@h");
+        let program = |line: &str| ssh_program(&line.split(' ').map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(program("--ssh-bin /bin/x ssh u@h"), "/bin/x");
+        assert_eq!(program("ssh u@h foot --ssh-bin x"), "ssh");
     }
 }

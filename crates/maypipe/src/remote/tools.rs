@@ -8,7 +8,7 @@
 //!
 //! `start.sh` notices that something is missing and exits with the status in [`BUNDLED`] for the
 //! machine's architecture. We then send the archive and start over, so nothing is slower when
-//! everything is already there.
+//! everything is already there. Where starting over would not work, [`prepare`] asks first.
 
 use std::{
     ffi::OsString,
@@ -25,7 +25,8 @@ use crate::{
 
 /// The architectures as `uname -m` prints them, and the statuses `start.sh` asks for them with.
 const BUNDLED: [(&str, i32); 2] = [("x86_64", 213), ("aarch64", 214)];
-/// The directory on the remote side. Another version of maypipe replaces it.
+/// The directory on the remote side, followed by the architecture there. Every version has its own,
+/// because programs may still be running from the others.
 const NAME: &str = concat!("tools-", env!("CARGO_PKG_VERSION"));
 /// Set after starting over, so that it only happens once.
 const SENT: &str = "MAYPIPE_TOOLS_SENT";
@@ -34,20 +35,31 @@ const SENT: &str = "MAYPIPE_TOOLS_SENT";
 pub fn variables() -> String {
     let mut variables = format!("tools={NAME}");
     for (arch, status) in BUNDLED {
-        let available = std::env::var_os(SENT).is_none() && bundled(arch).is_some();
-        let status = if available { status.to_string() } else { String::new() };
+        let status = bundled(arch).map_or(String::new(), |_| status.to_string());
         variables += &format!(" {arch}={status}");
     }
     variables
 }
 
-/// Sends the archive if that is what `start.sh` exited for, and returns whether it did. `ssh` is the
-/// options and the host.
-pub fn send_if_missing(status: ExitStatus, ssh: &[OsString]) -> Result<bool, String> {
-    let Some((arch, _)) = BUNDLED.into_iter().find(|(_, missing)| status.code() == Some(*missing)) else {
-        return Ok(false);
-    };
-    let Some(path) = bundled(arch) else { return Ok(false) };
+/// Finds out whether the program can be started, without starting anything, and sends what is missing.
+/// Returns the status to exit with if it cannot; the reason has been printed.
+pub fn prepare(args: &[OsString]) -> Result<Option<i32>, String> {
+    let Some(check) = args::remote_check(args) else { return Ok(None) };
+    let status = Command::new(args::ssh_program(args))
+        .args(check)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|err| err.to_string())?;
+    let ready = status.success() || send_if_missing(status, args)?;
+    Ok((!ready).then(|| status.code().unwrap_or(1)))
+}
+
+/// Sends the archive if that is what `start.sh` exited for, and returns whether it did.
+pub fn send_if_missing(status: ExitStatus, args: &[OsString]) -> Result<bool, String> {
+    let missing = BUNDLED.into_iter().find(|(_, missing)| status.code() == Some(*missing));
+    let Some(path) = missing.and_then(|(arch, _)| bundled(arch)) else { return Ok(false) };
+    let Some(ssh) = args::ssh_destination(args) else { return Ok(false) };
+    let Some((host, options)) = ssh.split_last() else { return Ok(false) };
     eprintln!(
         "{}",
         pick(
@@ -58,13 +70,15 @@ pub fn send_if_missing(status: ExitStatus, ssh: &[OsString]) -> Result<bool, Str
     let failed = |reason: String| {
         tr!("could not copy waypipe to the remote machine: {reason}", "没能把 waypipe 传到远端: {reason}")
     };
-    let file = File::open(&path).map_err(|err| failed(err.to_string()))?;
+    let archive = File::open(&path).map_err(|err| failed(err.to_string()))?;
     let script = format!("tools={NAME}\n{}", include_str!("receive_tools.sh"));
-    let status = Command::new("ssh")
-        .arg("-T")
-        .args(ssh)
+    let status = Command::new(args::ssh_program(args))
+        .args(["-o", "ClearAllForwardings=yes"])
+        .args(options.iter().filter(|option| *option != "-n")) // -n would replace the archive
+        .arg("-T") // after the user's options, because a terminal would corrupt the archive
+        .arg(host)
         .arg(args::inline_script(&script))
-        .stdin(Stdio::from(file))
+        .stdin(Stdio::from(archive))
         .status()
         .map_err(|err| failed(err.to_string()))?;
     if status.success() {
@@ -82,15 +96,11 @@ pub fn start_over() -> std::io::Error {
     }
 }
 
+/// The archive for an architecture, or `None` if there is none or it has just been sent.
 fn bundled(arch: &str) -> Option<PathBuf> {
+    if std::env::var_os(SENT).is_some() {
+        return None;
+    }
     let path = std::env::current_exe().ok()?.with_file_name(format!("linux-{arch}.tar.gz"));
     path.is_file().then_some(path)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn remote_script_can_be_quoted() {
-        assert!(!include_str!("receive_tools.sh").contains('\''));
-    }
 }

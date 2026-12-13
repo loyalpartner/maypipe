@@ -1,5 +1,4 @@
 # Runs on the remote side and answers questions about tray programs line by line, see tray/mod.rs.
-# All of this goes inside single quotes, so it must not contain any.
 # session PID: which maypipe the program was started from, or an empty line if none.
 # icon NAME DIRECTORY: the content of the icon file as one line of base64, or an empty line if not
 # found.

@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::{
+    args,
     i18n::{pick, tr},
     remote::app_info,
 };
@@ -137,10 +138,8 @@ impl Remote {
         Some(match self {
             Self::Ssh(ssh) => {
                 let mut command = app_info::ssh_command(ssh)?;
-                // Standard input carries the data, so the script goes into the command, where the
-                // remote login shell removes the quotes.
-                let script = SCRIPT.replace('\'', r"'\''");
-                command.arg(format!("exec sh -c '{script}' files.sh {operation}"));
+                // standard input carries the data, so the script goes into the command
+                command.arg(format!("exec {} {operation}", args::inline_script(SCRIPT)));
                 command
             }
             Self::Web(config) => {
