@@ -20,9 +20,9 @@ if [[ $(uname -m) != arm64 ]]; then
     exit 1
 fi
 
-# 0.11.2 加上退出码修复（J-x-Z/waypipe-darwin#3），合并后换回上游。
-WAYPIPE_REPO=loyalpartner/waypipe-darwin
-WAYPIPE_COMMIT=45251c59937078f71bceca99ca280bee9d66e28d
+# v0.11.3-darwin.1
+WAYPIPE_REPO=J-x-Z/waypipe-darwin
+WAYPIPE_COMMIT=b293606dc1ad88a14ac9409cb0d948a6ea901750
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/maypipe/Cargo.toml)
 # 文件名里的 sonoma 就是 macOS 14，表示它和更新的系统都能装。
