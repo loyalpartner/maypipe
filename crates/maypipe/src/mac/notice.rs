@@ -1,7 +1,7 @@
 //! 窗口顶部的提示条，可以带按钮。盖在画面上，其他地方照常能用。
 
 use objc2::{
-    define_class, msg_send, rc::Retained, runtime::AnyObject, sel, DefinedClass, MainThreadMarker,
+    define_class, msg_send, rc::Retained, runtime::AnyObject, sel, ClassType, DefinedClass, MainThreadMarker,
     MainThreadOnly,
 };
 use objc2_app_kit::*;
@@ -37,6 +37,19 @@ define_class!(
     }
 );
 
+define_class!(
+    /// 窗口在后台时，点一下就生效，不用先点一下让窗口到前面。
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MaypipeNoticeButton"]
+    struct NoticeButton;
+
+    impl NoticeButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool { true }
+    }
+);
+
 /// 按钮点了会收到 [`Event::NoticeAnswered`]。
 pub enum Buttons<'a> {
     None,
@@ -50,7 +63,7 @@ pub struct Notice {
     pub id: u32,
     bar: Retained<NSVisualEffectView>,
     label: Retained<NSTextField>,
-    buttons: Vec<Retained<NSButton>>,
+    buttons: Vec<Retained<NoticeButton>>,
     _target: Retained<Target>,
 }
 
@@ -74,8 +87,14 @@ impl Notice {
 
         let button = |title: &str, action| {
             let title = NSString::from_str(title);
-            let button =
-                unsafe { NSButton::buttonWithTitle_target_action(&title, Some(&target), Some(action), mtm) };
+            let button: Retained<NoticeButton> = unsafe {
+                msg_send![
+                    NoticeButton::class(),
+                    buttonWithTitle: &*title,
+                    target: &*target,
+                    action: action,
+                ]
+            };
             button.sizeToFit();
             bar.addSubview(&button);
             button

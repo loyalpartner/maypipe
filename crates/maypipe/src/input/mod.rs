@@ -1,11 +1,13 @@
 //! 把 Mac 的输入和窗口事件转成 Wayland 事件。
 
 pub mod clipboard;
+pub mod drop;
 pub mod files;
 pub mod ibus;
 pub mod ime;
 pub mod keymap;
 pub mod layout;
+pub mod notices;
 pub mod text_input;
 
 use objc2_app_kit::{NSEvent, NSEventModifierFlags};
@@ -31,6 +33,10 @@ use crate::{
 /// evdev 的编号
 const BTN_RIGHT: u32 = 0x111;
 
+fn is_mouse(event: &Event) -> bool {
+    matches!(event, Event::Motion { .. } | Event::Leave { .. } | Event::Button { .. } | Event::Scroll { .. })
+}
+
 /// 不含窗口操作和退出，断线时它们仍然有效。
 fn is_user_input(event: &Event) -> bool {
     matches!(
@@ -42,6 +48,7 @@ fn is_user_input(event: &Event) -> bool {
             | Event::Key { .. }
             | Event::Compose(_)
             | Event::Flags { .. }
+            | Event::FilesDropped(..)
     )
 }
 
@@ -50,8 +57,8 @@ impl App {
         if self.disconnected && is_user_input(&event) {
             return;
         }
-        if matches!(event, Event::Button { pressed: true, .. } | Event::Key { pressed: true, .. }) {
-            self.user_went_on();
+        if self.is_dropping() && is_mouse(&event) {
+            return;
         }
         match event {
             Event::Motion { win, x, y } => self.motion(win, x, y),
@@ -109,6 +116,9 @@ impl App {
             Event::Appearance(new) => self.change_appearance(new),
             Event::Disconnected(on) => self.set_disconnected(on),
             Event::Files(message) => self.handle_files(message),
+            Event::FilesDropped(files, spot) => self.files_dropped(files, spot),
+            Event::FilesReady(paths, spot) => self.drop_into_app(paths, spot),
+            Event::DropStep => self.drop_step(),
             Event::PasteUploaded => self.paste_into_window(),
             Event::NoticeAnswered { id, confirmed } => self.notice_answered(id, confirmed),
             Event::Tick => self.timer_fired(),
@@ -202,12 +212,12 @@ impl App {
             self.user_is_back();
         } else {
             self.release_all_keys();
-            self.paste_later();
             if self.key_window == Some(id) {
                 self.key_window = None;
             }
         }
         self.refresh_focus();
+        self.update_progress();
     }
 
     // ---- 鼠标 ----
@@ -372,7 +382,13 @@ impl App {
         if c == 'v' && self.paste_files_first() {
             return true;
         }
+        self.send_shortcut(c)
+    }
+
+    /// 替用户按下 Ctrl 加 `c`，终端里是 Ctrl+Shift。
+    fn send_shortcut(&mut self, c: char) -> bool {
         let Some(key) = self.evdev_for(c) else { return false };
+        let terminal = self.in_terminal(self.key_window);
         self.key(LEFTMETA, false);
         self.key(RIGHTMETA, false);
         self.key(LEFTCTRL, true);
@@ -386,11 +402,6 @@ impl App {
         }
         self.key(LEFTCTRL, false);
         true
-    }
-
-    /// 文件传好了，补上用户按过的粘贴。
-    pub fn paste_shortcut(&mut self) {
-        self.cmd_shortcut('v');
     }
 
     fn flags(&mut self, code: u16, flags: NSEventModifierFlags) {

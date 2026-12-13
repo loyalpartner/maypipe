@@ -1,6 +1,6 @@
 //! AppKit 一侧：应用、窗口、视图。只把系统事件翻译成 [`Event`] 入队，不直接碰协议状态。
 
-use std::{cell::RefCell, collections::VecDeque};
+use std::{cell::RefCell, collections::VecDeque, path::PathBuf};
 
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -16,7 +16,8 @@ use smithay::reexports::wayland_server::Display;
 use crate::{
     config::Appearance,
     input::{
-        clipboard::{Content, Version},
+        clipboard::{self, Content, Version},
+        drop::Spot,
         files, ibus, ime,
         text_input::Composition,
     },
@@ -50,6 +51,9 @@ pub enum Event {
     Disconnected(bool),
     Files(files::Message),
     PasteUploaded,
+    FilesDropped(Vec<PathBuf>, Spot), // 从访达拖进来
+    FilesReady(Vec<String>, Spot),    // 拖进来的已经传到远端
+    DropStep,
     NoticeAnswered { id: u32, confirmed: bool },
     Tick,
     Quit,
@@ -231,6 +235,24 @@ define_class!(
             new_window_menu(self.mtm()).popUpMenuPositioningItem_atLocation_inView(None, at, Some(self));
         }
 
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, _drag: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            NSDragOperation::Copy // 只登记了文件，别的不会进来
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let files = clipboard::files_in(&drag.draggingPasteboard());
+            let at = self.convertPoint_fromView(drag.draggingLocation(), None);
+            let dropped = !files.is_empty();
+            if dropped {
+                // 接下来多半要在这里操作：回答要不要传，或者按发送。传好时不再切，免得打断别的事。
+                bring_to_front(self);
+                post(Event::FilesDropped(files, Spot { win: self.ivars().win, x: at.x, y: at.y }));
+            }
+            dropped
+        }
+
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, _e: &NSEvent) {
             CURSOR.with(|c| match &*c.borrow() {
@@ -317,6 +339,7 @@ impl WaylandView {
             )
         };
         this.addTrackingArea(&area);
+        this.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         this
     }
 
@@ -420,6 +443,14 @@ impl WindowDelegate {
 pub fn activate(mtm: MainThreadMarker) {
     #[allow(deprecated)] // 新的 activate() 对从终端启动的进程不一定生效，在后台时则完全无效
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+}
+
+/// 把视图所在的窗口带到最前面，让它得到焦点。
+pub fn bring_to_front(view: &NSView) {
+    activate(view.mtm());
+    if let Some(window) = view.window() {
+        window.makeKeyAndOrderFront(None);
+    }
 }
 
 /// 托盘图标被点击：带到最前面，并还原最小化的窗口。

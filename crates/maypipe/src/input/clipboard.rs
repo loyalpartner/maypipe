@@ -22,7 +22,7 @@ use smithay::{
     wayland::selection::{
         data_device::{
             request_data_device_client_selection, set_data_device_selection, ClientDndGrabHandler,
-            DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            DataDeviceHandler, DataDeviceState,
         },
         SelectionHandler, SelectionSource, SelectionTarget,
     },
@@ -37,7 +37,7 @@ use crate::{
 /// 按优先顺序排列。
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 /// 内容是文件在远端的路径
-const URI_LIST: &str = "text/uri-list";
+pub const URI_LIST: &str = "text/uri-list";
 /// GTK 3 的文件管理器只认这个
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const PNG_MIME: &str = "image/png";
@@ -83,7 +83,10 @@ pub struct Version {
 
 impl App {
     pub fn offer_pasteboard(&mut self) {
-        if pasteboard_change_count() != self.pasteboard_seen {
+        if self.files.offered.is_some() && self.files.paste_into.is_some() {
+            return; // 还没粘贴完
+        }
+        if pasteboard_change_count() != self.pasteboard_seen || self.files.offered.is_some() {
             self.announce_pasteboard();
         }
     }
@@ -91,6 +94,7 @@ impl App {
     /// 告诉远端 Mac 剪贴板里有哪些格式。
     pub fn announce_pasteboard(&mut self) {
         self.files.was_read = false;
+        self.files.offered = None;
         let count = pasteboard_change_count();
         let mut mimes = Vec::new();
         if pasteboard_has(&[unsafe { NSPasteboardTypeString }]) {
@@ -106,6 +110,14 @@ impl App {
             self.pasteboard_seen = count;
             set_data_device_selection(&self.dh, &self.seat, mimes, ());
         }
+    }
+
+    /// 暂时换成这些远端的文件。用户下次自己粘贴或回到窗口时，再换回 Mac 剪贴板里的内容。
+    pub fn announce_files(&mut self, paths: Vec<String>) {
+        self.files.was_read = false;
+        self.files.offered = Some(paths);
+        let mimes = TEXT_MIMES.iter().chain(&[URI_LIST, GNOME_FILES]).map(|mime| mime.to_string());
+        set_data_device_selection(&self.dh, &self.seat, mimes.collect(), ());
     }
 
     pub fn fetch_selection(&mut self, mut mimes: Vec<String>) {
@@ -203,17 +215,17 @@ impl SelectionHandler for App {
     ) {
         if mime == URI_LIST || mime == GNOME_FILES {
             if let Some(paths) = self.read_uploaded_files() {
-                let uris: Vec<_> = paths.iter().map(|path| files::uri(path)).collect();
                 let list = if mime == URI_LIST {
-                    uris.join("\r\n") + "\r\n"
+                    files::uri_list(&paths)
                 } else {
-                    format!("copy\n{}", uris.join("\n"))
+                    format!("copy\n{}", files::uri_list(&paths).trim_end().replace("\r\n", "\n"))
                 };
                 write_to_fd(fd, || Some(list.into_bytes()));
             }
         } else if mime != PNG_MIME {
             // 和 Linux 的文件管理器一样，文件的文本是它的路径；没传过去就只有文件名。
-            let paths = self.uploaded_files().map(|paths| paths.join("\n"));
+            let paths = self.files.offered.as_deref().or_else(|| self.uploaded_files());
+            let paths = paths.map(|paths| paths.join("\n"));
             if let Some(text) = paths.or_else(pasteboard_text) {
                 write_to_fd(fd, || Some(text.into_bytes()));
             }
@@ -232,12 +244,11 @@ impl DataDeviceHandler for App {
 }
 
 impl ClientDndGrabHandler for App {}
-impl ServerDndGrabHandler for App {}
 
 delegate_data_device!(App);
 
 /// 对端可能迟迟不读，内容也可能要转换，放到单独线程。
-fn write_to_fd(fd: OwnedFd, content: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
+pub fn write_to_fd(fd: OwnedFd, content: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
@@ -271,7 +282,11 @@ pub fn pasteboard_has_files() -> bool {
 }
 
 pub fn pasteboard_files() -> Vec<PathBuf> {
-    let items = NSPasteboard::generalPasteboard().pasteboardItems();
+    files_in(&NSPasteboard::generalPasteboard())
+}
+
+pub fn files_in(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
+    let items = pasteboard.pasteboardItems();
     let urls = items.iter().flatten().filter_map(|item| {
         let url = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
         NSURL::URLWithString(&url)?.path().map(|path| PathBuf::from(path.to_string()))

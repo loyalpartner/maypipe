@@ -291,7 +291,12 @@ pub fn paths_from_uris(list: &str) -> Vec<String> {
     list.lines().filter_map(|line| decode(line.trim().strip_prefix("file://")?)).collect()
 }
 
-pub fn uri(path: &str) -> String {
+/// 文件列表的 `text/uri-list` 格式。
+pub fn uri_list(paths: &[String]) -> String {
+    paths.iter().map(|path| uri(path) + "\r\n").collect()
+}
+
+fn uri(path: &str) -> String {
     let mut uri = String::from("file://");
     for &byte in path.as_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
