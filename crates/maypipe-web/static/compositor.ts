@@ -130,6 +130,8 @@ export class Compositor {
   /** 光标换了图片；`null` 表示隐藏，`undefined` 表示恢复默认 */
   onCursor: (image?: ImageData | null, scale?: number, x?: number, y?: number) => void = () => {};
   onTitle: (title: string) => void = () => {};
+  /** 收到的新内容已经画到贴图上 */
+  onPaint = () => {};
   onDraw = () => {};
   onLayout = () => {};
   onActivate: (surface: Surface | null) => void = () => {};
@@ -293,6 +295,7 @@ export class Compositor {
       shown: () => client.control(SHOWN),
       changed: () => {
         if (surface === this.cursor?.surface) this.showCursor();
+        this.onPaint();
         this.schedule();
       },
       videoFailed(error) {

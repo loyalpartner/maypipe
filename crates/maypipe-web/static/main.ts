@@ -66,7 +66,12 @@ compositor.onCursor = (image, scale, x, y) => {
 // 从按键到新画面画出来的时间，和收到的数据量
 const stats = { delays: [] as number[], bytes: 0, frames: 0, busy: 0 };
 let pressedAt = 0, drewNew = false, shown = false;
-input.onKey = () => (pressedAt ||= performance.now());
+input.onKey = () => {
+  if (pressedAt) return;
+  pressedAt = performance.now();
+  drewNew = false;
+};
+compositor.onPaint = () => (drewNew = true);
 compositor.onDraw = () => {
   stats.frames++;
   if (!shown && compositor.windows.length) {
@@ -120,7 +125,6 @@ socket.onmessage = ({ data }) => {
     const { waypipe } = links.get(id) ?? open(id);
     waypipe.receive(new Uint8Array(data, 4));
     waypipe.acknowledge();
-    drewNew = compositor.scheduled;
   }
   stats.busy += performance.now() - started;
 };
