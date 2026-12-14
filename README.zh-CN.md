@@ -97,6 +97,15 @@ keep_days = 7                 # 传过的文件保留几天
 
 仓库里还有 `crates/maypipe-web`，可以改在浏览器里显示远端程序。
 
+## 致谢
+
+maypipe 建立在这些项目之上，非常感谢：
+
+- [Waypipe](https://gitlab.freedesktop.org/mstoeckl/waypipe)（作者 Manuel Stoeckl）：通过网络传输 Wayland 程序；[waypipe-darwin](https://github.com/J-x-Z/waypipe-darwin)（作者 J-x-Z）：让它能在 macOS 上运行
+- [Smithay](https://github.com/Smithay/smithay)：maypipe 的合成器用它搭建
+- [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite)（作者 Supreeeme）：运行 X11 程序
+- [objc2](https://github.com/madsmtm/objc2)：让 Rust 能调用 macOS 的接口
+
 ## 许可证
 
 [MIT](LICENSE)。waypipe 是独立的程序，以 GPLv3 授权。`crates/maypipe-web/static` 里有参考 waypipe 和取自 xkeyboard-config 的内容，见那里的 `COPYING` 文件。

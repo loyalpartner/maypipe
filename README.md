@@ -97,6 +97,15 @@ remote program → waypipe → ssh → waypipe → maypipe → macOS
 
 This repository also contains `crates/maypipe-web`, which shows remote programs in a browser instead.
 
+## Credits
+
+maypipe is built on the work of others. Many thanks to:
+
+- [Waypipe](https://gitlab.freedesktop.org/mstoeckl/waypipe) by Manuel Stoeckl, which carries Wayland programs over the network, and [waypipe-darwin](https://github.com/J-x-Z/waypipe-darwin) by J-x-Z, which brings it to macOS
+- [Smithay](https://github.com/Smithay/smithay), which the compositor is built with
+- [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) by Supreeeme, which runs X11 programs
+- [objc2](https://github.com/madsmtm/objc2), which connects Rust to macOS
+
 ## License
 
 [MIT](LICENSE). waypipe is a separate program under GPLv3. `crates/maypipe-web/static` also contains work derived from waypipe and xkeyboard-config; see the `COPYING` files there.
