@@ -4,6 +4,9 @@
 #   check    only look for what is missing, do not start anything
 #   ibus     the socket of the IBus service for X11 programs
 #   tools    the name of the directory with the programs maypipe sends here, see tools.rs
+#   relay    what to do with programs that keep running without a display:
+#              show  start the program, if there is one, and show all of them
+#              list, stop  the first argument can be the number of one program
 #   x86_64, aarch64
 #            the status to exit with to have them sent for that architecture
 
@@ -37,6 +40,32 @@ if [ "$program" ] && ! has "$program"; then
 fi
 
 tools=${XDG_CACHE_HOME:-$HOME/.cache}/maypipe/$tools-$(uname -m)
+keeper=maypipe-relay
+[ -x "$tools/maypipe-relay" ] && keeper=$tools/maypipe-relay
+if [ "$relay" ]; then
+  [ -w "$XDG_RUNTIME_DIR" ] || XDG_RUNTIME_DIR=/run/user/$(id -u)
+  if ! [ -w "$XDG_RUNTIME_DIR" ]; then
+    XDG_RUNTIME_DIR=/tmp/maypipe-$(id -u)
+    mkdir -p -m 700 "$XDG_RUNTIME_DIR" || exit
+  fi
+  export XDG_RUNTIME_DIR
+  kept=$XDG_RUNTIME_DIR/maypipe-relay
+  running=
+  [ -S "$kept/control" ] && running=$("$keeper" list "$kept")
+  case $relay in
+    list)
+      [ "$running" ] && echo "$running"
+      exit
+      ;;
+    stop)
+      [ "$running" ] && "$keeper" stop "$kept" "$@"
+      exit
+      ;;
+  esac
+  [ "$program$running" ] || fail \
+    "no programs are running there. Start one: maypipe relay ssh user@host PROGRAM" \
+    "那边没有保留的程序。先启动一个: maypipe relay ssh user@host 程序"
+fi
 if [ "$x11" ] && ! has xwayland-satellite; then
   # one installed here may know where to find Xwayland by itself
   has Xwayland || fail \
@@ -61,6 +90,7 @@ else
   elif [ "$x11" ] && ! has xwayland-satellite; then
     missing=xwayland-satellite
   fi
+  [ "$relay" ] && ! has "$keeper" && missing=maypipe-relay
   [ "$missing" ] && fail \
     "the remote machine has no suitable $missing, and maypipe could not provide one for $(uname -sm)." \
     "远端没有可用的 $missing，maypipe 也没能提供适合 $(uname -sm) 的版本。"
@@ -91,6 +121,45 @@ if [ "$ibus" ]; then
     IBUS_ADDRESS="unix:path=$ibus" IBUS_ADDRESS_FILE="$address"
 fi
 trap : HUP INT TERM
+
+if [ "$relay" ]; then
+  # The address changes with every display, and this variable would hide that.
+  unset IBUS_ADDRESS
+  export IBUS_ADDRESS_FILE="$kept/address"
+  [ "$address" ] && rm -f "$address"
+  compression=lz4
+  while [ "$1" != server ]; do
+    [ "$1" = --compress ] && compression=$2
+    shift
+  done
+  shift
+  [ "$1" = -- ] && shift
+  # What is already running cannot change to another one.
+  [ "$running" ] && read -r used < "$kept/compression" && [ "$used" != "$compression" ] && fail \
+    "the programs running there were started with -c $used, so it is needed here too." \
+    "那边的程序是用 -c $used 启动的，这里也要加上它。"
+  if [ "$program" ]; then
+    "$keeper" run "$kept" "$*" "$waypipe" ${x11:+--xwls} --no-gpu --compress "$compression" \
+      --socket "$kept/programs" server -- "$@" || stop 1
+    if [ "$(loginctl show-user "$(id -un)" -p Linger 2> /dev/null)" = Linger=no ]; then
+      hint="maypipe: the program may end when you log out there. To prevent that, run there: loginctl enable-linger"
+      [ "$chinese" ] && hint="maypipe: 那边的用户全部退出登录后，程序可能会被系统结束。想避免的话，在那边运行: loginctl enable-linger"
+      echo "$hint" >&2
+    fi
+  fi
+  until [ -S "$kept/control" ]; do
+    waited=$((waited + 1))
+    [ "$waited" -gt 50 ] && cat "$kept/log" >&2 && stop 1
+    sleep 0.1
+  done
+  echo "$compression" > "$kept/compression"
+  "$keeper" attach "$kept" "$socket" $ibus
+  if [ $? = 10 ]; then
+    if [ "$chinese" ]; then echo "maypipe: 程序已经显示到另一处。" >&2
+    else echo "maypipe: the programs are now shown somewhere else." >&2; fi
+  fi
+  stop 0
+fi
 "$waypipe" "$@"
 status=$?
 # the program must not be mistaken for a request to send the tools

@@ -40,12 +40,15 @@ pub fn add_ssh_options(args: &mut Vec<OsString>, options: [OsString; 4]) {
 /// remote input method and show its candidate window on the remote screen. Without them, programs
 /// receive text from the Mac's input method over Wayland.
 ///
+/// With `relay` the programs keep running without us, see `remote/relay.rs`.
+///
 /// `ibus` is the socket of the local IBus service: X11 programs do not have that protocol and use
 /// IBus instead, which ssh forwards to here, see `ibus.rs`.
 pub fn set_remote_environment(
     mut args: Vec<OsString>,
     ibus: Option<&Path>,
     tray: Option<&str>,
+    relay: bool,
 ) -> Vec<OsString> {
     let Some((start, _)) = locate_host(&args) else { return args };
     if has_remote_bin(&args[..start]) {
@@ -58,6 +61,9 @@ pub fn set_remote_environment(
         let remote = format!("/tmp/{session}-ibus");
         args.splice(start..start, ["-R".into(), format!("{remote}:{}", local.display()).into()]);
         variables = format!("ibus={remote}");
+    }
+    if relay {
+        variables += " relay=show";
     }
     let mut command = start_script(&variables);
     if let Some(session) = tray {
@@ -95,11 +101,11 @@ fn has_remote_bin(options: &[OsString]) -> bool {
     options.iter().any(|arg| arg.to_string_lossy().starts_with("--remote-bin"))
 }
 
-fn start_script(variables: &str) -> String {
+pub fn start_script(variables: &str) -> String {
     let chinese = pick("", "1");
     let script = include_str!("remote/start.sh");
     let tools = tools::variables();
-    inline_script(&format!("chinese={chinese} check= ibus= {tools} {variables}\n{script}"))
+    inline_script(&format!("chinese={chinese} check= ibus= relay= {tools} {variables}\n{script}"))
 }
 
 /// Turns a script into a single command that any remote login shell can run, to be followed by the
@@ -138,6 +144,11 @@ pub fn runs_x11(args: &[OsString]) -> bool {
 /// Whether a program to run follows the host. The arguments must already be in order.
 pub fn has_program(args: &[OsString]) -> bool {
     locate_host(args).is_some_and(|(_, host)| args[host + 1..].iter().any(|arg| arg != "--"))
+}
+
+/// What follows the host. The arguments must already be in order.
+pub fn after_host(args: &[OsString]) -> &[OsString] {
+    locate_host(args).map_or(&[], |(_, host)| &args[host + 1..])
 }
 
 /// Whether the remote shell will run several commands, so the exit status may not be waypipe's.
@@ -232,7 +243,7 @@ mod tests {
     fn only_programs_with_a_tray_are_marked() {
         let remote_bin = |tray| {
             let args = ["ssh", "u@h", "foot"].map(OsString::from).to_vec();
-            set_remote_environment(args, None, tray)[1].to_string_lossy().into_owned()
+            set_remote_environment(args, None, tray, false)[1].to_string_lossy().into_owned()
         };
         assert!(remote_bin(Some("maypipe-ab")).starts_with("env MAYPIPE_SESSION=maypipe-ab sh -c"));
         assert!(!remote_bin(None).contains("MAYPIPE_SESSION"));
@@ -251,7 +262,7 @@ mod tests {
     fn remote_input_method_variables_are_dropped_only_for_ssh() {
         let added = |line: &str| {
             let args: Vec<_> = line.split(' ').map(OsString::from).collect();
-            set_remote_environment(args.clone(), None, None).len() - args.len()
+            set_remote_environment(args.clone(), None, None, false).len() - args.len()
         };
         assert_eq!(added("-c zstd ssh u@h foot"), 2);
         assert_eq!(added("--remote-bin /opt/waypipe ssh u@h"), 0);
@@ -265,9 +276,21 @@ mod tests {
         let args: Vec<_> = "--xwls ssh -p 22 u@h xterm --xwls".split(' ').map(OsString::from).collect();
         assert!(runs_x11(&args));
         assert!(!runs_x11(&args[1..]));
-        let args = set_remote_environment(args, Some(Path::new("/var/maypipe-ab/ibus")), None);
+        let args = set_remote_environment(args, Some(Path::new("/var/maypipe-ab/ibus")), None, false);
         assert!(args[1].to_str().unwrap().contains(r"ibus=/tmp/maypipe-ab-ibus\n"));
         assert_eq!(args[3..7], ["ssh", "-R", "/tmp/maypipe-ab-ibus:/var/maypipe-ab/ibus", "-p"]);
+    }
+
+    #[test]
+    fn relay_is_marked_for_the_remote_script() {
+        let script = |relay| {
+            let args = ["ssh", "u@h", "foot"].map(OsString::from).to_vec();
+            set_remote_environment(args, None, None, relay)[1].to_string_lossy().into_owned()
+        };
+        assert!(script(true).contains(" relay=show\\n"));
+        assert!(!script(false).contains("relay=show"));
+        let args = ["ssh", "-p", "22", "u@h", "2"].map(OsString::from);
+        assert_eq!(after_host(&args), ["2"]);
     }
 
     #[test]

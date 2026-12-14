@@ -25,7 +25,7 @@ use std::{
     path::Path,
     process::{Command, ExitCode},
     sync::{
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     time::Duration,
@@ -33,7 +33,7 @@ use std::{
 
 use i18n::{pick, tr};
 use input::ibus;
-use remote::{files, shared, tools, websocket};
+use remote::{files, relay, shared, tools, websocket};
 
 const USAGE: &str = "\
 maypipe - show remote Linux Wayland programs as native Mac windows
@@ -41,6 +41,9 @@ maypipe - show remote Linux Wayland programs as native Mac windows
 Usage:
   maypipe [--tray] [waypipe options] ssh [ssh options] user@host [PROGRAM [ARGS...]]
   maypipe [--tray] [-c COMPRESSION] https://TOKEN@HOST   connect to a remote server without ssh
+  maypipe relay [waypipe options] ssh [ssh options] user@host [PROGRAM [ARGS...]]
+                                          keep programs running when the connection is lost
+  maypipe relay list|stop ssh [ssh options] user@host [NUMBER]
 
 Examples:
   maypipe ssh user@host                   # open a remote shell; its graphical programs show up on the Mac
@@ -50,6 +53,9 @@ Examples:
   maypipe --tray ssh user@host wechat     # put tray icons in the Mac menu bar
   maypipe -d ssh user@host                # keep a connection and tray in the background for later commands
   maypipe -d ssh user@host wechat         # as above, and start a program without occupying the terminal
+  maypipe relay --xwls ssh user@host wechat   # goes on running when you disconnect
+  maypipe relay ssh user@host             # show what is still running there again
+  maypipe relay list ssh user@host        # list it; `stop` instead of `list` ends it
 
 Apart from --tray and -d (--daemon), options mean the same as in waypipe; see `waypipe --help`.
 Write waypipe's own -d as --debug.
@@ -68,6 +74,9 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
 用法:
   maypipe [--tray] [waypipe 选项] ssh [ssh 选项] user@host [程序 [参数...]]
   maypipe [--tray] [-c 压缩方式] https://令牌@主机   不用 ssh，连接远端的服务端
+  maypipe relay [waypipe 选项] ssh [ssh 选项] user@host [程序 [参数...]]
+                                          断开后程序继续运行
+  maypipe relay list|stop ssh [ssh 选项] user@host [编号]
 
 例子:
   maypipe ssh user@host                   # 进入远端 shell，在里面启动的图形程序都显示到 Mac
@@ -77,6 +86,9 @@ maypipe - 把远程 Linux 的 Wayland 程序显示成原生 Mac 窗口
   maypipe --tray ssh user@host wechat     # 把程序的托盘图标放到 Mac 菜单栏
   maypipe -d ssh user@host                # 多路复用：在后台保持连接和托盘，之后的命令自动共用
   maypipe -d ssh user@host wechat         # 同上，并在后台启动程序，不占着终端
+  maypipe relay --xwls ssh user@host wechat   # 断开后程序继续运行
+  maypipe relay ssh user@host             # 重新显示那边还在运行的程序
+  maypipe relay list ssh user@host        # 列出这些程序；把 list 换成 stop 就是结束它们
 
 除 --tray 和 -d（--daemon）外，参数含义与 waypipe 相同，完整选项见 `waypipe --help`。
 waypipe 的 -d 请写成 --debug。
@@ -90,9 +102,14 @@ waypipe 的 -d 请写成 --debug。
 ";
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
+/// The user ended the program, so a lost connection is not made again.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// A program has connected, so the address and the password are right.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
 
 /// Pass signals on to waypipe and go through the normal cleanup once it exits.
 extern "C" fn forward_signal(sig: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
     let pid = CHILD.load(Ordering::Relaxed);
     if pid > 0 {
         unsafe { libc::kill(pid, sig) };
@@ -142,8 +159,10 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     // up right away instead of when a window appears.
     config::Config::load()?;
 
+    let relay = relay::take_command(&mut args);
     let daemon = args::take_option(&mut args, &["-d", "--daemon"]);
-    let tray = args::take_option(&mut args, &["--tray"]);
+    // Without it, programs that hide there would be lost after connecting again.
+    let tray = args::take_option(&mut args, &["--tray"]) || relay.is_some();
     let web = websocket::Target::parse(&args)?;
     if web.is_none() {
         args = args::move_ssh_options_before_host(args);
@@ -157,6 +176,16 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         )
         .into());
     }
+    if relay.is_some() && ssh.is_none() {
+        return Err(pick("relay only works with ssh", "relay 只能用于 ssh 方式").into());
+    }
+    if let Some(action @ (relay::Action::List | relay::Action::Stop)) = relay {
+        std::process::exit(relay::manage(&args, action)?);
+    }
+    let relay = relay.is_some();
+    if relay {
+        relay::only_show_again(&mut args);
+    }
     if daemon && ssh.is_none() {
         return Err(pick("-d only works with ssh", "-d 只能用于 ssh 方式").into());
     }
@@ -167,7 +196,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     }
     if let Some(ssh) = ssh.as_ref().filter(|_| daemon) {
         shared::start(ssh).map_err(|err| err as Box<dyn std::error::Error>)?;
-        if !args::has_program(&args) {
+        if !relay && !args::has_program(&args) {
             std::process::exit(0);
         }
     }
@@ -183,8 +212,14 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         }
     }
     if daemon {
+        if relay {
+            args.insert(0, relay::COMMAND.into());
+        }
         shared::launch(&args)?;
         std::process::exit(0);
+    }
+    if relay {
+        args::add_ssh_options(&mut args, relay::ssh_options());
     }
     // `start.sh` only runs if the user did not specify the remote waypipe
     let checked_args = args::remote_check(&args).map(|_| args.clone());
@@ -206,14 +241,18 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     let listener = UnixListener::bind(&socket_path)?;
 
     let ibus_path = dir.path().join("ibus");
-    let ibus = (connection.is_some() || args::runs_x11(&args))
+    let ibus = (connection.is_some() || relay || args::runs_x11(&args))
         .then(|| ibus::Server::start(&ibus_path))
         .transpose()?;
     // With a shared connection, the background process is responsible for the tray.
     let tray_dir = shared.as_deref().or(tray.then_some(dir.path()));
-    let tray_session = tray_dir.and_then(Path::file_name).map(|name| name.to_string_lossy());
-    let args =
-        args::set_remote_environment(args, ibus.is_some().then_some(&ibus_path), tray_session.as_deref());
+    let tray_session = if relay {
+        Some(relay::SESSION.into())
+    } else {
+        tray_dir.and_then(Path::file_name).map(|name| name.to_string_lossy())
+    };
+    let ibus_socket = ibus.is_some().then_some(ibus_path.as_path());
+    let args = args::set_remote_environment(args, ibus_socket, tray_session.as_deref(), relay);
 
     let waypipe = std::env::var_os("MAYPIPE_WAYPIPE").unwrap_or_else(|| "waypipe".into());
     let mut child = Command::new(&waypipe)
@@ -236,9 +275,11 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         unsafe { libc::signal(sig, handler) };
     }
 
-    if let Some(ssh) = ssh.filter(|_| tray && shared.is_none()) {
-        if let Err(err) = tray::spawn(dir.path(), &ssh, None) {
-            tracing::error!("failed to start the tray process: {err}");
+    let mut tray_process = None;
+    if let Some(ssh) = ssh.filter(|_| relay || tray && shared.is_none()) {
+        match tray::spawn(dir.path(), &ssh, None, relay.then_some(relay::SESSION)) {
+            Ok(process) => tray_process = Some(process),
+            Err(err) => tracing::error!("failed to start the tray process: {err}"),
         }
     }
 
@@ -283,6 +324,10 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
 
     let status = child.wait()?;
     CHILD.store(0, Ordering::Relaxed);
+    if let Some(mut process) = tray_process {
+        // It would stay if we start over.
+        let _ = process.kill().and_then(|()| process.wait());
+    }
     // When waypipe exits its connections close, and the display processes exit by themselves.
     drop(dir);
     if let Some((stop, outcome)) = forwarding {
@@ -298,6 +343,9 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         if tools::send_if_missing(status, &args) {
             return Err(tools::start_over().into());
         }
+    }
+    if relay && !INTERRUPTED.load(Ordering::Relaxed) {
+        relay::reconnect(status, CONNECTED.load(Ordering::Relaxed))?;
     }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
@@ -322,6 +370,7 @@ fn accept_clients(
         });
         match spawned {
             Ok((mut display, dir)) => {
+                CONNECTED.store(true, Ordering::Relaxed);
                 std::thread::spawn(move || {
                     let _ = display.wait(); // reap it so that no zombie is left behind
                     drop(dir);

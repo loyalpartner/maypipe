@@ -48,6 +48,19 @@ maypipe -d ssh user@host             # 在后台保持连接，之后的命令�
 | Cmd+W | 关闭窗口 |
 | Cmd+Q | 退出程序，再按一次强制断开 |
 
+### 断开后让程序继续运行
+
+用 `maypipe relay` 启动的程序，退出 maypipe、Mac 睡眠或断网后都会继续运行：
+
+```bash
+maypipe relay --xwls ssh user@host wechat   # 启动一个程序
+maypipe relay ssh user@host                 # 重新显示所有还在运行的程序，换一台 Mac 也行
+maypipe relay list ssh user@host
+maypipe relay stop ssh user@host            # 全部结束；后面加上列表里的编号就只结束那一个
+```
+
+断网恢复后，窗口会自动回来。打开着的菜单会关掉。从源码安装的还需要远端有 `maypipe-relay`，在那边运行 `cargo install --path crates/maypipe-relay`。
+
 ### 小提示
 
 - **滚动卡顿**：先试 `maypipe -c zstd ssh ...`，还不够再打开下面的 `low_resolution`。

@@ -30,7 +30,7 @@ node --test --test-name-pattern='part of the name' test/compositor.test.mjs
 
 - `crates/maypipe`: the Mac program.
 - `crates/maypipe-web`: shows remote programs in a browser. The Wayland compositor is TypeScript in `static/`; the Rust server runs waypipe, keeps the pictures, and sends only changed parts (lossless or H.264). It shares no code with `crates/maypipe`.
-- `crates/maypipe-relay`: keeps remote programs running while no display is connected. It sits between `waypipe server` and the connection to `waypipe client`, follows the programs' windows, and creates them again under the same object numbers on the next display.
+- `crates/maypipe-relay`: keeps remote programs running while no display is connected. It sits between `waypipe server` and the connection to `waypipe client`, follows the programs' windows, and creates them again under the same object numbers on the next display. `maypipe relay` uses it over ssh: `start.sh` runs its commands (`keep.rs`), and `remote/relay.rs` is the Mac's side.
 - `crates/tunnel`: carries several unix sockets over one resumable message stream (yamux over WebSocket), used by `maypipe https://TOKEN@HOST`. The server end lives in another repository, so changes to its protocol, or to the order of sockets in `remote/websocket.rs`, must be coordinated with it.
 
 ## How crates/maypipe works

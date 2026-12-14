@@ -48,6 +48,19 @@ Other options are the same as in `waypipe`; write its own `-d` as `--debug`. See
 | Cmd+W | Close the window |
 | Cmd+Q | Quit the program; press again to force it |
 
+### Keep programs running
+
+Programs started with `maypipe relay` go on running when you close maypipe, the Mac sleeps or the network fails:
+
+```bash
+maypipe relay --xwls ssh user@host wechat   # start a program
+maypipe relay ssh user@host                 # show everything that is still running, also on another Mac
+maypipe relay list ssh user@host
+maypipe relay stop ssh user@host            # end all of them, or one: add its number from the list
+```
+
+After a network failure the windows come back by themselves. Open menus are closed. Builds from source also need `maypipe-relay` on the remote machine: `cargo install --path crates/maypipe-relay` there.
+
 ### Tips
 
 - **Choppy scrolling**: try `maypipe -c zstd ssh ...`, then `low_resolution` below.

@@ -1,14 +1,15 @@
 #!/bin/bash
-# Builds the programs maypipe sends to remote machines: static Linux builds of waypipe and
-# xwayland-satellite, which run on any distribution. Needs Docker.
+# Builds the programs maypipe sends to remote machines: static Linux builds of waypipe,
+# xwayland-satellite and maypipe-relay, which run on any distribution. Needs Docker.
 #
-# remote-tools.sh WAYPIPE SATELLITE OUTPUT: the two source directories, and where to put
+# remote-tools.sh WAYPIPE SATELLITE OUTPUT: the first two source directories, and where to put
 # linux-ARCH.tar.gz and the licenses of the libraries from Debian.
 set -euo pipefail
 
+repository=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$3"
 docker run --rm -i --platform linux/arm64 \
-    -v "$1:/waypipe:ro" -v "$2:/satellite:ro" -v "$3:/output" \
+    -v "$1:/waypipe:ro" -v "$2:/satellite:ro" -v "$repository:/maypipe:ro" -v "$3:/output" \
     rust:1-slim-trixie bash -s <<'END'
 set -euo pipefail
 libraries=(liblz4-dev libzstd-dev libxcb1-dev libxcb-cursor-dev libxcb-composite0-dev libxcb-randr0-dev
@@ -35,14 +36,15 @@ for arch in aarch64 x86_64; do
         cargo build --release --locked --no-default-features --features lz4,zstd --bin waypipe --target $target)
     (cd /root/satellite && RUSTFLAGS="$static -C link-args=-Wl,--start-group,$xcb,--end-group" \
         cargo build --release --locked --bin xwayland-satellite --target $target)
+    (cd /maypipe && RUSTFLAGS=$static cargo build --release --locked -p maypipe-relay --target $target)
     cd /root/target/$target/release
-    for program in waypipe xwayland-satellite; do
+    for program in waypipe xwayland-satellite maypipe-relay; do
         if readelf -d $program | grep NEEDED; then
             echo "$program for $arch is not static" >&2
             exit 1
         fi
     done
-    tar czf /output/linux-$arch.tar.gz --owner=0 --group=0 waypipe xwayland-satellite
+    tar czf /output/linux-$arch.tar.gz --owner=0 --group=0 waypipe xwayland-satellite maypipe-relay
 done
 for package in libc6-dev "${libraries[@]}"; do
     printf '\n==== %s (Debian) ====\n' "$package"

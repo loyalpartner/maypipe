@@ -41,6 +41,8 @@ use crate::{
 /// session directory and the ssh arguments.
 pub const SUBCOMMAND: &str = "__tray";
 
+const SESSION: &str = "MAYPIPE_SESSION";
+
 const WATCHER: Target = Target {
     service: "org.kde.StatusNotifierWatcher",
     path: "/StatusNotifierWatcher",
@@ -162,9 +164,16 @@ struct Tray {
 }
 
 /// Starts the tray process. If no program uses the tray, it just waits in the background. Without
-/// ssh, `ssh` is empty and `bus` is a socket connected to the bus.
-pub fn spawn(session_dir: &Path, ssh: &[OsString], bus: Option<UnixStream>) -> io::Result<Child> {
+/// ssh, `ssh` is empty and `bus` is a socket connected to the bus. `session` is what marks the
+/// programs, by default the name of the directory.
+pub fn spawn(
+    session_dir: &Path,
+    ssh: &[OsString],
+    bus: Option<UnixStream>,
+    session: Option<&str>,
+) -> io::Result<Child> {
     Command::new(std::env::current_exe()?)
+        .envs(session.map(|session| (SESSION, session)))
         .arg(SUBCOMMAND)
         .arg(session_dir)
         .args(ssh)
@@ -180,7 +189,7 @@ pub fn spawn(session_dir: &Path, ssh: &[OsString], bus: Option<UnixStream>) -> i
 /// connection when its first data arrives.
 pub fn accept_buses(listener: UnixListener, session_dir: &Path) {
     for stream in listener.incoming() {
-        match stream.and_then(|stream| spawn(session_dir, &[], Some(stream))) {
+        match stream.and_then(|stream| spawn(session_dir, &[], Some(stream), None)) {
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
             Err(err) => tracing::error!("failed to start the tray process: {err}"),
         }
@@ -290,7 +299,8 @@ impl Tray {
         events: &Sender<Event>,
         shown: Sender<()>,
     ) -> Result<Self, AnyError> {
-        let session = session_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = || session_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let session = std::env::var(SESSION).unwrap_or_else(|_| name());
         let bus = start_bus(ssh, events.clone())?;
         let script = (!ssh.is_empty()).then(|| start_script(ssh, events.clone())).transpose()?;
         Ok(Self::new(bus, script, session, shown))

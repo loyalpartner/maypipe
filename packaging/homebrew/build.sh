@@ -27,13 +27,14 @@ fi
 WAYPIPE_REPO=loyalpartner/waypipe-darwin
 WAYPIPE_COMMIT=0594e957aeaf332242c16caefec95e1162531bce
 
-# The static Linux builds of these two are sent to remote machines.
+# The static Linux builds of these two and of maypipe-relay are sent to remote machines.
 SATELLITE_REPO=Supreeeme/xwayland-satellite
 SATELLITE_COMMIT=b83eab900644e4c7c77982ce3d44cb490f0c5e1d # v0.8.3
 
 # Remote machines get the archive again when this changes. Also change it if they are built
 # differently from the same source.
-export MAYPIPE_TOOLS=tools-${WAYPIPE_COMMIT:0:7}-${SATELLITE_COMMIT:0:7}
+relay=$(git rev-parse HEAD:crates/maypipe-relay)
+export MAYPIPE_TOOLS=tools-${WAYPIPE_COMMIT:0:7}-${SATELLITE_COMMIT:0:7}-${relay:0:7}
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/maypipe/Cargo.toml)
 # sonoma in the file name is macOS 14, meaning it installs on that and anything newer.
@@ -100,6 +101,7 @@ cp "$work/remote-tools/"linux-*.tar.gz "$keg/libexec/"
 {
     licenses aarch64-apple-darwin
     (cd "$waypipe" && licenses aarch64-apple-darwin)
+    licenses aarch64-unknown-linux-gnu
     (cd "$satellite" && licenses aarch64-unknown-linux-gnu)
     cat "$work/remote-tools/licenses"
 } > "$keg/THIRD-PARTY-LICENSES"
