@@ -24,7 +24,6 @@ use tempfile::TempDir;
 
 use crate::{
     config::{Appearance, Config},
-    input::ibus,
     mac::{dock::Dock, ui},
     remote::files::Remote,
     wayland::state::{App, ClientState},

@@ -3,7 +3,6 @@
 pub mod clipboard;
 pub mod drop;
 pub mod files;
-pub mod ibus;
 pub mod ime;
 pub mod keymap;
 pub mod layout;

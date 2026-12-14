@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 zvariant = "5"
 serde_json = "1"
+ibus = { path = "../ibus" }
 tunnel = { path = "../tunnel" }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1", features = ["rt", "net", "macros", "sync", "time"] }

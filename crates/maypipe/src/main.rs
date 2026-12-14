@@ -5,7 +5,6 @@
 
 mod args;
 mod config;
-mod dbus;
 mod display;
 mod i18n;
 mod input;
@@ -32,7 +31,6 @@ use std::{
 };
 
 use i18n::{pick, tr};
-use input::ibus;
 use remote::{files, relay, shared, tools, websocket};
 
 const USAGE: &str = "\

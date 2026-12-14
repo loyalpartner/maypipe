@@ -7,14 +7,12 @@
 
 use std::cell::RefCell;
 
+use ibus::Composition;
 use objc2::{rc::Retained, MainThreadMarker};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputContext};
 use objc2_foundation::{NSArray, NSRange, NSRect};
 
-use crate::{
-    input::text_input::Composition,
-    mac::ui::{self, Event, WaylandView},
-};
+use crate::mac::ui::{self, Event, WaylandView};
 
 /// The text field receiving text.
 pub struct Target {

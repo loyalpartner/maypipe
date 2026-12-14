@@ -6,8 +6,8 @@
 
 use std::os::unix::net::UnixStream;
 
+use ibus::Composition;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use serde::{Deserialize, Serialize};
 use smithay::{
     reexports::{
         wayland_protocols::wp::text_input::zv3::server::{
@@ -22,21 +22,7 @@ use smithay::{
     utils::{Logical, Rectangle},
 };
 
-use crate::{
-    input::{ibus, ime},
-    wayland::state::App,
-};
-
-/// The result of one input method action.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Composition {
-    /// Committed text.
-    pub commit: String,
-    /// Text still being composed; empty if there is none.
-    pub preedit: String,
-    /// The cursor or selection in `preedit`, as a range of bytes.
-    pub cursor: (usize, usize),
-}
+use crate::{input::ime, wayland::state::App};
 
 #[derive(Default)]
 pub struct TextInputs {

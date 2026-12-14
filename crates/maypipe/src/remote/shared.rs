@@ -20,9 +20,12 @@ use std::{
     time::Duration,
 };
 
-use crate::{dbus::AnyError, tray};
+use ibus::dbus::AnyError;
 
-use crate::i18n::{pick, tr};
+use crate::{
+    i18n::{pick, tr},
+    tray,
+};
 
 /// Starts the background process when given as the first argument, followed by the shared
 /// directory, the remote address and the ssh arguments.

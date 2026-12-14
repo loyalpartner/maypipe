@@ -4,6 +4,7 @@
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf};
 
 use dispatch2::DispatchQueue;
+use ibus::Composition;
 use objc2::{
     define_class, msg_send,
     rc::Retained,
@@ -20,8 +21,7 @@ use crate::{
     input::{
         clipboard::{self, Content, Version},
         drop::Spot,
-        files, ibus, ime,
-        text_input::Composition,
+        files, ime,
     },
     mac::drag_out::Promise,
     wayland::state::App,

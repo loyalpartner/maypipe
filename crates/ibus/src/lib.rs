@@ -1,13 +1,16 @@
-//! Poses as the remote IBus input method so that X11 programs can use the Mac's input method.
+//! Poses as the remote IBus input method so that programs can use the input method of the computer
+//! that shows them.
 //!
 //! X11 programs lack Wayland's input method protocol, and older versions of Qt may not use it on
 //! Wayland either. But GTK and Qt both include an IBus client whose address can be set with an
-//! environment variable. The main process listens locally and ssh forwards the remote socket to it
-//! (see `args.rs`), so programs take it for ibus-daemon.
+//! environment variable, so programs take this for ibus-daemon. In maypipe the main process listens
+//! locally and ssh forwards the remote socket to it, see its `args.rs`.
 //!
-//! There is no way to tell which display process an IBus connection belongs to, so all of them are
-//! told about the text field, and the one with keyboard focus sends back the input method's
-//! results.
+//! There is no way to tell which window or display process an IBus connection belongs to, so all
+//! displays are told about the text field, and the one with keyboard focus sends back the input
+//! method's results.
+
+pub mod dbus;
 
 use std::{
     collections::HashMap,
@@ -20,10 +23,18 @@ use std::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use zvariant::{ObjectPath, OwnedValue, Value};
 
-use crate::{
-    dbus::{authenticate, read_message, AnyError, Client, Message, METHOD_CALL},
-    input::text_input::Composition,
-};
+use dbus::{authenticate, read_message, AnyError, Client, Message, METHOD_CALL};
+
+/// The result of one input method action.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Composition {
+    /// Committed text.
+    pub commit: String,
+    /// Text still being composed; empty if there is none.
+    pub preedit: String,
+    /// The cursor or selection in `preedit`, as a range of bytes.
+    pub cursor: (usize, usize),
+}
 
 /// The text field receiving text in a program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,13 +48,13 @@ const SERVICE: &str = "org.freedesktop.IBus";
 const INPUT_CONTEXT: &str = "org.freedesktop.IBus.InputContext";
 const CONTEXT_PATH: &str = "/org/freedesktop/IBus/InputContext_";
 
-/// The IBus service in the main process.
+/// The IBus service.
 #[derive(Clone, Default)]
 pub struct Server(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
-    /// Connections to the display processes
+    /// Connections to the displays
     displays: Vec<UnixStream>,
     last_context: u32,
     contexts: HashMap<u32, InputContext>,
@@ -78,7 +89,7 @@ impl State {
         self.last_context
     }
 
-    /// Changes a text field, and notifies display processes only if its state changed.
+    /// Changes a text field, and notifies the displays only if its state changed.
     fn update(&mut self, change: impl FnOnce(&mut Self)) {
         let before = self.input();
         change(self);
@@ -108,7 +119,7 @@ impl Server {
         Ok(server)
     }
 
-    /// Returns a connection for one display process, which reads [`Input`] from it and writes back
+    /// Returns a connection for one display, which reads [`Input`] from it and writes back
     /// [`Composition`].
     pub fn connect_display(&self) -> io::Result<UnixStream> {
         let (mut ours, theirs) = UnixStream::pair()?;
@@ -268,7 +279,7 @@ fn ibus_text(text: &str, underline: bool) -> Value<'static> {
     Value::new(("IBusText".to_owned(), no_attachments(), text.to_owned(), styles))
 }
 
-// ---- Between the main process and display processes, one JSON object per line ----
+// ---- To the displays, one JSON object per line ----
 
 pub fn send_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(value)?;

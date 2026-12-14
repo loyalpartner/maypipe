@@ -27,13 +27,12 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
 };
 
+use ibus::dbus::{self, AnyError, Client, Message, Target, BUS};
 use objc2::MainThreadMarker;
 use zvariant::{ObjectPath, OwnedValue, Value};
 
 use crate::{
-    args,
-    dbus::{self, AnyError, Client, Message, Target, BUS},
-    display,
+    args, display,
     remote::{app_info, shared},
 };
 

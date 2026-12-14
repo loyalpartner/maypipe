@@ -533,6 +533,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibus"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
+ "zvariant",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -630,6 +640,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "futures-util",
+ "ibus",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -671,6 +682,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "ibus",
  "tempfile",
  "tokio",
  "yuv",
