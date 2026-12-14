@@ -97,7 +97,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         page.push("attach".to_owned());
     }
     let page = if page.is_empty() { String::new() } else { format!("?{}", page.join("&")) };
-    let source = Source { gpu, page, encoder, ..source };
+    let mut source = Source { gpu, page, encoder, ..source };
 
     // Nobody can connect without knowing the token in the address.
     let token = match token {
@@ -113,10 +113,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route(&format!("/{token}/"), get(front))
         .route(&format!("/{token}/connect"), get(open))
         .merge(files(&format!("/{token}/")));
-    if let Some(path) = ime {
+    // Where programs find us in place of IBus.
+    let ibus_dir = source.relay.is_some().then(tempfile::tempdir).transpose()?;
+    if let Some(dir) = &ibus_dir {
+        let path = dir.path().join("ibus");
+        let ibus = ime::Ibus::start(&path)?;
+        source.ibus = Some(path);
         let relay = |upgrade: WebSocketUpgrade| async move {
             upgrade.on_upgrade(|page| async move {
-                if let Err(err) = ime::relay(page, &path).await {
+                if let Err(err) = ime::relay_ibus(page, &ibus).await {
+                    eprintln!("input method: {err}");
+                }
+            })
+        };
+        site = site.route(&format!("/{token}/ime"), get(relay));
+    } else if let Some(path) = ime {
+        let relay = |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(|page| async move {
+                if let Err(err) = ime::relay_desktop(page, &path).await {
                     eprintln!("input method: {err}");
                 }
             })
@@ -183,6 +197,7 @@ struct Source {
     program: Vec<String>,
     /// The directory of `maypipe-relay`, which runs the programs instead of us
     relay: Option<PathBuf>,
+    ibus: Option<PathBuf>,
     gpu: bool,
     /// Socket of the video encoding service
     encoder: Option<PathBuf>,
@@ -216,7 +231,7 @@ impl Source {
         let mut command = match &self.relay {
             Some(dir) => {
                 let mut command = Command::new("maypipe-relay");
-                command.arg("attach").arg(dir).arg(local);
+                command.arg("attach").arg(dir).arg(local).args(&self.ibus);
                 command
             }
             None => self.waypipe(local),

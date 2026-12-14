@@ -60,7 +60,7 @@ export function start(options) {
   globalThis.document = { activeElement: null };
   const ime = new Ime(compositor, box, [textInputs]);
   const input = new Input(compositor, canvas, selection, textInputs, ime);
-  return { selection, box, ime, canvas, page, renderer, compositor, input, program: new Program(compositor) };
+  return { selection, textInputs, box, ime, canvas, page, renderer, compositor, input, program: new Program(compositor) };
 }
 
 class Program {

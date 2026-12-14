@@ -9,6 +9,7 @@ description = "Show remote Wayland programs in a browser, composited with WebGL"
 axum = { version = "0.8", default-features = false, features = ["http1", "ws", "tokio"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+ibus = { path = "../ibus" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "process", "sync", "time"] }
 yuv = "0.8.22"

@@ -3,7 +3,7 @@
 // Browsers only use the input method for a focused text field, so an invisible one sits at the
 // program's cursor. It loses focus while the program is not accepting text, so keys then bypass the
 // input method.
-import type { Compositor } from "./compositor.ts";
+import type { Compositor, Surface } from "./compositor.ts";
 import type { Composition, TextTarget } from "./text_input.ts";
 import type { Rect } from "./renderer.ts";
 
@@ -97,20 +97,26 @@ export class Ime {
 const clamp = (value: number, max: number) => Math.max(0, Math.min(value, max));
 
 /**
- * The input method inside the remote desktop, connected through maypipe-web's `--ime`.
+ * Text fields that do not use the Wayland protocol, reported by the server. There are two kinds:
  *
- * A desktop shows itself as a single window and does not tell us about the text fields inside, so
- * it is contacted separately.
+ * - inside a remote desktop, which shows itself as a single window; maypipe-web's `--ime` connects
+ *   to its input method.
+ * - of programs that use IBus, such as those with an older Qt; the server poses as it, see
+ *   `crates/ibus`. The cursor is then relative to the window with the keyboard focus, in pixels.
  */
 export class RemoteIme implements TextTarget {
   compositor: Compositor;
   socket!: WebSocket;
   layout: string;
-  cursor: Rect | null = null;
+  /** `null` while there is no text field, `{ cursor: null }` if its place is not known */
+  input: { cursor: Rect | null } | null = null;
+  /** The window with the keyboard focus; `undefined` for a desktop */
+  focus?: () => Surface | null;
 
-  constructor(compositor: Compositor, url: URL, layout: string) {
+  constructor(compositor: Compositor, url: URL, layout: string, focus?: () => Surface | null) {
     this.compositor = compositor;
     this.layout = layout;
+    this.focus = focus;
     this.connect(url);
   }
 
@@ -122,16 +128,27 @@ export class RemoteIme implements TextTarget {
       this.socket.send(JSON.stringify({ layout: this.layout }));
     };
     this.socket.onmessage = ({ data }) => {
-      const input: { cursor: Rect | null } | null = JSON.parse(data);
-      this.cursor = input && (input.cursor ?? [0, this.compositor.size[1], 0, 0]);
+      this.input = JSON.parse(data);
       this.compositor.schedule();
     };
     this.socket.onclose = () => {
-      this.cursor = null;
+      this.input = null;
       this.compositor.schedule();
       // never connected, so the feature is not available
       if (opened) setTimeout(() => this.connect(url), 1000);
     };
+  }
+
+  get cursor(): Rect | null {
+    if (!this.input) return null;
+    const { cursor } = this.input;
+    // if the place is not known, use the bottom-left corner
+    if (!this.focus) return cursor ?? [0, this.compositor.size[1], 0, 0];
+    const surface = this.focus();
+    const layer = this.compositor.layers().find((layer) => layer.surface === surface);
+    if (!surface || !layer) return null;
+    const [x, y, width, height] = cursor?.map((value) => value / surface.scale) ?? [0, layer.h, 0, 0];
+    return [layer.x + x, layer.y + y, width, height];
   }
 
   compose(composition: Composition) {

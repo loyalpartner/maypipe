@@ -21,6 +21,8 @@ declare global {
 const canvas = document.querySelector("canvas")!;
 const status = document.querySelector("#status")!;
 const options = new URLSearchParams(location.search);
+/** `maypipe-relay` keeps the programs, so they are still there after a disconnection. */
+const attached = options.has("attach");
 
 /**
  * Follows the Mac's keyboard layout by looking at what the Q key types. If the browser cannot tell,
@@ -46,6 +48,9 @@ const clipboard = new Clipboard(selection);
 const textInputs = new TextInputs(compositor);
 const targets: TextTarget[] = [textInputs];
 if (compositor.desktop) targets.push(new RemoteIme(compositor, webSocketURL("ime"), keyboardLayout));
+else if (attached) {
+  targets.push(new RemoteIme(compositor, webSocketURL("ime"), keyboardLayout, () => textInputs.focus));
+}
 const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
 const input = new Input(compositor, canvas, selection, textInputs, ime);
 clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
@@ -95,8 +100,6 @@ compositor.onDraw = () => {
 const EXITED = "exited";
 /** Likewise when another display shows the programs now */
 const REPLACED = "replaced";
-/** `maypipe-relay` keeps the programs, so they are still there after a disconnection. */
-const attached = options.has("attach");
 let replaced = false, exited = false;
 status.textContent = tr("Connecting…", "正在连接…");
 const socket = new WebSocket(webSocketURL("connect"));

@@ -116,3 +116,34 @@ test("when not composing, Ctrl combinations always reach the program", () => {
   key("KeyV", "v", { ctrlKey: true, keyCode: 229 });
   assert.equal(keys().length, 2);
 });
+
+test("the cursor of a program with IBus is relative to the focused window, in pixels", async () => {
+  const { RemoteIme } = await import("../static/ime.ts");
+  let socket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor() {
+      socket = this;
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+  };
+  const { compositor, textInputs, program } = start();
+  program.device("wl_keyboard");
+  const window = program.window(400, 200);
+  const ime = new RemoteIme(compositor, "ime", "us", () => textInputs.focus);
+  assert.equal(ime.cursor, null);
+  textInputs.focus.scale = 2;
+  const { x, y } = window;
+  socket.onmessage({ data: '{"cursor":[20,40,2,32]}' });
+  assert.deepEqual(ime.cursor, [x + 10, y + 20, 1, 16]);
+  socket.onmessage({ data: '{"cursor":null}' });
+  assert.deepEqual(ime.cursor, [x, y + 100, 0, 0]);
+  ime.compose({ commit: "你好", preedit: "", cursor: [0, 0] });
+  assert.deepEqual(socket.sent, [{ commit: "你好", preedit: "", cursor: [0, 0] }]);
+  socket.onmessage({ data: "null" });
+  assert.equal(ime.cursor, null);
+});

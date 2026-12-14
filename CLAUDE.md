@@ -29,7 +29,8 @@ node --test --test-name-pattern='part of the name' test/compositor.test.mjs
 ## Crates
 
 - `crates/maypipe`: the Mac program.
-- `crates/maypipe-web`: shows remote programs in a browser. The Wayland compositor is TypeScript in `static/`; the Rust server runs waypipe, keeps the pictures, and sends only changed parts (lossless or H.264). It shares no code with `crates/maypipe`.
+- `crates/maypipe-web`: shows remote programs in a browser. The Wayland compositor is TypeScript in `static/`; the Rust server runs waypipe, keeps the pictures, and sends only changed parts (lossless or H.264). `maypipe-web attach DIR` shows what `crates/maypipe-relay` keeps. It is also a library, used by a server in another repository.
+- `crates/ibus`: poses as the IBus input method to remote programs, for both of the above.
 - `crates/maypipe-relay`: keeps remote programs running while no display is connected. It sits between `waypipe server` and the connection to `waypipe client`, follows the programs' windows, and creates them again under the same object numbers on the next display. `maypipe relay` uses it over ssh: `start.sh` runs its commands (`keep.rs`), and `remote/relay.rs` is the Mac's side.
 - `crates/tunnel`: carries several unix sockets over one resumable message stream (yamux over WebSocket), used by `maypipe https://TOKEN@HOST`. The server end lives in another repository, so changes to its protocol, or to the order of sockets in `remote/websocket.rs`, must be coordinated with it.
 
@@ -47,7 +48,7 @@ Processes communicate through the session directory: sockets, plus files that di
 
 **Startup order.** The process name is read once, when the process registers with the system. `NSScreen` and the keyboard layout functions also trigger that, so nothing may use them before `start_app_kit` in `mac/dock.rs` has renamed the process.
 
-**Input methods.** Keys go to the Mac's input method first (`input/ime.rs`), which decides between sending text and sending a key. Text reaches programs through our own text-input-v3 implementation (`input/text_input.rs`), or for X11 programs through a fake IBus service in the main process (`input/ibus.rs`). Input method focus must be sent before keyboard focus, because Chrome depends on it.
+**Input methods.** Keys go to the Mac's input method first (`input/ime.rs`), which decides between sending text and sending a key. Text reaches programs through our own text-input-v3 implementation (`input/text_input.rs`), or for X11 programs through a fake IBus service in the main process (`crates/ibus`). Input method focus must be sent before keyboard focus, because Chrome depends on it.
 
 **Files.** Files are transferred over a separate connection by a shell script run on the remote side (`remote/files.rs`, `files.sh`), and only then pasted or dropped for the user (`input/files.rs`, `input/drop.rs`). Never take focus to finish a paste; leave a button in the notice instead.
 
