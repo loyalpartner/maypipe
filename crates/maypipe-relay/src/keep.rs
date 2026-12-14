@@ -17,23 +17,21 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
-    os::unix::{
-        fs::{symlink, DirBuilderExt, MetadataExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{symlink, DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, Stdio},
     rc::Rc,
     time::Duration,
 };
 
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
-    process::{kill_process_group, Pid, Signal},
+    process::{getuid, kill_process_group, test_kill_process_group, Pid, Signal},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    process::{Child, Command},
     sync::{watch, Notify},
     task::{spawn_local, LocalSet},
     time::{interval, sleep, timeout},
@@ -47,7 +45,7 @@ const IBUS: &str = "ibus-";
 /// What `attach` exits with when another display has taken over.
 const REPLACED: u8 = 10;
 const STARTING: Duration = Duration::from_secs(5);
-const STOPPING: Duration = Duration::from_secs(3);
+const STOPPING: Duration = Duration::from_secs(8);
 
 /// Runs one of the commands. `None` if it is something else.
 pub async fn command(args: &[OsString]) -> Option<io::Result<ExitCode>> {
@@ -74,7 +72,7 @@ fn run(dir: &Path, program: &[OsString]) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Stays with a program until it ends or is to be stopped.
+/// Stays with a program until it ends or is to be stopped, and exits with its status.
 async fn hold(dir: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     let [name, program @ ..] = args else { return Ok(ExitCode::FAILURE) };
     let name = name.to_string_lossy().replace('\n', " ");
@@ -84,20 +82,37 @@ async fn hold(dir: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     };
 
     // In a process group of its own, so that all of it can be stopped.
-    let mut command = tokio::process::Command::new(&program[0]);
-    let mut child = command.args(&program[1..]).process_group(0).spawn()?;
+    let mut child = Command::new(&program[0]).args(&program[1..]).process_group(0).spawn()?;
     let group = child.id().and_then(|id| Pid::from_raw(id as i32)).ok_or(io::ErrorKind::NotFound)?;
     let mut nothing = [0];
     tokio::select! {
-        status = child.wait() => { status?; }
+        status = child.wait() => {
+            let _ = timeout(STOPPING, group_ended(group)).await;
+            Ok(status?.code().map_or(ExitCode::FAILURE, |code| (code as u8).into()))
+        }
         _ = control.read(&mut nothing) => {
-            kill_process_group(group, Signal::TERM)?;
-            if timeout(STOPPING, child.wait()).await.is_err() {
-                kill_process_group(group, Signal::KILL)?;
-            }
+            stop(&mut child, group).await;
+            Ok(ExitCode::SUCCESS)
         }
     }
-    Ok(ExitCode::SUCCESS)
+}
+
+async fn stop(child: &mut Child, group: Pid) {
+    let _ = kill_process_group(group, Signal::TERM);
+    let all_ended = async {
+        let _ = child.wait().await;
+        group_ended(group).await;
+    };
+    if timeout(STOPPING, all_ended).await.is_err() {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+}
+
+/// waypipe usually ends first, while the program may still be saving something.
+async fn group_ended(group: Pid) {
+    while test_kill_process_group(group).is_ok() {
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The program can start when this returns.
@@ -186,8 +201,8 @@ fn in_background() -> io::Result<Command> {
 
 /// Nobody else may get at the programs, and the directory may be in /tmp.
 fn check_private(dir: &Path) -> io::Result<()> {
-    let (found, own) = (fs::symlink_metadata(dir)?, fs::metadata("/proc/self")?);
-    if !found.is_dir() || found.uid() != own.uid() || found.mode() & 0o077 != 0 {
+    let found = fs::symlink_metadata(dir)?;
+    if !found.is_dir() || found.uid() != getuid().as_raw() || found.mode() & 0o077 != 0 {
         return Err(io::Error::other(format!("{} is not private", dir.display())));
     }
     Ok(())
@@ -358,5 +373,30 @@ impl Keeper {
         // in one piece, for those that read it at the first change
         let address = format!("IBUS_ADDRESS=unix:path={}\nIBUS_DAEMON_PID={pid}\n", path.display());
         file.write_all(address.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_waits_for_the_whole_group() {
+        let dir = std::env::temp_dir().join(format!("maypipe-relay-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (ready, saved) = (dir.join("ready"), dir.join("saved"));
+        // The first process ends at once, and the other one takes a while to save.
+        let script = r#"(trap 'sleep 0.5; touch "$1"; exit' TERM; touch "$0"; while :; do sleep 0.05; done) &
+            while :; do sleep 0.05; done"#;
+        let mut command = Command::new("sh");
+        let mut child = command.args(["-c", script]).args([&ready, &saved]).process_group(0).spawn().unwrap();
+        while !ready.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let group = Pid::from_raw(child.id().unwrap() as i32).unwrap();
+        stop(&mut child, group).await;
+        let waited = saved.exists();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(waited);
     }
 }
