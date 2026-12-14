@@ -31,13 +31,14 @@ const FRAME: u32 = 11;
 const FILE: i32 = 1;
 
 /// Named from `Display::first_name` on
-const OFFERED: [&str; 6] = [
+const OFFERED: [&str; 7] = [
     "wl_compositor",
     "wl_shm",
     "xdg_wm_base",
     "wl_seat",
     "wl_data_device_manager",
     "zwp_text_input_manager_v3",
+    "wp_viewporter",
 ];
 
 struct Display {
@@ -225,6 +226,7 @@ fn requests_of(interface: &str) -> &'static [wayland_server::backend::protocol::
         "wl_surface" => child("wl_compositor", 0).unwrap().requests,
         "wl_shm_pool" => child("wl_shm", 0).unwrap().requests,
         "zwp_text_input_v3" => child("zwp_text_input_manager_v3", 1).unwrap().requests,
+        "wp_viewport" => child("wp_viewporter", 1).unwrap().requests,
         "wl_data_source" => child("wl_data_device_manager", 0).unwrap().requests,
         "wl_data_device" => child("wl_data_device_manager", 1).unwrap().requests,
         "wl_buffer" => child("wl_shm", 0).unwrap().requests[0].child_interface.unwrap().requests,
@@ -600,4 +602,36 @@ fn several_registries_are_restored() {
     assert_eq!(display.objects[&second].name, "wl_registry");
     // The program already knows what there is.
     assert!(events(&mut session).iter().all(|event| event.0 != second && event.0 != REGISTRY));
+}
+
+/// As xwayland-satellite does for X11 programs.
+#[test]
+fn scaled_window_keeps_its_size() {
+    let (viewporter, viewport, surface, orphan) = (12, 13, 14, 15);
+    let (mut session, mut display) = start();
+    let mut output = Output::default();
+    output.wayland(&bind(REGISTRY, 7, "wp_viewporter", 1, viewporter), &[]);
+    session.program_sent(&output.bytes).unwrap();
+    send(
+        &mut session,
+        &[
+            (viewporter, "wp_viewporter", "get_viewport", &[viewport, SURFACE]),
+            (viewport, "wp_viewport", "set_destination", &[2, 1]),
+            (COMPOSITOR, "wl_compositor", "create_surface", &[surface]),
+            (viewporter, "wp_viewporter", "get_viewport", &[orphan, surface]),
+            (surface, "wl_surface", "destroy", &[]),
+        ],
+    );
+    settle(&mut session, &mut display);
+    // The number of the surface is used by another one that is newer than the viewport.
+    send(&mut session, &[(COMPOSITOR, "wl_compositor", "create_surface", &[surface])]);
+    settle(&mut session, &mut display);
+    session.detach();
+    events(&mut session);
+    let mut display = attach(&mut session, 40);
+    assert_eq!(events(&mut session)[0], (TOPLEVEL, 0, vec![2, 1, 0]));
+    assert!(display.objects.contains_key(&viewport) && !display.objects.contains_key(&orphan));
+    send(&mut session, &[(orphan, "wp_viewport", "destroy", &[])]);
+    settle(&mut session, &mut display);
+    assert_eq!(events(&mut session), [(1, 1, vec![orphan])]);
 }

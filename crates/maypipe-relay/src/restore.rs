@@ -153,6 +153,14 @@ impl Session {
         }
         let mut request = object.created.clone();
         let message = Message::parse(&object.created, parent.interface.requests)?;
+        // It may belong to a surface that is gone, whose number may be in use by a newer object.
+        let order = object.order;
+        let older =
+            |id: &u32| self.objects.get(id).is_some_and(|other| other.on_display && other.order < order);
+        if !message.objects().all(|arg| older(&arg.value)) {
+            self.objects.get_mut(&id).unwrap().on_display = false;
+            return Ok(());
+        }
         let mut attached = Vec::new();
         match &object.kind {
             Kind::Pool(file) => {

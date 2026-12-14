@@ -357,6 +357,7 @@ impl Session {
                 }
             }
             "wl_keyboard" | "wl_pointer" | "wl_data_device" => Kind::Focus(None),
+            "wp_viewport" => Kind::Viewport(message.uint(1)),
             "zwp_text_input_v3" => Kind::TextInput(TextInput::default()),
             "wl_data_source" => Kind::Source { offers: Vec::new(), copied: false },
             _ => Kind::Other,
@@ -393,6 +394,14 @@ impl Session {
         match (&mut object.kind, name) {
             (Kind::Region(requests), "add" | "subtract") => requests.push(request),
             (Kind::Source { offers, .. }, "offer") => offers.push(request),
+            (Kind::Viewport(surface), "set_destination") => {
+                let surface = *surface;
+                // -1 turns it off
+                let size = (message.uint(0), message.uint(1));
+                if let Some(surface) = self.surface(surface) {
+                    surface.scaled_to = (size.0 as i32 > 0).then_some(size);
+                }
+            }
             (Kind::TextInput(input), "commit") => input.commits = input.commits.wrapping_add(1),
             (Kind::Focus(_), "set_selection") => {
                 let source = self.objects.get_mut(&message.uint(0));
@@ -539,6 +548,12 @@ impl Session {
         let Some(object) = self.objects.remove(&id) else { return };
         match object.kind {
             Kind::Buffer(buffer) => buffer.destroyed.set(true),
+            Kind::Viewport(surface) => {
+                if let Some(surface) = self.surface(surface) {
+                    surface.scaled_to = None;
+                }
+                return;
+            }
             Kind::Subsurface { surface, parent } => {
                 if let Some(parent) = self.surface(parent) {
                     parent.stack.retain(|&other| other != surface);

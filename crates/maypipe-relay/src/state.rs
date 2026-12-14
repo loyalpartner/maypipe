@@ -58,6 +58,8 @@ pub enum Kind {
     Popup {
         xdg_surface: u32,
     },
+    /// Scales the content of this surface
+    Viewport(u32),
     /// A keyboard, pointer or drag, with the surface it is on
     Focus(Option<u32>),
     TextInput(TextInput),
@@ -114,6 +116,8 @@ pub struct Surface {
     /// The surfaces inside and this one itself, from back to front. Empty without any inside.
     pub stack: Vec<u32>,
     pub xdg_surface: Option<u32>,
+    /// The size its content is scaled to
+    pub scaled_to: Option<(u32, u32)>,
 }
 
 /// Takes effect with the next commit.
@@ -152,6 +156,9 @@ impl Surface {
 
     /// The size of the content in logical pixels.
     pub fn size(&self) -> Option<(u32, u32)> {
+        if self.scaled_to.is_some() {
+            return self.scaled_to;
+        }
         let [_, width, height, ..] = self.buffer.as_ref()?.layout;
         let scale = self
             .settings
@@ -178,5 +185,6 @@ pub fn is_setting(interface: &str, request: &str) -> bool {
             | ("xdg_surface", "set_window_geometry")
             | ("xdg_toplevel", "set_parent" | "set_title" | "set_app_id" | "set_max_size" | "set_min_size")
             | ("zxdg_toplevel_decoration_v1", "set_mode")
+            | ("wp_viewport", "set_source" | "set_destination")
     )
 }

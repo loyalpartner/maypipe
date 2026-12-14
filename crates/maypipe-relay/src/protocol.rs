@@ -3,10 +3,15 @@
 use std::{io, sync::OnceLock};
 
 use wayland_protocols::{
-    wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    wp::{
+        cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+        viewporter::server::wp_viewporter::WpViewporter,
+    },
     xdg::{
         decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
         shell::server::xdg_wm_base::XdgWmBase,
+        xdg_output::zv1::server::zxdg_output_manager_v1::ZxdgOutputManagerV1,
     },
 };
 use wayland_server::{
@@ -66,6 +71,9 @@ pub fn global(name: &str) -> Option<&'static Interface> {
         XdgWmBase::interface(),
         ZxdgDecorationManagerV1::interface(),
         ZwpTextInputManagerV3::interface(),
+        ZxdgOutputManagerV1::interface(),
+        WpCursorShapeManagerV1::interface(),
+        WpViewporter::interface(),
     ];
     known.into_iter().find(|interface| interface.name == name)
 }
