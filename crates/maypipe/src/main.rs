@@ -101,6 +101,7 @@ waypipe 的 -d 请写成 --debug。
   XKB_DEFAULT_LAYOUT   强制指定远端键盘布局（默认跟随 Mac 当前布局）
 ";
 
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 static CHILD: AtomicI32 = AtomicI32::new(0);
 /// The user ended the program, so a lost connection is not made again.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -186,6 +187,13 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     if relay {
         relay::only_show_again(&mut args);
     }
+    if relay && args::has_remote_bin(&args) {
+        return Err(pick(
+            "relay needs its own program on the remote side, so it does not work with --remote-bin",
+            "relay 要在远端运行自己的程序，不能和 --remote-bin 一起用",
+        )
+        .into());
+    }
     if daemon && ssh.is_none() {
         return Err(pick("-d only works with ssh", "-d 只能用于 ssh 方式").into());
     }
@@ -207,7 +215,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     // Find problems first where the real start would not do: nothing printed in the background is
     // seen, piped input can only be read once, and `foot | cat` exits with the status of `cat`.
     if daemon || ssh.is_some() && (stdin_has_data() || args::runs_several(&args)) {
-        if let Some(status) = tools::prepare(&args)? {
+        if let Some(status) = tools::prepare(&args, relay)? {
             std::process::exit(status);
         }
     }
@@ -221,8 +229,10 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
     if relay {
         args::add_ssh_options(&mut args, relay::ssh_options());
     }
+    // now with the options of a shared connection
+    let ssh = args::ssh_destination(&args);
     // `start.sh` only runs if the user did not specify the remote waypipe
-    let checked_args = args::remote_check(&args).map(|_| args.clone());
+    let checked_args = (ssh.is_some() && !args::has_remote_bin(&args)).then(|| args.clone());
 
     let parent = shared.clone().unwrap_or_else(std::env::temp_dir);
     let dir = tempfile::Builder::new().prefix("maypipe-").tempdir_in(parent)?;
@@ -233,7 +243,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
             target.save_curl_config(&dir.path().join(files::CURL_CONFIG))?;
             Some(vec![target.address()])
         }
-        None => args::ssh_destination(&args),
+        None => ssh.clone(),
     };
     let connection = web.map(websocket::Connection::open).transpose()?;
 
@@ -271,7 +281,7 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
 
     CHILD.store(child.id() as i32, Ordering::Relaxed);
     let handler = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+    for sig in SIGNALS {
         unsafe { libc::signal(sig, handler) };
     }
 
@@ -343,6 +353,9 @@ fn run(mut args: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>
         if tools::send_if_missing(status, &args) {
             return Err(tools::start_over().into());
         }
+    }
+    for sig in SIGNALS {
+        unsafe { libc::signal(sig, libc::SIG_DFL) }; // ends us while waiting to connect again
     }
     if relay && !INTERRUPTED.load(Ordering::Relaxed) {
         relay::reconnect(status, CONNECTED.load(Ordering::Relaxed))?;

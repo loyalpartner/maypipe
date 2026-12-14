@@ -132,7 +132,8 @@ pub fn run(ssh: Vec<OsString>) -> Result<Infallible, Box<dyn std::error::Error>>
     app.text_inputs.ibus = connect_ibus()?;
     app.request_host_name();
     app.files.remote = remote;
-    display.handle().insert_client(stream, Arc::new(ClientState::default()))?;
+    let client = display.handle().insert_client(stream, Arc::new(ClientState::default()))?;
+    app.client = Some(client);
 
     let fd = display.backend().poll_fd().as_raw_fd();
     ui::install(display, app);

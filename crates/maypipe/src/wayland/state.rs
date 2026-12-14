@@ -88,6 +88,7 @@ impl ClientData for ClientState {
 
 pub struct App {
     pub dh: DisplayHandle,
+    pub client: Option<Client>,
     pub mtm: MainThreadMarker,
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
@@ -182,6 +183,7 @@ impl App {
         let now = Instant::now();
         Ok(Self {
             dh: dh.clone(),
+            client: None,
             mtm,
             compositor_state: CompositorState::new_v6::<Self>(dh),
             xdg_shell_state: XdgShellState::new::<Self>(dh),

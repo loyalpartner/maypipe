@@ -154,12 +154,26 @@ impl App {
     fn quit(&mut self) {
         let toplevels: Vec<_> = self.windows.iter().filter_map(|w| w.toplevel()).collect();
         if self.quitting || toplevels.is_empty() {
+            self.end_program();
             std::process::exit(0);
         }
         for t in toplevels {
             t.send_close();
         }
         self.quitting = true;
+    }
+
+    /// Tells `maypipe-relay` not to keep it. Others end when the connection closes.
+    fn end_program(&self) {
+        const QUIT: &std::ffi::CStr = c"quit by the user"; // see session.rs there
+        let handle = self.dh.backend_handle();
+        let Some(client) = &self.client else { return };
+        // It has to be about some object.
+        let mut object = None;
+        let _ = handle.with_all_objects_for(client.id(), |id| object = Some(id));
+        if let Some(object) = object {
+            handle.post_error(object, 0, QUIT.into());
+        }
     }
 
     // ---- Windows ----

@@ -20,7 +20,7 @@ fail() {
 }
 has() { command -v "$1" > /dev/null 2>&1; }
 
-x11= socket= server= program= previous=
+x11= socket= server= program= previous= compression=lz4
 for arg; do
   if [ "$server" ]; then
     [ "$arg" = -- ] && continue
@@ -28,7 +28,7 @@ for arg; do
     break
   fi
   case $arg in --xwls) x11=1 ;; server) server=1 ;; esac
-  [ "$previous" = --socket ] && socket=$arg
+  case $previous in --socket) socket=$arg ;; --compress) compression=${arg%%=*} ;; esac
   previous=$arg
 done
 if [ "$socket" ] && ! [ -S "$socket" ]; then
@@ -46,12 +46,22 @@ if [ "$relay" ]; then
   [ -w "$XDG_RUNTIME_DIR" ] || XDG_RUNTIME_DIR=/run/user/$(id -u)
   if ! [ -w "$XDG_RUNTIME_DIR" ]; then
     XDG_RUNTIME_DIR=/tmp/maypipe-$(id -u)
-    mkdir -p -m 700 "$XDG_RUNTIME_DIR" || exit
+    mkdir -m 700 "$XDG_RUNTIME_DIR" 2> /dev/null
+    # anyone could have created it
+    if [ -L "$XDG_RUNTIME_DIR" ] || ! [ -O "$XDG_RUNTIME_DIR" ]; then
+      fail "$XDG_RUNTIME_DIR belongs to someone else." "$XDG_RUNTIME_DIR 不是当前用户的目录。"
+    fi
   fi
   export XDG_RUNTIME_DIR
   kept=$XDG_RUNTIME_DIR/maypipe-relay
   running=
-  [ -S "$kept/control" ] && running=$("$keeper" list "$kept")
+  if [ -S "$kept/control" ]; then
+    # It may be from another version of maypipe.
+    own=$keeper
+    [ -x "$kept/keeper" ] && keeper=$kept/keeper
+    running=$("$keeper" list "$kept")
+    [ "$running" ] || keeper=$own
+  fi
   case $relay in
     list)
       [ "$running" ] && echo "$running"
@@ -65,6 +75,10 @@ if [ "$relay" ]; then
   [ "$program$running" ] || fail \
     "no programs are running there. Start one: maypipe relay ssh user@host PROGRAM" \
     "那边没有保留的程序。先启动一个: maypipe relay ssh user@host 程序"
+  # What is already running cannot change to another one.
+  [ "$running" ] && read -r used < "$kept/compression" && [ "$used" != "$compression" ] && fail \
+    "the programs running there were started with -c $used, so it is needed here too." \
+    "那边的程序是用 -c $used 启动的，这里也要加上它。"
 fi
 if [ "$x11" ] && ! has xwayland-satellite; then
   # one installed here may know where to find Xwayland by itself
@@ -127,17 +141,9 @@ if [ "$relay" ]; then
   unset IBUS_ADDRESS
   export IBUS_ADDRESS_FILE="$kept/address"
   [ "$address" ] && rm -f "$address"
-  compression=lz4
-  while [ "$1" != server ]; do
-    [ "$1" = --compress ] && compression=$2
-    shift
-  done
+  while [ "$1" != server ]; do shift; done
   shift
   [ "$1" = -- ] && shift
-  # What is already running cannot change to another one.
-  [ "$running" ] && read -r used < "$kept/compression" && [ "$used" != "$compression" ] && fail \
-    "the programs running there were started with -c $used, so it is needed here too." \
-    "那边的程序是用 -c $used 启动的，这里也要加上它。"
   if [ "$program" ]; then
     "$keeper" run "$kept" "$*" "$waypipe" ${x11:+--xwls} --no-gpu --compress "$compression" \
       --socket "$kept/programs" server -- "$@" || stop 1

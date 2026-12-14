@@ -48,15 +48,15 @@ pub fn variables() -> String {
 
 /// Finds out whether the program can be started, without starting anything, and sends what is missing.
 /// Returns the status to exit with if it cannot; the reason has been printed.
-pub fn prepare(args: &[OsString]) -> Result<Option<i32>, String> {
-    let Some(check) = args::remote_check(args) else { return Ok(None) };
+pub fn prepare(args: &[OsString], relay: bool) -> Result<Option<i32>, String> {
+    let Some(check) = args::remote_check(args, relay) else { return Ok(None) };
     let status = Command::new(args::ssh_program(args))
         .args(check)
         .stdin(Stdio::null())
         .status()
         .map_err(|err| err.to_string())?;
     if !status.success() && send_if_missing(status, args) {
-        return prepare(args); // it may not have worked
+        return prepare(args, relay); // it may not have worked
     }
     Ok((!status.success()).then(|| status.code().unwrap_or(1)))
 }

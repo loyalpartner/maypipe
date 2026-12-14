@@ -51,7 +51,7 @@ pub fn set_remote_environment(
     relay: bool,
 ) -> Vec<OsString> {
     let Some((start, _)) = locate_host(&args) else { return args };
-    if has_remote_bin(&args[..start]) {
+    if has_remote_bin(&args) {
         return args;
     }
     let mut variables = String::new();
@@ -75,14 +75,15 @@ pub fn set_remote_environment(
 
 /// The ssh arguments that check whether the program can be started, and explain what is missing if
 /// not. `None` if the user specified the remote waypipe. The arguments must already be in order.
-pub fn remote_check(args: &[OsString]) -> Option<Vec<OsString>> {
+pub fn remote_check(args: &[OsString], relay: bool) -> Option<Vec<OsString>> {
     let (start, host) = locate_host(args)?;
-    if has_remote_bin(&args[..start]) {
+    if has_remote_bin(args) {
         return None;
     }
     let mut check = args[start..=host].to_vec();
-    check.push(start_script("check=1").into());
+    check.push(start_script(if relay { "check=1 relay=show" } else { "check=1" }).into());
     check.extend(runs_x11(args).then(|| "--xwls".into()));
+    check.extend(compression(&args[..start]).into_iter().flat_map(|name| ["--compress".into(), name.into()]));
     check.push("server".into());
     check.extend(program_name(&args[host + 1..]).map(Into::into));
     Some(check)
@@ -96,9 +97,25 @@ fn program_name(command: &[OsString]) -> Option<&str> {
     first.chars().all(plain).then_some(first)
 }
 
+/// The value of waypipe's `-c`.
+fn compression(options: &[OsString]) -> Option<&str> {
+    let mut options = options.iter().filter_map(|arg| arg.to_str());
+    while let Some(option) = options.next() {
+        if option == "-c" || option == "--compress" {
+            return options.next();
+        }
+        let value = option.strip_prefix("--compress=").or_else(|| option.strip_prefix("-c"));
+        if value.is_some() {
+            return value;
+        }
+    }
+    None
+}
+
 /// Whether the user specified the remote waypipe, which is then left alone.
-fn has_remote_bin(options: &[OsString]) -> bool {
-    options.iter().any(|arg| arg.to_string_lossy().starts_with("--remote-bin"))
+pub fn has_remote_bin(args: &[OsString]) -> bool {
+    let given = |arg: &OsString| arg.to_string_lossy().starts_with("--remote-bin");
+    locate_host(args).is_some_and(|(start, _)| args[..start].iter().any(given))
 }
 
 pub fn start_script(variables: &str) -> String {
@@ -297,10 +314,20 @@ mod tests {
     fn the_check_names_the_program() {
         let check = |line: &str| {
             let args: Vec<_> = line.split(' ').map(OsString::from).collect();
-            remote_check(&args).map(|args| [&args[..3], &args[4..]].concat().join(" ".as_ref()))
+            remote_check(&args, false).map(|args| [&args[..3], &args[4..]].concat().join(" ".as_ref()))
         };
         assert_eq!(check("--xwls ssh -p 22 u@h -- xterm -x").unwrap(), "-p 22 u@h --xwls server xterm");
         assert_eq!(check("--remote-bin x ssh -p 22 u@h foot"), None);
+    }
+
+    #[test]
+    fn the_check_knows_the_compression() {
+        for options in ["-c zstd", "-czstd", "--compress zstd", "--compress=zstd"] {
+            let args: Vec<_> = format!("{options} ssh u@h").split(' ').map(OsString::from).collect();
+            let check = remote_check(&args, true).unwrap();
+            assert!(check[1].to_string_lossy().contains("relay=show"));
+            assert_eq!(check[2..], ["--compress", "zstd", "server"]);
+        }
     }
 
     #[test]
