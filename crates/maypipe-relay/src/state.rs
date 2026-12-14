@@ -68,8 +68,8 @@ pub enum Kind {
     /// Something to copy or drag, with the requests that name its formats
     Source {
         offers: Vec<Vec<u8>>,
-        /// It is, or was, on the clipboard
-        copied: bool,
+        /// It is, or was, on the clipboard or being dragged
+        used: bool,
     },
 }
 
@@ -174,6 +174,10 @@ impl Surface {
         Some((width / scale, height / scale))
     }
 }
+
+/// `xdg_toplevel.state`
+pub const MAXIMIZED: u32 = 1;
+pub const FULLSCREEN: u32 = 2;
 
 /// `wl_surface.set_buffer_scale`
 const SET_BUFFER_SCALE: u32 = 8;

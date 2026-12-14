@@ -11,10 +11,14 @@ use std::{
 use wayland_server::backend::protocol::Interface;
 
 use crate::{
-    protocol::{self, build, file_count, opcode, set_word, split, text, Arg, Message, DISPLAY_IDS},
-    state::{is_setting, Buffer, File, Kind, Object, Parent, Surface, TextInput, XdgSurface},
+    alone::CURRENT,
+    protocol::{self, build, file_count, set_word, split, text, Arg, Message, DISPLAY_IDS},
+    state::{Buffer, File, Kind, Object, Parent, Surface, XdgSurface},
     wire::{self, invalid, word, words, Greeting, Input, Output},
 };
+
+/// The error with which maypipe ends a program that does not close by itself
+const QUIT: &str = "quit by the user";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
@@ -55,7 +59,7 @@ pub struct Global {
 pub struct Session {
     pub(crate) greeting: Greeting,
     from_program: Input,
-    from_display: Input,
+    pub(crate) from_display: Input,
     pub to_program: Output,
     pub to_display: Output,
     pub(crate) phase: Phase,
@@ -63,19 +67,23 @@ pub struct Session {
     moves: bool,
     pub(crate) objects: BTreeMap<u32, Object>,
     pub(crate) last_order: u64,
+    /// Numbers that were only used up. The program may use them already while the display still answers.
+    pub(crate) placeholders: BTreeSet<u32>,
+    /// Objects that the display has to describe, and the program waits for that
+    pub(crate) undescribed: BTreeSet<u32>,
     /// Destroyed, but the display has not confirmed yet that their numbers are free
-    unconfirmed: BTreeSet<u32>,
+    pub(crate) unconfirmed: BTreeSet<u32>,
     pub(crate) files: HashMap<i32, Rc<File>>,
     /// Files from the program that no Wayland message has claimed yet
-    program_queue: VecDeque<i32>,
-    display_queue: VecDeque<i32>,
+    pub(crate) program_queue: VecDeque<i32>,
+    pub(crate) display_queue: VecDeque<i32>,
     /// Pipes of the program that it has not seen the end of
-    pipes: BTreeSet<i32>,
+    pub(crate) pipes: BTreeSet<i32>,
     /// The display's files and objects under the numbers the program knows them by. Each display
     /// starts counting again.
-    display_files: HashMap<i32, i32>,
+    pub(crate) display_files: HashMap<i32, i32>,
     last_display_file: i32,
-    display_objects: HashMap<u32, u32>,
+    pub(crate) display_objects: HashMap<u32, u32>,
     pub(crate) globals: Vec<Global>,
     pub(crate) next_temporary: u32,
     /// The current phase ends when this number is free again
@@ -84,8 +92,10 @@ pub struct Session {
     pub(crate) pools: HashMap<i32, u32>,
     /// Requests that clean up after restoring
     pub(crate) cleanup: Vec<Vec<u8>>,
-    last_serial: u32,
-    screen: Rc<Cell<Screen>>,
+    pub(crate) last_serial: u32,
+    pub(crate) screen: Rc<Cell<Screen>>,
+    /// The user has ended the program on the display
+    pub quit: bool,
 }
 
 impl Session {
@@ -115,6 +125,8 @@ impl Session {
             moves: false,
             objects: BTreeMap::from([(1, display)]),
             last_order: 0,
+            placeholders: BTreeSet::new(),
+            undescribed: BTreeSet::new(),
             unconfirmed: BTreeSet::new(),
             files: HashMap::new(),
             program_queue: VecDeque::new(),
@@ -130,6 +142,7 @@ impl Session {
             cleanup: Vec::new(),
             last_serial: 0,
             screen,
+            quit: false,
         }
     }
 
@@ -138,7 +151,7 @@ impl Session {
         matches!(self.phase, Phase::Detached | Phase::Live)
     }
 
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         self.phase == Phase::Live
     }
 
@@ -282,6 +295,11 @@ impl Session {
                 }
             }
             self.forward_request(&message, &files);
+            if let ("get_registry" | "bind" | "get_xdg_output", Some(new)) =
+                (message.desc.name, message.new_object())
+            {
+                self.undescribed.insert(new.value);
+            }
         } else if !forward {
             self.drop_pipes(&files);
         }
@@ -327,6 +345,7 @@ impl Session {
     fn use_up_numbers(&mut self, id: u32, on_display: bool) {
         while self.next_temporary < id || (self.next_temporary == id && !on_display) {
             let unused = self.temporary();
+            self.placeholders.insert(unused);
             self.ask(1, "sync", &[unused]);
         }
         self.next_temporary = self.next_temporary.max(id + 1);
@@ -345,218 +364,6 @@ impl Session {
         usable(global).or_else(|| same.find_map(usable))
     }
 
-    fn new_kind(
-        &mut self,
-        child: &'static Interface,
-        parent: u32,
-        message: &Message,
-        files: &[i32],
-    ) -> io::Result<Kind> {
-        Ok(match child.name {
-            "wl_registry" => Kind::Registry,
-            "wl_callback" if message.desc.name == "frame" => Kind::Callback { surface: Some(parent) },
-            "wl_callback" => Kind::Callback { surface: None },
-            "wl_shm_pool" => {
-                let file = files.first().and_then(|id| self.files.get(id));
-                Kind::Pool(file.ok_or_else(|| invalid("shared memory without a file"))?.clone())
-            }
-            "wl_buffer" => {
-                let Kind::Pool(file) = &self.objects[&parent].kind else {
-                    return Err(invalid("a picture outside of shared memory"));
-                };
-                Kind::Buffer(Rc::new(Buffer {
-                    id: message.uint(0),
-                    file: file.clone(),
-                    layout: [1, 2, 3, 4, 5].map(|index| message.uint(index)),
-                    busy: Cell::new(false),
-                    destroyed: Cell::new(false),
-                }))
-            }
-            "wl_region" => Kind::Region(Vec::new()),
-            "wl_surface" => Kind::Surface(Box::default()),
-            "wl_subsurface" => {
-                let (surface, parent) = (message.uint(1), message.uint(2));
-                if let Some(parent_surface) = self.surface(parent) {
-                    if parent_surface.stack.is_empty() {
-                        parent_surface.stack.push(parent);
-                    }
-                    parent_surface.stack.push(surface);
-                }
-                Kind::Subsurface { surface, parent }
-            }
-            "xdg_surface" => {
-                let surface = message.uint(1);
-                if let Some(surface) = self.surface(surface) {
-                    surface.xdg_surface = Some(message.uint(0));
-                }
-                Kind::XdgSurface(XdgSurface { surface, ..XdgSurface::default() })
-            }
-            "xdg_toplevel" | "xdg_popup" => {
-                if let Some(xdg_surface) = self.xdg_surface(parent) {
-                    xdg_surface.role = Some(message.uint(0));
-                }
-                if child.name == "xdg_popup" {
-                    Kind::Popup { xdg_surface: parent }
-                } else {
-                    Kind::Toplevel { xdg_surface: parent, size: (0, 0), states: Vec::new() }
-                }
-            }
-            "wl_keyboard" | "wl_pointer" | "wl_data_device" => Kind::Focus(None),
-            "wp_viewport" => Kind::Viewport(message.uint(1)),
-            "zwp_text_input_v3" => Kind::TextInput(TextInput::default()),
-            "wl_data_source" => Kind::Source { offers: Vec::new(), copied: false },
-            _ => Kind::Other,
-        })
-    }
-
-    /// Remembers what a request changes. Returns false if the display must not see it.
-    fn follow(&mut self, id: u32, interface: &str, message: &Message) -> bool {
-        let name = message.desc.name;
-        let request = message.raw.to_vec();
-        let kind = opcode(message.raw).unwrap_or_default();
-        let region = match (interface, name) {
-            ("wl_surface", "set_opaque_region" | "set_input_region") => {
-                self.objects.get(&message.uint(0)).and_then(|object| match &object.kind {
-                    Kind::Region(requests) => Some(Rc::new(requests.clone())),
-                    _ => None,
-                })
-            }
-            _ => None,
-        };
-        let buffer = match (interface, name) {
-            ("wl_surface", "attach") => {
-                self.objects.get(&message.uint(0)).and_then(|object| match &object.kind {
-                    Kind::Buffer(buffer) => Some(buffer.clone()),
-                    _ => None,
-                })
-            }
-            _ => None,
-        };
-        let Some(object) = self.objects.get_mut(&id) else { return true };
-        if is_setting(interface, name) {
-            object.settings.insert(kind, request.clone());
-        }
-        match (&mut object.kind, name) {
-            (Kind::Region(requests), "add" | "subtract") => requests.push(request),
-            (Kind::Source { offers, .. }, "offer") => offers.push(request),
-            (Kind::Viewport(surface), "set_destination") => {
-                let surface = *surface;
-                // -1 turns it off
-                let size = (message.uint(0), message.uint(1));
-                if let Some(surface) = self.surface(surface) {
-                    surface.scaled_to = (size.0 as i32 > 0).then_some(size);
-                }
-            }
-            (Kind::TextInput(input), "commit") => input.commits = input.commits.wrapping_add(1),
-            (Kind::Focus(_), "set_selection") => {
-                let source = self.objects.get_mut(&message.uint(0));
-                if let Some(Object { kind: Kind::Source { copied, .. }, .. }) = source {
-                    *copied = true;
-                }
-            }
-            (Kind::Surface(surface), _) => {
-                let pending = &mut surface.pending;
-                match name {
-                    "attach" => pending.buffer = Some(buffer),
-                    "damage" | "damage_buffer" => pending.damage.push(request),
-                    "frame" => pending.frames.push(message.uint(0)),
-                    "set_opaque_region" | "set_input_region" => _ = pending.regions.insert(name, region),
-                    "set_buffer_transform" | "set_buffer_scale" => {
-                        pending.settings.insert(kind, request);
-                    }
-                    "commit" => {
-                        if let Some(Some(buffer)) = &pending.buffer {
-                            buffer.busy.set(true);
-                        }
-                        let unmapped = matches!(pending.buffer, Some(None)) && surface.buffer.is_some();
-                        surface.commit();
-                        surface.committed = !unmapped;
-                    }
-                    _ => {}
-                }
-            }
-            (Kind::Subsurface { surface, parent }, "place_above" | "place_below") => {
-                let (surface, parent, sibling) = (*surface, *parent, message.uint(0));
-                if let Some(parent) = self.surface(parent) {
-                    parent.stack.retain(|&other| other != surface);
-                    if let Some(at) = parent.stack.iter().position(|&other| other == sibling) {
-                        parent.stack.insert(at + usize::from(name == "place_above"), surface);
-                    }
-                }
-            }
-            (Kind::Subsurface { .. }, "set_sync" | "set_desync") => {
-                object.settings.retain(|_, request| {
-                    Message::parse(request, object.interface.requests)
-                        .is_ok_and(|message| message.desc.name == "set_position")
-                });
-                object.settings.insert(kind, request);
-            }
-            (Kind::XdgSurface(xdg_surface), "set_window_geometry") => {
-                xdg_surface.geometry = Some((message.uint(2), message.uint(3)));
-            }
-            (Kind::XdgSurface(xdg_surface), "ack_configure") => {
-                // From an earlier display, or we have already acknowledged it.
-                let serial = message.uint(0);
-                let Some(at) = xdg_surface.serials.iter().position(|&known| known == serial) else {
-                    return false;
-                };
-                xdg_surface.serials.drain(..=at);
-            }
-            _ => {}
-        }
-        true
-    }
-
-    /// Does what the display would do after a request that it does not see.
-    fn answer(&mut self, id: u32, interface: &str, message: &Message) {
-        match (interface, message.desc.name) {
-            ("wl_display", "sync") => self.finish_callback(message.uint(0)),
-            ("wl_display", "get_registry") => self.announce(message.uint(0)),
-            ("wl_registry", "bind") => self.describe(message.uint(3)),
-            ("zxdg_output_manager_v1", "get_xdg_output") => {
-                self.describe_logical(message.uint(0), message.uint(1));
-            }
-            ("wl_surface", "commit") => {
-                if let Some(buffer) = self.surface(id).and_then(|surface| surface.buffer.clone()) {
-                    self.release(&buffer);
-                }
-                self.configure_new_window(id);
-            }
-            ("xdg_surface", "get_popup") => {
-                self.hide_popup(message.uint(0));
-            }
-            ("zxdg_decoration_manager_v1", "get_toplevel_decoration") => {
-                let mode = if self.live() { CLIENT_SIDE } else { SERVER_SIDE };
-                self.send(message.uint(0), "configure", &[mode]);
-            }
-            ("zxdg_toplevel_decoration_v1", "set_mode") => {
-                // A display that does not know about this does not draw title bars.
-                let mode = if self.live() { CLIENT_SIDE } else { message.uint(0) };
-                self.send(id, "configure", &[mode]);
-            }
-            ("wl_data_device", "start_drag" | "set_selection") if message.uint(0) != 0 => {
-                self.send(message.uint(0), "cancelled", &[]);
-            }
-            _ => {}
-        }
-    }
-
-    /// A window without content waits to be told its size.
-    fn configure_new_window(&mut self, surface: u32) {
-        let Some(surface) = self.surface(surface).filter(|surface| surface.committed) else { return };
-        let Some(id) = surface.xdg_surface else { return };
-        let Some(xdg_surface) = self.xdg_surface(id).filter(|xdg_surface| !xdg_surface.configured) else {
-            return;
-        };
-        xdg_surface.configured = true;
-        let Some(role) = xdg_surface.role else { return };
-        let Some(Object { kind: Kind::Toplevel { size, .. }, .. }) = self.objects.get(&role) else { return };
-        let (width, height) = *size;
-        self.send(role, "configure", &[width, height, 0]);
-        self.last_serial += 1;
-        self.send(id, "configure", &[self.last_serial]);
-    }
-
     /// Sends an event of our own.
     pub(crate) fn send(&mut self, id: u32, event: &str, args: &[u32]) {
         if let Some(object) = self.objects.get(&id) {
@@ -565,80 +372,18 @@ impl Session {
         }
     }
 
-    /// Offers what we know of to a registry of the program.
-    fn announce(&mut self, registry: u32) {
-        if self.globals.is_empty() {
-            let offered = protocol::OFFERED_ALONE.iter().zip(1..);
-            self.globals.extend(offered.map(|(&(interface, version), name)| Global {
-                interface: protocol::global(interface).unwrap(),
-                version,
-                name,
-                display_name: None,
-                display_version: 0,
-            }));
-        }
-        for global in self.globals.iter() {
-            self.to_program.wayland(&global_event(registry, global), &[]);
-        }
-    }
-
-    /// What a display says about itself when a program binds one of its globals.
-    fn describe(&mut self, id: u32) {
-        let Some(object) = self.objects.get(&id) else { return };
-        let version = object.version;
-        match object.interface.name {
-            "wl_shm" => [ARGB8888, XRGB8888].iter().for_each(|&format| self.send(id, "format", &[format])),
-            "wl_seat" => {
-                self.send(id, "capabilities", &[POINTER | KEYBOARD]);
-                if version >= 2 {
-                    self.send(id, "name", &text("seat0"));
-                }
-            }
-            "wl_output" => {
-                let Screen { size: (width, height), scale } = self.screen.get();
-                let name = [text("maypipe"), text("relay")].concat();
-                self.send(id, "geometry", &[&[0; 5][..], &name, &[0]].concat());
-                self.send(id, "mode", &[CURRENT | PREFERRED, width, height, 60_000]);
-                if version >= 4 {
-                    self.send(id, "name", &text("relay"));
-                }
-                if version >= 2 {
-                    self.send(id, "scale", &[scale]);
-                    self.send(id, "done", &[]);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The screen in the units that windows are measured in.
-    fn describe_logical(&mut self, id: u32, output: u32) {
-        let version = self.objects.get(&id).map_or(0, |object| object.version);
-        let Screen { size: (width, height), scale } = self.screen.get();
-        self.send(id, "logical_position", &[0, 0]);
-        self.send(id, "logical_size", &[width / scale, height / scale]);
-        if version >= 2 {
-            self.send(id, "name", &text("relay"));
-        }
-        if version >= 3 {
-            self.send(output, "done", &[]);
-        } else {
-            self.send(id, "done", &[]);
-        }
-    }
-
-    fn release(&mut self, buffer: &Buffer) {
+    pub(crate) fn release(&mut self, buffer: &Buffer) {
         if buffer.busy.take() && !buffer.destroyed.get() {
             self.send(buffer.id, "release", &[]);
         }
     }
 
     /// The number of a destroyed object can be used again.
-    fn confirm(&mut self, id: u32) {
+    pub(crate) fn confirm(&mut self, id: u32) {
         self.send(1, "delete_id", &[id]);
     }
 
-    fn finish_callback(&mut self, id: u32) {
+    pub(crate) fn finish_callback(&mut self, id: u32) {
         self.send(id, "done", &[0]);
         self.objects.remove(&id);
         self.confirm(id);
@@ -651,58 +396,6 @@ impl Session {
                 self.to_program.message(wire::PIPE_END, &[&id.to_le_bytes()]);
             }
         }
-    }
-
-    fn destroy(&mut self, id: u32) {
-        let Some(object) = self.objects.remove(&id) else { return };
-        match object.kind {
-            Kind::Buffer(buffer) => buffer.destroyed.set(true),
-            Kind::Viewport(surface) => {
-                if let Some(surface) = self.surface(surface) {
-                    surface.scaled_to = None;
-                }
-                return;
-            }
-            Kind::Subsurface { surface, parent } => {
-                if let Some(parent) = self.surface(parent) {
-                    parent.stack.retain(|&other| other != surface);
-                }
-                if let Some(surface) = self.surface(surface) {
-                    surface.buffer = None;
-                }
-                return;
-            }
-            Kind::XdgSurface(xdg_surface) => {
-                if let Some(surface) = self.surface(xdg_surface.surface) {
-                    surface.xdg_surface = None;
-                }
-                return;
-            }
-            Kind::Toplevel { xdg_surface, .. } | Kind::Popup { xdg_surface } => {
-                let Some(xdg_surface) = self.xdg_surface(xdg_surface) else { return };
-                (xdg_surface.role, xdg_surface.configured) = (None, false);
-                let surface = xdg_surface.surface;
-                if let Some(surface) = self.surface(surface) {
-                    (surface.buffer, surface.committed) = (None, false);
-                }
-                return;
-            }
-            Kind::Pool(_) | Kind::Surface(_) => {}
-            _ => {
-                if id >= DISPLAY_IDS {
-                    self.display_objects.retain(|_, &mut program| program != id);
-                }
-                return;
-            }
-        }
-        // Files that neither pools nor pictures need any more. waypipe drops them as well.
-        let mut used: BTreeSet<i32> = self.program_queue.iter().copied().collect();
-        used.extend(self.objects.values().filter_map(|object| match &object.kind {
-            Kind::Pool(file) => Some(file.id),
-            Kind::Buffer(buffer) => Some(buffer.file.id),
-            _ => None,
-        }));
-        self.files.retain(|id, file| used.contains(id) || Rc::strong_count(file) > 1);
     }
 
     pub(crate) fn surface(&mut self, id: u32) -> Option<&mut Surface> {
@@ -771,6 +464,7 @@ impl Session {
         if display_id == 1 {
             let message = Message::parse(raw, protocol::display().events)?;
             if message.desc.name == "error" {
+                self.quit = message.text(2) == QUIT;
                 return Err(io::Error::other(format!(
                     "error {} for object {}: {}",
                     message.uint(1),
@@ -779,11 +473,17 @@ impl Session {
                 )));
             }
             let id = message.uint(0);
+            if self.placeholders.remove(&id) {
+                return Ok(());
+            }
             if self.unconfirmed.remove(&id) {
                 self.confirm(id);
             } else if id == self.barrier {
                 self.advance()?;
             }
+            return Ok(());
+        }
+        if self.placeholders.contains(&display_id) {
             return Ok(());
         }
         let id = if display_id < DISPLAY_IDS {
@@ -800,6 +500,7 @@ impl Session {
             return Ok(());
         }
         let message = Message::parse(raw, interface.events)?;
+        self.undescribed.remove(&id);
         if registry {
             self.offer(id, &message);
             return Ok(());
@@ -968,131 +669,10 @@ impl Session {
         let (surface, geometry) = (xdg_surface.surface, xdg_surface.geometry);
         geometry.or_else(|| self.surface(surface)?.size())
     }
-
-    // ---- without a display ----
-
-    /// The display is gone. Leaves the program as if nobody were looking at it.
-    pub fn detach(&mut self) {
-        self.phase = Phase::Detached;
-        self.from_display = Input::default();
-        self.to_display.clear();
-        self.display_queue.clear();
-        self.display_files.clear();
-        self.display_objects.clear();
-        self.cleanup.clear();
-        self.globals.iter_mut().for_each(|global| global.display_name = None);
-
-        let ids: Vec<u32> = self.objects.keys().copied().collect();
-        let mut popups = Vec::new();
-        for id in ids {
-            let Some(object) = self.objects.get_mut(&id) else { continue };
-            if id >= DISPLAY_IDS {
-                (object.on_display, object.gone) = (false, true);
-                continue;
-            }
-            let (order, version, interface) = (object.order, object.version, object.interface.name);
-            match &mut object.kind {
-                Kind::Focus(focus) => {
-                    let focus = focus.take();
-                    self.leave(id, interface, version, focus);
-                }
-                Kind::TextInput(input) => {
-                    let focus = input.focus.take();
-                    if let Some(surface) = focus.filter(|surface| self.objects.contains_key(surface)) {
-                        self.send(id, "leave", &[surface]);
-                    }
-                }
-                // What was copied is already on the other machine, and may be outdated by the time
-                // the next display is there.
-                Kind::Source { copied: true, .. } if !object.gone => {
-                    (object.on_display, object.gone) = (false, true);
-                    self.send(id, "cancelled", &[]);
-                }
-                Kind::Surface(surface) => {
-                    let outputs = std::mem::take(&mut surface.outputs);
-                    for output in outputs {
-                        self.send(id, "leave", &[output]);
-                    }
-                    self.configure_new_window(id);
-                }
-                Kind::Buffer(buffer) => {
-                    let buffer = buffer.clone();
-                    self.release(&buffer);
-                }
-                Kind::XdgSurface(xdg_surface) => {
-                    xdg_surface.serials.clear();
-                    xdg_surface.restoring = false;
-                }
-                Kind::Callback { surface: None } => self.finish_callback(id),
-                Kind::Popup { .. } if !object.gone => popups.push((order, id)),
-                Kind::Other if interface == "wl_touch" => self.send(id, "cancel", &[]),
-                _ => {}
-            }
-        }
-        // Menus have to be closed from the innermost one.
-        popups.sort_unstable();
-        for (_, id) in popups.into_iter().rev() {
-            self.hide_popup(id);
-        }
-        for id in std::mem::take(&mut self.unconfirmed) {
-            self.confirm(id);
-        }
-        for id in std::mem::take(&mut self.pipes) {
-            self.to_program.message(wire::PIPE_END, &[&id.to_le_bytes()]);
-        }
-        if self.globals.is_empty() {
-            // It left before saying what it offers, and the program still waits for that.
-            let registries: Vec<u32> = self.registries().collect();
-            registries.into_iter().for_each(|registry| self.announce(registry));
-        }
-    }
-
-    fn leave(&mut self, id: u32, interface: &str, version: u32, focus: Option<u32>) {
-        let focus = focus.filter(|surface| self.objects.contains_key(surface));
-        if interface == "wl_data_device" {
-            if focus.is_some() {
-                self.send(id, "leave", &[]);
-            }
-            self.send(id, "selection", &[0]);
-        } else if let Some(surface) = focus {
-            self.last_serial += 1;
-            self.send(id, "leave", &[self.last_serial, surface]);
-            if interface == "wl_pointer" && version >= 5 {
-                self.send(id, "frame", &[]);
-            }
-        }
-    }
-
-    /// Closes a menu. It stays closed on the next display.
-    fn hide_popup(&mut self, id: u32) {
-        let Some(object) = self.objects.get_mut(&id) else { return };
-        (object.on_display, object.gone) = (false, true);
-        let Kind::Popup { xdg_surface } = object.kind else { return };
-        self.send(id, "popup_done", &[]);
-        let Some(object) = self.objects.get_mut(&xdg_surface) else { return };
-        (object.on_display, object.gone) = (false, true);
-        let Kind::XdgSurface(XdgSurface { surface, .. }) = object.kind else { return };
-        if let Some(surface) = self.surface(surface) {
-            surface.buffer = None;
-        }
-    }
 }
 
-/// `wl_shm.format`
-const ARGB8888: u32 = 0;
-const XRGB8888: u32 = 1;
-/// `wl_seat.capability`
-const POINTER: u32 = 1;
-const KEYBOARD: u32 = 2;
-/// `wl_output.mode`
-const CURRENT: u32 = 1;
-const PREFERRED: u32 = 2;
-/// `zxdg_toplevel_decoration_v1.mode`
-pub(crate) const CLIENT_SIDE: u32 = 1;
-const SERVER_SIDE: u32 = 2;
-
 /// `wl_registry.global`
-fn global_event(registry: u32, global: &Global) -> Vec<u8> {
+pub(crate) fn global_event(registry: u32, global: &Global) -> Vec<u8> {
     let args = [&[global.name][..], &text(global.interface.name), &[global.version]].concat();
     build(registry, protocol::registry().events, "global", &args)
 }

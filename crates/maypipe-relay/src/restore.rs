@@ -10,15 +10,12 @@ use std::{collections::HashMap, io, rc::Rc};
 use wayland_server::backend::protocol::MessageDesc;
 
 use crate::{
+    alone::CLIENT_SIDE,
     protocol::{self, bind, build, set_word, Message, DISPLAY_IDS},
-    session::{Global, Phase, Session, CLIENT_SIDE},
-    state::{Buffer, File, Kind, Region},
+    session::{Global, Phase, Session},
+    state::{Buffer, File, Kind, Region, FULLSCREEN, MAXIMIZED},
     wire::{self, invalid, words},
 };
-
-/// `xdg_toplevel.state`
-const MAXIMIZED: u32 = 1;
-const FULLSCREEN: u32 = 2;
 
 impl Session {
     /// Uses up the numbers and asks what the display offers.
@@ -341,8 +338,12 @@ impl Session {
         if let Some(xdg_surface) = surface.xdg_surface {
             let Some(object) = self.xdg_surface(xdg_surface) else { return Ok(()) };
             object.serials.clear();
-            object.restoring = committed && visible && object.role.is_some();
-            if object.restoring {
+            // A menu that we have closed is not told its size.
+            let role = object.role;
+            let there = role.is_some_and(|role| self.objects.get(&role).is_some_and(|role| role.on_display));
+            let restoring = committed && visible && there;
+            self.xdg_surface(xdg_surface).unwrap().restoring = restoring;
+            if restoring {
                 self.ask(id, "commit", &[]);
                 return Ok(());
             }

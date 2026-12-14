@@ -30,6 +30,8 @@ pub const MOVE_VERSION: u32 = 0x1f;
 
 /// Wayland messages are sent in batches of about this size.
 const BATCH: usize = 4096;
+/// How much of a file one message carries; the same as in waypipe
+const PIECE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Compression {
@@ -158,7 +160,7 @@ impl Output {
         self.bytes[start..start + 4].copy_from_slice(&header.to_le_bytes());
     }
 
-    /// Sends a range of a file.
+    /// Sends a range of a file, in pieces because the length of a message is limited.
     pub fn fill(
         &mut self,
         id: i32,
@@ -167,8 +169,11 @@ impl Output {
         end: usize,
         compression: Compression,
     ) -> io::Result<()> {
-        let compressed = compression.compress(&content[start..end])?;
-        self.message(FILL, &[&words(&[id as u32, start as u32, end as u32]), &compressed]);
+        for start in (start..end).step_by(PIECE) {
+            let end = end.min(start + PIECE);
+            let compressed = compression.compress(&content[start..end])?;
+            self.message(FILL, &[&words(&[id as u32, start as u32, end as u32]), &compressed]);
+        }
         Ok(())
     }
 }

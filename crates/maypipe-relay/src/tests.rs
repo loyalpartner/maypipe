@@ -160,6 +160,9 @@ impl Display {
             }
             ("wl_registry", "bind") => {
                 assert_eq!(OFFERED[(first - self.first_name) as usize], message.text(1));
+                if message.text(1) == "wl_shm" {
+                    self.send(output, message.uint(3), "format", &[0]);
+                }
             }
             ("wl_shm", "create_pool") => _ = self.pools.insert(first, self.queue.remove(0)),
             ("wl_shm_pool", "create_buffer") => _ = self.buffers.insert(first, self.pools[&id]),
@@ -349,7 +352,7 @@ fn window_returns_with_the_same_numbers() {
     assert_eq!(display.acknowledged, [4001]);
     // It keeps its size, though the display left that to the program.
     let configured = events(&mut session);
-    assert_eq!(configured, [(TOPLEVEL, 0, vec![WIDTH, HEIGHT, 0]), (XDG_SURFACE, 0, vec![4001])]);
+    assert_eq!(configured[1..], [(TOPLEVEL, 0, vec![WIDTH, HEIGHT, 0]), (XDG_SURFACE, 0, vec![4001])]);
     // The display must not see a serial twice.
     send(&mut session, &[(XDG_SURFACE, "xdg_surface", "ack_configure", &[4001])]);
     settle(&mut session, &mut display);
@@ -644,7 +647,7 @@ fn scaled_window_keeps_its_size() {
     session.detach();
     events(&mut session);
     let mut display = attach(&mut session, 40);
-    assert_eq!(events(&mut session)[0], (TOPLEVEL, 0, vec![2, 1, 0]));
+    assert!(events(&mut session).contains(&(TOPLEVEL, 0, vec![2, 1, 0])));
     assert!(display.objects.contains_key(&viewport) && !display.objects.contains_key(&orphan));
     send(&mut session, &[(orphan, "wp_viewport", "destroy", &[])]);
     settle(&mut session, &mut display);
@@ -777,4 +780,146 @@ fn only_resizable_windows_stay_maximized() {
         session.detach();
         assert_eq!(attach(&mut session, 40).maximized, maximized);
     }
+}
+
+#[test]
+fn placeholders_are_not_mistaken_for_objects() {
+    let (mut session, _) = start();
+    session.detach();
+    let mut display = attach(&mut session, 40);
+    events(&mut session);
+    // Programs take free numbers in any order.
+    let (high, low) = (display.next + 5, display.next + 3);
+    send(
+        &mut session,
+        &[
+            (COMPOSITOR, "wl_compositor", "create_surface", &[high]),
+            (COMPOSITOR, "wl_compositor", "create_surface", &[low]),
+        ],
+    );
+    settle(&mut session, &mut display);
+    assert_eq!(events(&mut session), []);
+    assert!(display.objects.contains_key(&high) && display.objects.contains_key(&low));
+}
+
+#[test]
+fn number_of_a_closed_window_is_not_a_parent() {
+    let (surface, xdg_surface, toplevel) = (12, 13, 14);
+    let (mut session, mut display) = start();
+    send(
+        &mut session,
+        &[
+            (COMPOSITOR, "wl_compositor", "create_surface", &[surface]),
+            (WM_BASE, "xdg_wm_base", "get_xdg_surface", &[xdg_surface, surface]),
+            (xdg_surface, "xdg_surface", "get_toplevel", &[toplevel]),
+            (TOPLEVEL, "xdg_toplevel", "set_parent", &[toplevel]),
+            (toplevel, "xdg_toplevel", "destroy", &[]),
+        ],
+    );
+    settle(&mut session, &mut display);
+    send(&mut session, &[(COMPOSITOR, "wl_compositor", "create_surface", &[toplevel])]);
+    settle(&mut session, &mut display);
+    session.detach();
+    // The display would have complained about the wrong kind of object.
+    let mut sent = Input::default();
+    session.attach();
+    let mut display = Display::new(40);
+    while !session.to_display.bytes.is_empty() {
+        let data = session.to_display.bytes.to_vec();
+        session.to_display.sent(data.len());
+        sent.extend(if display.greeted { &data } else { &data[GREETING..] });
+        session.display_sent(&display.receive(&data)).unwrap();
+    }
+    let set_parent = build(TOPLEVEL, requests_of("xdg_toplevel"), "set_parent", &[toplevel]);
+    while let Some((kind, body)) = sent.next().unwrap() {
+        assert!(kind != wire::PROTOCOL || split(&body).all(|message| message.unwrap() != set_parent));
+    }
+}
+
+#[test]
+fn drag_ends_with_the_display() {
+    const CANCELLED: u32 = 2;
+    let (mut session, mut display) = start_with_input();
+    send(&mut session, &[(DATA_DEVICE, "wl_data_device", "start_drag", &[UNUSED, SURFACE, 0, 1])]);
+    settle(&mut session, &mut display);
+    session.detach();
+    assert!(events(&mut session).contains(&(UNUSED, CANCELLED, vec![])));
+}
+
+#[test]
+fn unanswered_questions_are_answered_first() {
+    let (shm, callback, registry) = (12, 13, 14);
+    let (mut session, _) = start();
+    let mut output = Output::default();
+    output.wayland(&bind(REGISTRY, 2, "wl_shm", 1, shm), &[]);
+    session.program_sent(&output.bytes).unwrap();
+    send(
+        &mut session,
+        &[(1, "wl_display", "get_registry", &[registry]), (1, "wl_display", "sync", &[callback])],
+    );
+    session.detach();
+    let received: Vec<u32> = events(&mut session).iter().map(|event| event.0).collect();
+    let done = received.iter().position(|&id| id == callback).unwrap();
+    let before = |id| received[..done].iter().filter(|&&other| other == id).count();
+    assert_eq!((before(shm), before(registry)), (2, OFFERED.len()));
+}
+
+#[test]
+fn window_maximized_without_a_display_stays_so() {
+    let (mut session, _) = start();
+    session.detach();
+    send(&mut session, &[(TOPLEVEL, "xdg_toplevel", "set_maximized", &[])]);
+    assert!(attach(&mut session, 40).maximized);
+    session.detach();
+    send(&mut session, &[(TOPLEVEL, "xdg_toplevel", "unset_maximized", &[])]);
+    assert!(!attach(&mut session, 50).maximized);
+}
+
+#[test]
+fn large_files_are_sent_in_pieces() {
+    let content: Vec<u8> = (0..700_000u32).map(|at| at as u8).collect();
+    let mut output = Output::default();
+    output.fill(FILE, &content, 0, content.len(), Compression::None).unwrap();
+    let mut input = Input::default();
+    input.extend(&output.bytes);
+    let mut received = vec![0; content.len()];
+    let mut pieces = 0;
+    while let Some((kind, body)) = input.next().unwrap() {
+        wire::change(&mut received, kind, &body[4..], Compression::None).unwrap();
+        pieces += 1;
+    }
+    assert!(received == content && pieces == 3);
+}
+
+/// Programs may go on drawing in a menu that we have closed.
+#[test]
+fn closed_menu_does_not_hold_up_the_others() {
+    let (surface, xdg_surface, popup, positioner) = (12, 13, 14, 15);
+    let (mut session, mut display) = start();
+    let draw: [(u32, &str, &str, &[u32]); 2] =
+        [(surface, "wl_surface", "attach", &[BUFFER, 0, 0]), (surface, "wl_surface", "commit", &[])];
+    send(
+        &mut session,
+        &[
+            (COMPOSITOR, "wl_compositor", "create_surface", &[surface]),
+            (WM_BASE, "xdg_wm_base", "get_xdg_surface", &[xdg_surface, surface]),
+            (WM_BASE, "xdg_wm_base", "create_positioner", &[popup]),
+            (xdg_surface, "xdg_surface", "get_popup", &[positioner, XDG_SURFACE, popup]),
+        ],
+    );
+    send(&mut session, &draw);
+    settle(&mut session, &mut display);
+    session.detach();
+    send(&mut session, &draw);
+    attach(&mut session, 40); // checks that the program can go on
+}
+
+#[test]
+fn user_can_end_the_program() {
+    let (mut session, _) = start();
+    let mut output = Output::default();
+    let args = [&[1, 0][..], &protocol::text("quit by the user")].concat();
+    output.wayland(&build(1, protocol::display().events, "error", &args), &[]);
+    assert!(session.display_sent(&output.bytes).is_err());
+    assert!(session.quit);
 }

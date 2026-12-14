@@ -6,6 +6,8 @@
 //! its place, so that programs notice nothing but a window nobody looks at. Once it is back, we show
 //! all windows on it again.
 
+mod alone;
+mod follow;
 mod keep;
 mod protocol;
 mod restore;
@@ -153,7 +155,11 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path, screen: Rc<Cell<Sc
             read = from_display.read(&mut events), if session.to_program.bytes.len() < MAX_WAITING => match read {
                 Ok(0) => Some((RETRY, "disconnected".into())),
                 Ok(length) => {
-                    session.display_sent(&events[..length]).err().map(|err| match err.kind() {
+                    let result = session.display_sent(&events[..length]);
+                    if session.quit {
+                        return Ok(());
+                    }
+                    result.err().map(|err| match err.kind() {
                         ConnectionAborted => (RETRY, "closed".into()),
                         _ => (RETRY_AFTER_ERROR, err.to_string()),
                     })

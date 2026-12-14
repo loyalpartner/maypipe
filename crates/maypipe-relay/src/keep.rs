@@ -5,6 +5,7 @@
 //!     control       where the commands below connect to it
 //!     programs      for `waypipe server`, see `serve` in main.rs
 //!     display       a link to the display's socket, only there while a display is connected
+//!     keeper        a link to the program that does this, which other versions of maypipe can use
 //!     address       where programs find the Mac's input method
 //!
 //! A command sends one line and gets lines back. The connections of `run` and `attach` stay open for
@@ -26,6 +27,10 @@ use std::{
     time::Duration,
 };
 
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    process::{kill_process_group, Pid, Signal},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -35,6 +40,7 @@ use tokio::{
 };
 
 const CONTROL: &str = "control";
+const KEEPER: &str = "keeper";
 const ADDRESS: &str = "address";
 /// Links to the sockets of the Mac's input method
 const IBUS: &str = "ibus-";
@@ -71,31 +77,35 @@ fn run(dir: &Path, program: &[OsString]) -> io::Result<ExitCode> {
 /// Stays with a program until it ends or is to be stopped.
 async fn hold(dir: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     let [name, program @ ..] = args else { return Ok(ExitCode::FAILURE) };
-    let mut control = connect_or_start(dir).await?;
     let name = name.to_string_lossy().replace('\n', " ");
-    control.write_all(format!("run {name}\n").as_bytes()).await?;
-    let mut answer = [0];
-    control.read_exact(&mut answer).await?; // the sockets are there
+    let mut control = match register(dir, &name).await {
+        Ok(control) => control,
+        Err(_) => register(dir, &name).await?, // the process in the background was just ending
+    };
 
     // In a process group of its own, so that all of it can be stopped.
     let mut command = tokio::process::Command::new(&program[0]);
     let mut child = command.args(&program[1..]).process_group(0).spawn()?;
-    let group = child.id().unwrap_or_default();
+    let group = child.id().and_then(|id| Pid::from_raw(id as i32)).ok_or(io::ErrorKind::NotFound)?;
+    let mut nothing = [0];
     tokio::select! {
         status = child.wait() => { status?; }
-        _ = control.read(&mut answer) => {
-            signal("TERM", group);
+        _ = control.read(&mut nothing) => {
+            kill_process_group(group, Signal::TERM)?;
             if timeout(STOPPING, child.wait()).await.is_err() {
-                signal("KILL", group);
+                kill_process_group(group, Signal::KILL)?;
             }
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn signal(name: &str, group: u32) {
-    // the shell always has it
-    let _ = Command::new("sh").arg("-c").arg(format!("kill -s {name} -{group}")).status();
+/// The program can start when this returns.
+async fn register(dir: &Path, name: &str) -> io::Result<UnixStream> {
+    let mut control = connect_or_start(dir).await?;
+    control.write_all(format!("run {name}\n").as_bytes()).await?;
+    control.read_exact(&mut [0]).await?;
+    Ok(control)
 }
 
 /// Shows everything on a display until that is gone, or there is nothing left to show.
@@ -112,14 +122,18 @@ async fn attach(dir: &Path, display: &OsStr, ibus: Option<&OsString>) -> io::Res
     Ok(if answer == "replaced\n" { REPLACED.into() } else { ExitCode::SUCCESS })
 }
 
-/// When the network is lost, nothing tells us. But the ssh server takes its sockets with it.
+/// Nothing tells us that the network is lost, but the ssh server takes its sockets with it. If
+/// several sessions share a connection it keeps them, and only closes our output.
 async fn until_gone(socket: &OsStr) {
     let mut checks = interval(Duration::from_secs(3));
     let name = socket.to_string_lossy();
     loop {
         checks.tick().await;
         let open = fs::read_to_string("/proc/net/unix");
-        if open.is_ok_and(|open| !open.lines().any(|line| line.ends_with(&*name))) {
+        let output = io::stdout();
+        let mut output = [PollFd::new(&output, PollFlags::empty())];
+        let closed = poll(&mut output, Some(&Timespec::default())).is_ok_and(|events| events > 0);
+        if closed || open.is_ok_and(|open| !open.lines().any(|line| line.ends_with(&*name))) {
             return;
         }
     }
@@ -135,6 +149,7 @@ async fn ask(dir: &Path, request: &str) -> io::Result<ExitCode> {
 }
 
 async fn connect(dir: &Path) -> io::Result<UnixStream> {
+    check_private(dir)?;
     UnixStream::connect(dir.join(CONTROL)).await
 }
 
@@ -142,7 +157,8 @@ async fn connect_or_start(dir: &Path) -> io::Result<UnixStream> {
     if let Ok(control) = connect(dir).await {
         return Ok(control);
     }
-    prepare(dir)?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    check_private(dir)?;
     // If several do this at once, only one of them stays.
     let log = File::create(dir.join("log"))?;
     in_background()?.arg("serve").arg(dir).stderr(log).spawn()?;
@@ -169,8 +185,7 @@ fn in_background() -> io::Result<Command> {
 }
 
 /// Nobody else may get at the programs, and the directory may be in /tmp.
-fn prepare(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+fn check_private(dir: &Path) -> io::Result<()> {
     let (found, own) = (fs::symlink_metadata(dir)?, fs::metadata("/proc/self")?);
     if !found.is_dir() || found.uid() != own.uid() || found.mode() & 0o077 != 0 {
         return Err(io::Error::other(format!("{} is not private", dir.display())));
@@ -201,7 +216,7 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
     if lock.try_lock().is_err() {
         return Ok(ExitCode::SUCCESS);
     }
-    let socket = |name: &str| {
+    let fresh = |name: &str| {
         let path = dir.join(name);
         let _ = fs::remove_file(&path);
         path
@@ -220,10 +235,11 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
         connections: Rc::default(),
         changed: Notify::new(),
     });
-    let programs = UnixListener::bind(socket("programs"))?;
-    let display = socket("display");
+    let programs = UnixListener::bind(fresh("programs"))?;
+    let display = fresh("display");
     File::create(dir.join(ADDRESS))?;
-    let control = UnixListener::bind(socket(CONTROL))?;
+    symlink(std::env::current_exe()?, fresh(KEEPER))?;
+    let control = UnixListener::bind(fresh(CONTROL))?;
 
     let local = LocalSet::new();
     let connections = keeper.connections.clone();
@@ -250,8 +266,8 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
                     }
                 }
             }
-            for name in [CONTROL, "programs", "display"] {
-                socket(name);
+            for name in [CONTROL, "programs", "display", KEEPER] {
+                fresh(name);
             }
             Ok(ExitCode::SUCCESS)
         })

@@ -657,6 +657,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "lz4_flex",
+ "rustix",
  "tokio",
  "wayland-protocols",
  "wayland-server",
