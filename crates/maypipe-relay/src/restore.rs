@@ -296,7 +296,14 @@ impl Session {
             }
             Kind::Toplevel { states, .. } => {
                 let interface = object.interface.requests;
-                if states.contains(&MAXIMIZED) {
+                // macOS says that windows of a fixed size are maximized.
+                let limit = |name| {
+                    let opcode = interface.iter().position(|request| request.name == name)? as u32;
+                    object.settings.get(&opcode)?.get(8..)
+                };
+                let smallest = limit("set_min_size");
+                let fixed = smallest.is_some_and(|size| size != [0; 8]) && smallest == limit("set_max_size");
+                if states.contains(&MAXIMIZED) && !fixed {
                     requests.push(build(id, interface, "set_maximized", &[]));
                 }
                 if states.contains(&FULLSCREEN) {

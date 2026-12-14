@@ -6,6 +6,7 @@
 //! its place, so that programs notice nothing but a window nobody looks at. Once it is back, we show
 //! all windows on it again.
 
+mod keep;
 mod protocol;
 mod restore;
 mod session;
@@ -17,12 +18,13 @@ mod wire;
 use std::{
     cell::Cell,
     env,
+    ffi::OsString,
     io::{
         self,
         ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset},
     },
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
     rc::Rc,
     time::Duration,
@@ -51,7 +53,13 @@ const LAST_WORDS: Duration = Duration::from_secs(1);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    if let Some(result) = keep::command(&args).await {
+        return result.unwrap_or_else(|err| {
+            eprintln!("maypipe-relay: {err}");
+            ExitCode::FAILURE
+        });
+    }
     let [socket, display] = &args[..] else {
         eprintln!("Usage: maypipe-relay SOCKET DISPLAY_SOCKET");
         eprintln!("  SOCKET          created here, for waypipe --socket SOCKET server PROGRAM");
@@ -60,22 +68,27 @@ async fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match LocalSet::new().run_until(serve(socket, display)).await {
+    let served = match UnixListener::bind(socket) {
+        Ok(listener) => LocalSet::new().run_until(serve(listener, display.as_ref(), Rc::default())).await,
+        Err(err) => Err(err),
+    };
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("maypipe-relay: {}: {err}", socket.display());
+            eprintln!("maypipe-relay: {}: {err}", socket.to_string_lossy());
             ExitCode::FAILURE
         }
     }
 }
 
-async fn serve(socket: &Path, display: &Path) -> io::Result<()> {
-    let listener = UnixListener::bind(socket)?;
+/// `connections` is kept at the number of programs that are connected.
+async fn serve(listener: UnixListener, display: &Path, connections: Rc<Cell<usize>>) -> io::Result<()> {
     let display: Rc<Path> = display.into();
     let screen = Rc::new(Cell::new(Screen::default()));
     for id in 1.. {
         let (program, _) = listener.accept().await?;
-        let (display, screen) = (display.clone(), screen.clone());
+        let (display, screen, connections) = (display.clone(), screen.clone(), connections.clone());
+        connections.set(connections.get() + 1);
         tokio::task::spawn_local(async move {
             match relay(id, program, &display, screen).await {
                 // The usual end: it left while something was still on its way to it.
@@ -83,6 +96,7 @@ async fn serve(socket: &Path, display: &Path) -> io::Result<()> {
                 Err(err) => eprintln!("program {id}: {err}"),
                 Ok(()) => {}
             }
+            connections.set(connections.get() - 1);
         });
     }
     Ok(())

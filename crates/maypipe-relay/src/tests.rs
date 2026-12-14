@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use wayland_server::backend::protocol::Interface;
+use wayland_server::backend::protocol::{Interface, MessageDesc};
 
 use crate::{
     protocol::{self, bind, build, split, Message},
@@ -59,6 +59,7 @@ struct Display {
     /// The content of the window after each commit
     shown: Vec<Option<Vec<u8>>>,
     title: String,
+    maximized: bool,
     frames: Vec<u32>,
     last_serial: u32,
     acknowledged: Vec<u32>,
@@ -81,6 +82,7 @@ impl Display {
             attached: None,
             shown: Vec::new(),
             title: String::new(),
+            maximized: false,
             frames: Vec::new(),
             last_serial: first_name * 100,
             acknowledged: Vec::new(),
@@ -161,6 +163,7 @@ impl Display {
             }
             ("wl_shm", "create_pool") => _ = self.pools.insert(first, self.queue.remove(0)),
             ("wl_shm_pool", "create_buffer") => _ = self.buffers.insert(first, self.pools[&id]),
+            ("xdg_toplevel", "set_maximized") => self.maximized = true,
             ("xdg_toplevel", "set_title") => self.title = message.text(0).into(),
             ("xdg_surface", "ack_configure") => self.acknowledged.push(first),
             ("wl_surface", "attach") => self.attached = Some(first),
@@ -238,6 +241,11 @@ fn requests_of(interface: &str) -> &'static [wayland_server::backend::protocol::
         "zxdg_toplevel_decoration_v1" => child("zxdg_decoration_manager_v1", 1).unwrap().requests,
         global => protocol::global(global).unwrap().requests,
     }
+}
+
+fn toplevel_events() -> &'static [MessageDesc] {
+    let xdg_surface = protocol::global("xdg_wm_base").unwrap().requests[2].child_interface.unwrap();
+    xdg_surface.requests[1].child_interface.unwrap().events
 }
 
 /// Everything the program has received: the object and the number of the event, and its arguments.
@@ -749,4 +757,24 @@ fn display_leaves_before_it_says_what_it_offers() {
     assert_eq!(events(&mut session), []);
     session.detach();
     assert_eq!(events(&mut session).len(), protocol::OFFERED_ALONE.len());
+}
+
+#[test]
+fn only_resizable_windows_stay_maximized() {
+    for (size, maximized) in [(WIDTH, false), (WIDTH + 1, true)] {
+        let (mut session, _) = start();
+        send(
+            &mut session,
+            &[
+                (TOPLEVEL, "xdg_toplevel", "set_min_size", &[WIDTH, HEIGHT]),
+                (TOPLEVEL, "xdg_toplevel", "set_max_size", &[size, HEIGHT]),
+            ],
+        );
+        let mut output = Output::default();
+        let events = toplevel_events();
+        output.wayland(&build(TOPLEVEL, events, "configure", &[WIDTH, HEIGHT, 4, 1]), &[]);
+        session.display_sent(&output.bytes).unwrap();
+        session.detach();
+        assert_eq!(attach(&mut session, 40).maximized, maximized);
+    }
 }
