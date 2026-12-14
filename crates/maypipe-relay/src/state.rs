@@ -13,8 +13,10 @@ pub struct Object {
     pub version: u32,
     /// Objects are brought back in the order they were created
     pub order: u64,
-    /// Whether the display has it too. Menus, for example, are not brought back.
+    /// Whether the current display has it too, or else whether the last one had
     pub on_display: bool,
+    /// It is not brought back on the next display, like menus
+    pub gone: bool,
     pub parent: Parent,
     /// The request that created it; empty if the display did
     pub created: Vec<u8>,

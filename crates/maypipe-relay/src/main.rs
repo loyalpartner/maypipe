@@ -15,6 +15,7 @@ mod tests;
 mod wire;
 
 use std::{
+    cell::Cell,
     env,
     io::{
         self,
@@ -34,7 +35,7 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 
-use session::Session;
+use session::{Screen, Session};
 use wire::{Greeting, GREETING};
 
 const CHUNK: usize = 256 * 1024;
@@ -71,11 +72,12 @@ async fn main() -> ExitCode {
 async fn serve(socket: &Path, display: &Path) -> io::Result<()> {
     let listener = UnixListener::bind(socket)?;
     let display: Rc<Path> = display.into();
+    let screen = Rc::new(Cell::new(Screen::default()));
     for id in 1.. {
         let (program, _) = listener.accept().await?;
-        let display = display.clone();
+        let (display, screen) = (display.clone(), screen.clone());
         tokio::task::spawn_local(async move {
-            match relay(id, program, &display).await {
+            match relay(id, program, &display, screen).await {
                 // The usual end: it left while something was still on its way to it.
                 Err(err) if matches!(err.kind(), ConnectionReset | BrokenPipe) => {}
                 Err(err) => eprintln!("program {id}: {err}"),
@@ -87,10 +89,10 @@ async fn serve(socket: &Path, display: &Path) -> io::Result<()> {
 }
 
 /// Serves one program until it ends.
-async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> {
+async fn relay(id: u32, mut program: UnixStream, path: &Path, screen: Rc<Cell<Screen>>) -> io::Result<()> {
     let mut greeting = [0; GREETING];
     program.read_exact(&mut greeting).await?;
-    let mut session = Session::new(Greeting::parse(greeting)?);
+    let mut session = Session::new(Greeting::parse(greeting)?, screen);
     let (mut from_program, mut to_program) = program.split();
     let mut display: Option<UnixStream> = None;
     let mut identity = None;
@@ -98,6 +100,15 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
     let mut next_check = retry;
     let (mut input, mut events) = (vec![0; CHUNK], vec![0; CHUNK]);
     loop {
+        if display.is_none() && Instant::now() >= retry {
+            retry = Instant::now() + RETRY;
+            if let Ok(stream) = UnixStream::connect(path).await {
+                identity = socket_identity(path);
+                next_check = Instant::now() + CHECK;
+                display = Some(stream);
+                session.attach();
+            }
+        }
         let Some(connected) = &mut display else {
             tokio::select! {
                 read = from_program.read(&mut input), if session.accepts_requests() => match read? {
@@ -107,15 +118,7 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
                 sent = to_program.write(&session.to_program.bytes), if !session.to_program.bytes.is_empty() => {
                     session.to_program.sent(sent?);
                 }
-                () = sleep_until(retry) => match UnixStream::connect(path).await {
-                    Ok(stream) => {
-                        identity = socket_identity(path);
-                        next_check = Instant::now() + CHECK;
-                        display = Some(stream);
-                        session.attach();
-                    }
-                    Err(_) => retry = Instant::now() + RETRY,
-                },
+                () = sleep_until(retry) => {}
             }
             continue;
         };

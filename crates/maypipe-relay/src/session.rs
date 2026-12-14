@@ -11,7 +11,7 @@ use std::{
 use wayland_server::backend::protocol::Interface;
 
 use crate::{
-    protocol::{self, build, file_count, opcode, set_word, split, Arg, Message, DISPLAY_IDS},
+    protocol::{self, build, file_count, opcode, set_word, split, text, Arg, Message, DISPLAY_IDS},
     state::{is_setting, Buffer, File, Kind, Object, Parent, Surface, TextInput, XdgSurface},
     wire::{self, invalid, word, words, Greeting, Input, Output},
 };
@@ -28,6 +28,20 @@ pub enum Phase {
     Live,
 }
 
+/// The size of the screen in pixels, as the last display had it. Programs that start without one
+/// are told this.
+#[derive(Clone, Copy)]
+pub struct Screen {
+    pub size: (u32, u32),
+    pub scale: u32,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self { size: (3840, 2160), scale: 2 }
+    }
+}
+
 pub struct Global {
     pub interface: &'static Interface,
     pub version: u32,
@@ -35,6 +49,7 @@ pub struct Global {
     pub name: u32,
     /// Its name on the current display, if it has one
     pub display_name: Option<u32>,
+    pub display_version: u32,
 }
 
 pub struct Session {
@@ -46,8 +61,6 @@ pub struct Session {
     pub(crate) phase: Phase,
     /// Whether the display understands `MOVE`
     moves: bool,
-    /// Whether there has ever been a display. Before, we have nothing to offer to the program.
-    attached: bool,
     pub(crate) objects: BTreeMap<u32, Object>,
     pub(crate) last_order: u64,
     /// Destroyed, but the display has not confirmed yet that their numbers are free
@@ -72,10 +85,12 @@ pub struct Session {
     /// Requests that clean up after restoring
     pub(crate) cleanup: Vec<Vec<u8>>,
     last_serial: u32,
+    screen: Rc<Cell<Screen>>,
 }
 
 impl Session {
-    pub fn new(greeting: Greeting) -> Self {
+    /// `screen` is shared by all programs.
+    pub fn new(greeting: Greeting, screen: Rc<Cell<Screen>>) -> Self {
         let mut to_program = Output::default();
         to_program.message(wire::VERSION, &[&words(&[greeting.version])]);
         let interface = protocol::display();
@@ -84,6 +99,7 @@ impl Session {
             version: 1,
             order: 0,
             on_display: true,
+            gone: false,
             parent: Parent { id: 0, order: 0, interface },
             created: Vec::new(),
             settings: BTreeMap::new(),
@@ -97,7 +113,6 @@ impl Session {
             to_display: Output::default(),
             phase: Phase::Detached,
             moves: false,
-            attached: false,
             objects: BTreeMap::from([(1, display)]),
             last_order: 0,
             unconfirmed: BTreeSet::new(),
@@ -114,15 +129,13 @@ impl Session {
             pools: HashMap::new(),
             cleanup: Vec::new(),
             last_serial: 0,
+            screen,
         }
     }
 
     /// While windows are being restored the program has to wait.
     pub fn accepts_requests(&self) -> bool {
-        match self.phase {
-            Phase::Detached => self.attached,
-            phase => phase == Phase::Live,
-        }
+        matches!(self.phase, Phase::Detached | Phase::Live)
     }
 
     fn live(&self) -> bool {
@@ -131,7 +144,6 @@ impl Session {
 
     /// A new display is connected.
     pub fn attach(&mut self) {
-        self.attached = true;
         self.moves = false;
         self.to_display.clear();
         self.to_display.bytes.extend_from_slice(&self.greeting.bytes);
@@ -219,10 +231,14 @@ impl Session {
         let id = word(raw, 0)?;
         let object = self.objects.get(&id).ok_or_else(|| invalid("request for an unknown object"))?;
         let (interface, version, order) = (object.interface, object.version, object.order);
-        let mut on_display = object.on_display;
         let message = Message::parse(raw, interface.requests)?;
-        on_display &=
-            message.objects().all(|arg| self.objects.get(&arg.value).is_some_and(|object| object.on_display));
+        let used = || message.objects().map(|arg| self.objects.get(&arg.value));
+        let missing = message.desc.name == "bind"
+            && self.live()
+            && self.display_global(message.uint(0), message.uint(2)).is_none();
+        let on_display =
+            !missing && object.on_display && used().all(|used| used.is_some_and(|used| used.on_display));
+        let gone = object.gone || !used().all(|used| used.is_some_and(|used| !used.gone));
         let files: Vec<i32> = (0..file_count(raw)).map_while(|_| self.program_queue.pop_front()).collect();
 
         if let Some(new) = message.new_object() {
@@ -238,9 +254,21 @@ impl Session {
             let parent = Parent { id, order, interface };
             let (created, settings) = (raw.to_vec(), BTreeMap::new());
             let order = self.last_order;
-            let object =
-                Object { interface: child, version, order, on_display, parent, created, settings, kind };
+            let object = Object {
+                interface: child,
+                version,
+                order,
+                on_display,
+                gone,
+                parent,
+                created,
+                settings,
+                kind,
+            };
             self.objects.insert(new.value, object);
+            if self.live() && new.value < DISPLAY_IDS {
+                self.use_up_numbers(new.value, on_display);
+            }
         }
 
         let forward = self.live() && on_display;
@@ -286,18 +314,35 @@ impl Session {
             set_word(&mut raw, arg.at, display_id(arg.value));
         }
         if message.desc.name == "bind" {
-            let name = self.display_global(message.uint(0)).unwrap_or_default();
-            set_word(&mut raw, message.args[0].at, name);
+            if let Some((name, version)) = self.display_global(message.uint(0), message.uint(2)) {
+                set_word(&mut raw, message.args[0].at, name);
+                set_word(&mut raw, message.args[2].at, version);
+            }
         }
         self.to_display.wayland(&raw, files);
     }
 
-    /// The display's name for something the program was offered. If the display has fewer screens
-    /// than before, the first one takes the place of the others.
-    pub(crate) fn display_global(&self, name: u32) -> Option<u32> {
+    /// The display only accepts new numbers in order. So it also has to use those of objects that it
+    /// does not see.
+    fn use_up_numbers(&mut self, id: u32, on_display: bool) {
+        while self.next_temporary < id || (self.next_temporary == id && !on_display) {
+            let unused = self.temporary();
+            self.ask(1, "sync", &[unused]);
+        }
+        self.next_temporary = self.next_temporary.max(id + 1);
+    }
+
+    /// The display's name for something the program was offered, and the version to use. If the
+    /// display has fewer screens than before, the first one takes the place of the others.
+    pub(crate) fn display_global(&self, name: u32, version: u32) -> Option<(u32, u32)> {
         let global = self.globals.iter().find(|global| global.name == name)?;
-        let same = || self.globals.iter().filter(|other| other.interface.name == global.interface.name);
-        global.display_name.or_else(|| same().find_map(|other| other.display_name))
+        let mut same = self.globals.iter().filter(|other| other.interface.name == global.interface.name);
+        let usable = |global: &Global| {
+            let available = global.display_version;
+            let enough = available >= version || protocol::same_requests(global.interface, available);
+            global.display_name.filter(|_| enough).map(|name| (name, version.min(available)))
+        };
+        usable(global).or_else(|| same.find_map(usable))
     }
 
     fn new_kind(
@@ -467,6 +512,10 @@ impl Session {
         match (interface, message.desc.name) {
             ("wl_display", "sync") => self.finish_callback(message.uint(0)),
             ("wl_display", "get_registry") => self.announce(message.uint(0)),
+            ("wl_registry", "bind") => self.describe(message.uint(3)),
+            ("zxdg_output_manager_v1", "get_xdg_output") => {
+                self.describe_logical(message.uint(0), message.uint(1));
+            }
             ("wl_surface", "commit") => {
                 if let Some(buffer) = self.surface(id).and_then(|surface| surface.buffer.clone()) {
                     self.release(&buffer);
@@ -477,9 +526,14 @@ impl Session {
                 self.hide_popup(message.uint(0));
             }
             ("zxdg_decoration_manager_v1", "get_toplevel_decoration") => {
-                self.send(message.uint(0), "configure", &[SERVER_SIDE]);
+                let mode = if self.live() { CLIENT_SIDE } else { SERVER_SIDE };
+                self.send(message.uint(0), "configure", &[mode]);
             }
-            ("zxdg_toplevel_decoration_v1", "set_mode") => self.send(id, "configure", &[message.uint(0)]),
+            ("zxdg_toplevel_decoration_v1", "set_mode") => {
+                // A display that does not know about this does not draw title bars.
+                let mode = if self.live() { CLIENT_SIDE } else { message.uint(0) };
+                self.send(id, "configure", &[mode]);
+            }
             ("wl_data_device", "start_drag" | "set_selection") if message.uint(0) != 0 => {
                 self.send(message.uint(0), "cancelled", &[]);
             }
@@ -504,7 +558,7 @@ impl Session {
     }
 
     /// Sends an event of our own.
-    fn send(&mut self, id: u32, event: &str, args: &[u32]) {
+    pub(crate) fn send(&mut self, id: u32, event: &str, args: &[u32]) {
         if let Some(object) = self.objects.get(&id) {
             let event = build(id, object.interface.events, event, args);
             self.to_program.wayland(&event, &[]);
@@ -513,8 +567,63 @@ impl Session {
 
     /// Offers what we know of to a registry of the program.
     fn announce(&mut self, registry: u32) {
+        if self.globals.is_empty() {
+            let offered = protocol::OFFERED_ALONE.iter().zip(1..);
+            self.globals.extend(offered.map(|(&(interface, version), name)| Global {
+                interface: protocol::global(interface).unwrap(),
+                version,
+                name,
+                display_name: None,
+                display_version: 0,
+            }));
+        }
         for global in self.globals.iter() {
             self.to_program.wayland(&global_event(registry, global), &[]);
+        }
+    }
+
+    /// What a display says about itself when a program binds one of its globals.
+    fn describe(&mut self, id: u32) {
+        let Some(object) = self.objects.get(&id) else { return };
+        let version = object.version;
+        match object.interface.name {
+            "wl_shm" => [ARGB8888, XRGB8888].iter().for_each(|&format| self.send(id, "format", &[format])),
+            "wl_seat" => {
+                self.send(id, "capabilities", &[POINTER | KEYBOARD]);
+                if version >= 2 {
+                    self.send(id, "name", &text("seat0"));
+                }
+            }
+            "wl_output" => {
+                let Screen { size: (width, height), scale } = self.screen.get();
+                let name = [text("maypipe"), text("relay")].concat();
+                self.send(id, "geometry", &[&[0; 5][..], &name, &[0]].concat());
+                self.send(id, "mode", &[CURRENT | PREFERRED, width, height, 60_000]);
+                if version >= 4 {
+                    self.send(id, "name", &text("relay"));
+                }
+                if version >= 2 {
+                    self.send(id, "scale", &[scale]);
+                    self.send(id, "done", &[]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The screen in the units that windows are measured in.
+    fn describe_logical(&mut self, id: u32, output: u32) {
+        let version = self.objects.get(&id).map_or(0, |object| object.version);
+        let Screen { size: (width, height), scale } = self.screen.get();
+        self.send(id, "logical_position", &[0, 0]);
+        self.send(id, "logical_size", &[width / scale, height / scale]);
+        if version >= 2 {
+            self.send(id, "name", &text("relay"));
+        }
+        if version >= 3 {
+            self.send(output, "done", &[]);
+        } else {
+            self.send(id, "done", &[]);
         }
     }
 
@@ -683,7 +792,7 @@ impl Session {
             self.display_objects.get(&display_id).copied().unwrap_or_default()
         };
         // Destroyed already, or only there to restore others
-        let Some(object) = self.objects.get(&id) else { return Ok(()) };
+        let Some(object) = self.objects.get(&id).filter(|object| object.on_display) else { return Ok(()) };
         let (interface, version, order) = (object.interface, object.version, object.order);
         let registry = matches!(object.kind, Kind::Registry);
         // Except for one registry, the numbers are only being used up.
@@ -734,6 +843,7 @@ impl Session {
             version,
             order: self.last_order,
             on_display: true,
+            gone: false,
             parent,
             created: Vec::new(),
             settings: BTreeMap::new(),
@@ -768,10 +878,13 @@ impl Session {
         {
             // The same as on the previous display
             self.globals[at].display_name = Some(display_name);
+            self.globals[at].display_version = version;
             return;
         } else {
             let last = self.globals.iter().map(|global| global.name).max().unwrap_or(0);
-            let global = Global { interface, version, name: last + 1, display_name: Some(display_name) };
+            let display_version = version;
+            let display_name = Some(display_name);
+            let global = Global { interface, version, name: last + 1, display_name, display_version };
             self.globals.push(global);
             (self.globals.len() - 1, true)
         };
@@ -812,6 +925,11 @@ impl Session {
                 *focus = Some(message.uint(1));
             }
             (Kind::Focus(focus), "leave") => *focus = None,
+            (_, "mode") if message.uint(0) & CURRENT != 0 => {
+                let size = (message.uint(1), message.uint(2));
+                self.screen.set(Screen { size, ..self.screen.get() });
+            }
+            (_, "scale") => self.screen.set(Screen { scale: message.uint(0).max(1), ..self.screen.get() }),
             (Kind::TextInput(input), "enter") => input.focus = Some(message.uint(0)),
             (Kind::TextInput(input), "leave") => input.focus = None,
             (Kind::TextInput(input), "done") => {
@@ -869,7 +987,7 @@ impl Session {
         for id in ids {
             let Some(object) = self.objects.get_mut(&id) else { continue };
             if id >= DISPLAY_IDS {
-                object.on_display = false;
+                (object.on_display, object.gone) = (false, true);
                 continue;
             }
             let (order, version, interface) = (object.order, object.version, object.interface.name);
@@ -886,8 +1004,8 @@ impl Session {
                 }
                 // What was copied is already on the other machine, and may be outdated by the time
                 // the next display is there.
-                Kind::Source { copied: true, .. } if object.on_display => {
-                    object.on_display = false;
+                Kind::Source { copied: true, .. } if !object.gone => {
+                    (object.on_display, object.gone) = (false, true);
                     self.send(id, "cancelled", &[]);
                 }
                 Kind::Surface(surface) => {
@@ -906,7 +1024,7 @@ impl Session {
                     xdg_surface.restoring = false;
                 }
                 Kind::Callback { surface: None } => self.finish_callback(id),
-                Kind::Popup { .. } if object.on_display => popups.push((order, id)),
+                Kind::Popup { .. } if !object.gone => popups.push((order, id)),
                 Kind::Other if interface == "wl_touch" => self.send(id, "cancel", &[]),
                 _ => {}
             }
@@ -921,6 +1039,11 @@ impl Session {
         }
         for id in std::mem::take(&mut self.pipes) {
             self.to_program.message(wire::PIPE_END, &[&id.to_le_bytes()]);
+        }
+        if self.globals.is_empty() {
+            // It left before saying what it offers, and the program still waits for that.
+            let registries: Vec<u32> = self.registries().collect();
+            registries.into_iter().for_each(|registry| self.announce(registry));
         }
     }
 
@@ -943,11 +1066,11 @@ impl Session {
     /// Closes a menu. It stays closed on the next display.
     fn hide_popup(&mut self, id: u32) {
         let Some(object) = self.objects.get_mut(&id) else { return };
-        object.on_display = false;
+        (object.on_display, object.gone) = (false, true);
         let Kind::Popup { xdg_surface } = object.kind else { return };
         self.send(id, "popup_done", &[]);
         let Some(object) = self.objects.get_mut(&xdg_surface) else { return };
-        object.on_display = false;
+        (object.on_display, object.gone) = (false, true);
         let Kind::XdgSurface(XdgSurface { surface, .. }) = object.kind else { return };
         if let Some(surface) = self.surface(surface) {
             surface.buffer = None;
@@ -955,14 +1078,21 @@ impl Session {
     }
 }
 
-/// `zxdg_toplevel_decoration_v1.mode.server_side`
+/// `wl_shm.format`
+const ARGB8888: u32 = 0;
+const XRGB8888: u32 = 1;
+/// `wl_seat.capability`
+const POINTER: u32 = 1;
+const KEYBOARD: u32 = 2;
+/// `wl_output.mode`
+const CURRENT: u32 = 1;
+const PREFERRED: u32 = 2;
+/// `zxdg_toplevel_decoration_v1.mode`
+pub(crate) const CLIENT_SIDE: u32 = 1;
 const SERVER_SIDE: u32 = 2;
 
 /// `wl_registry.global`
 fn global_event(registry: u32, global: &Global) -> Vec<u8> {
-    let mut text = [global.interface.name.as_bytes(), b"\0"].concat();
-    let length = text.len() as u32;
-    text.resize(text.len().next_multiple_of(4), 0);
-    let size = 20 + text.len() as u32;
-    [words(&[registry, size << 16, global.name, length]), text, words(&[global.version])].concat()
+    let args = [&[global.name][..], &text(global.interface.name), &[global.version]].concat();
+    build(registry, protocol::registry().events, "global", &args)
 }

@@ -11,7 +11,7 @@ use wayland_server::backend::protocol::MessageDesc;
 
 use crate::{
     protocol::{self, bind, build, set_word, Message, DISPLAY_IDS},
-    session::{Phase, Session},
+    session::{Global, Phase, Session, CLIENT_SIDE},
     state::{Buffer, File, Kind, Region},
     wire::{self, invalid, words},
 };
@@ -25,6 +25,7 @@ impl Session {
     pub(crate) fn prepare(&mut self) {
         let Some(registry) = self.registries().next() else {
             self.phase = Phase::Live;
+            self.next_temporary = 2;
             return;
         };
         self.phase = Phase::Preparing;
@@ -72,13 +73,13 @@ impl Session {
         self.ask(1, "sync", &[self.barrier]);
     }
 
-    fn temporary(&mut self) -> u32 {
+    pub(crate) fn temporary(&mut self) -> u32 {
         self.next_temporary += 1;
         self.next_temporary - 1
     }
 
     /// Sends a request with only numbers as arguments to one of the program's objects.
-    fn ask(&mut self, id: u32, request: &str, args: &[u32]) {
+    pub(crate) fn ask(&mut self, id: u32, request: &str, args: &[u32]) {
         if let Some(object) = self.objects.get(&id) {
             let request = build(id, object.interface.requests, request, args);
             self.to_display.wayland(&request, &[]);
@@ -87,6 +88,7 @@ impl Session {
 
     fn restore(&mut self) -> io::Result<()> {
         let first_registry = self.registries().next();
+        self.objects.values_mut().for_each(|object| object.on_display = !object.gone);
         let mut order: Vec<(u64, u32)> = self
             .objects
             .range(2..DISPLAY_IDS)
@@ -128,6 +130,7 @@ impl Session {
                 self.create(id, &mut substitutes)?;
             }
         }
+        order.retain(|(_, id)| self.objects[id].on_display);
         for &(_, id) in &order {
             self.set_up(id);
         }
@@ -153,12 +156,32 @@ impl Session {
         }
         let mut request = object.created.clone();
         let message = Message::parse(&object.created, parent.interface.requests)?;
-        // It may belong to a surface that is gone, whose number may be in use by a newer object.
+        // It may belong to a surface that is gone, whose number may be in use by a newer object. Or
+        // it belongs to something that only other displays have.
         let order = object.order;
         let older =
             |id: &u32| self.objects.get(id).is_some_and(|other| other.on_display && other.order < order);
-        if !message.objects().all(|arg| older(&arg.value)) {
+        let creator = self.objects.get(&parent.id).filter(|creator| creator.order == parent.order);
+        let orphan = creator.is_none();
+        let missing = if message.desc.name == "bind" {
+            protocol::is_optional(message.text(1)) && self.display_global(message.uint(0), version).is_none()
+        } else if orphan {
+            let name = parent.interface.name;
+            let offered = |global: &Global| global.interface.name == name && global.display_name.is_some();
+            protocol::is_optional(name) && !self.globals.iter().any(offered)
+        } else {
+            false
+        };
+        if missing
+            || creator.is_some_and(|creator| !creator.on_display)
+            || !message.objects().all(|arg| older(&arg.value))
+        {
+            let decoration = object.interface.name == "zxdg_toplevel_decoration_v1";
             self.objects.get_mut(&id).unwrap().on_display = false;
+            if decoration {
+                // This display does not draw title bars.
+                self.send(id, "configure", &[CLIENT_SIDE]);
+            }
             return Ok(());
         }
         let mut attached = Vec::new();
@@ -170,14 +193,16 @@ impl Session {
                 self.pools.insert(file.id, id);
             }
             _ if message.desc.name == "bind" => {
-                let offered = self.display_global(message.uint(0));
-                let name = offered
-                    .ok_or_else(|| io::Error::other(format!("it does not offer {}", message.text(1))))?;
+                let offered = self.display_global(message.uint(0), version);
+                let (name, version) = offered.ok_or_else(|| {
+                    io::Error::other(format!("it does not offer {} {version}", message.text(1)))
+                })?;
                 set_word(&mut request, message.args[0].at, name);
+                set_word(&mut request, message.args[2].at, version);
             }
             _ => {}
         }
-        if !self.objects.get(&parent.id).is_some_and(|object| object.order == parent.order) {
+        if orphan {
             let name = parent.interface.name;
             let substitute = match substitutes.get(name) {
                 Some(&substitute) => substitute,
@@ -202,6 +227,12 @@ impl Session {
         };
         let id = self.temporary();
         self.to_display.wayland(&bind(registry, name, interface, version, id), &[]);
+        let requests = protocol::global(interface).map_or(&[][..], |interface| interface.requests);
+        let destroy = |request: &&MessageDesc| request.is_destructor && request.since <= version;
+        if let Some(request) = requests.iter().find(destroy) {
+            // The program is going to use this number itself.
+            self.cleanup.push(build(id, requests, request.name, &[]));
+        }
         Ok(id)
     }
 

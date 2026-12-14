@@ -1,6 +1,9 @@
 //! A program and displays that check every number they are given, as real ones do.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use wayland_server::backend::protocol::Interface;
 
@@ -150,7 +153,7 @@ impl Display {
                     text.resize(text.len().next_multiple_of(4), 0);
                     let head =
                         words(&[first, (20 + text.len() as u32) << 16, self.first_name + index as u32]);
-                    output.wayland(&[head, words(&[length]), text, words(&[4])].concat(), &[]);
+                    output.wayland(&[head, words(&[length]), text, words(&[6])].concat(), &[]);
                 }
             }
             ("wl_registry", "bind") => {
@@ -232,6 +235,7 @@ fn requests_of(interface: &str) -> &'static [wayland_server::backend::protocol::
         "wl_buffer" => child("wl_shm", 0).unwrap().requests[0].child_interface.unwrap().requests,
         "xdg_surface" => child("xdg_wm_base", 2).unwrap().requests,
         "xdg_toplevel" => child("xdg_wm_base", 2).unwrap().requests[1].child_interface.unwrap().requests,
+        "zxdg_toplevel_decoration_v1" => child("zxdg_decoration_manager_v1", 1).unwrap().requests,
         global => protocol::global(global).unwrap().requests,
     }
 }
@@ -260,13 +264,16 @@ fn fill(session: &mut Session, value: u8) {
     session.program_sent(&output.bytes).unwrap();
 }
 
-/// A program with one window full of 1s that waits for its next frame.
-fn start() -> (Session, Display) {
+fn new_session() -> Session {
     let mut greeting = [0; GREETING];
     greeting[..4].copy_from_slice(&LZ4.to_le_bytes());
-    let mut session = Session::new(Greeting::parse(greeting).unwrap());
+    Session::new(Greeting::parse(greeting).unwrap(), Rc::default())
+}
+
+/// A program with one window full of 1s that waits for its next frame.
+fn start() -> (Session, Display) {
+    let mut session = new_session();
     let mut display = Display::new(1);
-    assert!(!session.accepts_requests());
     session.attach();
     send(&mut session, &[(1, "wl_display", "get_registry", &[REGISTRY])]);
     settle(&mut session, &mut display);
@@ -634,4 +641,112 @@ fn scaled_window_keeps_its_size() {
     send(&mut session, &[(orphan, "wp_viewport", "destroy", &[])]);
     settle(&mut session, &mut display);
     assert_eq!(events(&mut session), [(1, 1, vec![orphan])]);
+}
+
+/// A program that has been offered everything in `OFFERED_ALONE`.
+fn start_alone() -> Session {
+    let mut session = new_session();
+    send(&mut session, &[(1, "wl_display", "get_registry", &[REGISTRY])]);
+    let offered: Vec<_> = events(&mut session).iter().map(|event| (event.0, event.1, event.2[0])).collect();
+    let all = 1..=protocol::OFFERED_ALONE.len() as u32;
+    assert_eq!(offered, all.map(|name| (REGISTRY, 0, name)).collect::<Vec<_>>());
+    session
+}
+
+fn bind_offered(session: &mut Session, interface: &str, id: u32) {
+    let (&(_, version), name) =
+        protocol::OFFERED_ALONE.iter().zip(1..).find(|((offered, _), _)| *offered == interface).unwrap();
+    let mut output = Output::default();
+    output.wayland(&bind(REGISTRY, name, interface, version, id), &[]);
+    session.program_sent(&output.bytes).unwrap();
+}
+
+#[test]
+fn program_starts_without_a_display() {
+    let (decorations, decoration, pool, buffer) = (9, 10, 11, 12);
+    let mut session = start_alone();
+    bind_offered(&mut session, "wl_compositor", COMPOSITOR);
+    bind_offered(&mut session, "wl_shm", SHM);
+    bind_offered(&mut session, "xdg_wm_base", WM_BASE);
+    assert_eq!(events(&mut session), [(SHM, 0, vec![0]), (SHM, 0, vec![1])]);
+    send(
+        &mut session,
+        &[
+            (COMPOSITOR, "wl_compositor", "create_surface", &[SURFACE]),
+            (WM_BASE, "xdg_wm_base", "get_xdg_surface", &[XDG_SURFACE, SURFACE]),
+            (XDG_SURFACE, "xdg_surface", "get_toplevel", &[TOPLEVEL]),
+        ],
+    );
+    // The display that comes later does not have this one.
+    bind_offered(&mut session, "zxdg_decoration_manager_v1", decorations);
+    send(
+        &mut session,
+        &[
+            (decorations, "zxdg_decoration_manager_v1", "get_toplevel_decoration", &[decoration, TOPLEVEL]),
+            (decoration, "zxdg_toplevel_decoration_v1", "set_mode", &[2]),
+            (SURFACE, "wl_surface", "commit", &[]),
+        ],
+    );
+    let configured = events(&mut session);
+    assert!(configured.contains(&(TOPLEVEL, 0, vec![0, 0, 0])), "{configured:?}");
+    let serial = &configured.iter().find(|event| event.0 == XDG_SURFACE).unwrap().2;
+    send(&mut session, &[(XDG_SURFACE, "xdg_surface", "ack_configure", serial)]);
+
+    let mut output = Output::default();
+    output.message(wire::OPEN_FILE, &[&words(&[FILE as u32, SIZE])]);
+    output.wayland(&build(SHM, requests_of("wl_shm"), "create_pool", &[pool, SIZE]), &[FILE]);
+    session.program_sent(&output.bytes).unwrap();
+    fill(&mut session, 1);
+    send(
+        &mut session,
+        &[
+            (pool, "wl_shm_pool", "create_buffer", &[buffer, 0, WIDTH, HEIGHT, WIDTH * 4, 0]),
+            (SURFACE, "wl_surface", "attach", &[buffer, 0, 0]),
+            (SURFACE, "wl_surface", "commit", &[]),
+        ],
+    );
+    events(&mut session);
+
+    let mut display = attach(&mut session, 40);
+    assert_eq!(display.shown.last(), Some(&Some(vec![1; SIZE as usize])));
+    assert!(display.objects.contains_key(&TOPLEVEL) && !display.objects.contains_key(&decoration));
+    let shown = events(&mut session);
+    assert!(shown.contains(&(TOPLEVEL, 0, vec![WIDTH, HEIGHT, 0])));
+    assert!(shown.contains(&(decoration, 0, vec![1])), "the program has to draw the title bar now");
+    // The program may go on using what the display lacks.
+    send(&mut session, &[(decoration, "zxdg_toplevel_decoration_v1", "destroy", &[])]);
+    settle(&mut session, &mut display);
+    assert_eq!(events(&mut session), [(1, 1, vec![decoration])]);
+
+    // Using more of it leaves no gap in the numbers that the display sees.
+    let (more, another) = (buffer + 1, buffer + 2);
+    bind_offered(&mut session, "zxdg_decoration_manager_v1", more);
+    send(&mut session, &[(COMPOSITOR, "wl_compositor", "create_surface", &[another])]);
+    settle(&mut session, &mut display);
+    assert_eq!(events(&mut session), []);
+    assert!(display.objects.contains_key(&another) && !display.objects.contains_key(&more));
+}
+
+#[test]
+fn screen_is_described_without_a_display() {
+    let (output, manager, logical) = (3, 4, 5);
+    let mut session = start_alone();
+    bind_offered(&mut session, "wl_output", output);
+    let described = events(&mut session);
+    assert!(described.contains(&(output, 1, vec![3, 3840, 2160, 60_000])), "{described:?}");
+    assert!(described.contains(&(output, 3, vec![2])));
+    assert_eq!(described.last(), Some(&(output, 2, vec![])));
+    bind_offered(&mut session, "zxdg_output_manager_v1", manager);
+    send(&mut session, &[(manager, "zxdg_output_manager_v1", "get_xdg_output", &[logical, output])]);
+    assert!(events(&mut session).contains(&(logical, 1, vec![1920, 1080])));
+}
+
+#[test]
+fn display_leaves_before_it_says_what_it_offers() {
+    let mut session = new_session();
+    session.attach();
+    send(&mut session, &[(1, "wl_display", "get_registry", &[REGISTRY])]);
+    assert_eq!(events(&mut session), []);
+    session.detach();
+    assert_eq!(events(&mut session).len(), protocol::OFFERED_ALONE.len());
 }

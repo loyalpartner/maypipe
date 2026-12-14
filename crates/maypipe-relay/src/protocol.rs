@@ -26,6 +26,33 @@ use wayland_server::{
 
 use crate::wire::{invalid, word, words};
 
+/// What we offer while there is no display: everything in `global`, in versions that displays
+/// usually have. The page lacks some of the last ones, which programs can do without.
+pub const OFFERED_ALONE: [(&str, u32); 12] = [
+    ("wl_compositor", 6),
+    ("wl_subcompositor", 1),
+    ("wl_shm", 1),
+    ("wl_data_device_manager", 3),
+    ("wl_seat", 9),
+    ("wl_output", 4), // xwayland-satellite needs the name, which older ones lack
+    ("xdg_wm_base", 5),
+    ("zwp_text_input_manager_v3", 1),
+    ("zxdg_decoration_manager_v1", 1),
+    ("zxdg_output_manager_v1", 3),
+    ("wp_cursor_shape_manager_v1", 1),
+    ("wp_viewporter", 1),
+];
+
+/// Whether windows can be shown without it.
+pub fn is_optional(global: &str) -> bool {
+    global.starts_with('z') || global.starts_with("wp_")
+}
+
+/// Whether a newer version only has more events, so that an older one can stand in for it.
+pub fn same_requests(global: &Interface, older: u32) -> bool {
+    global.requests.iter().all(|request| request.since <= older && request.child_interface.is_none())
+}
+
 /// Objects from here on are numbered by the display, all others by the program.
 pub const DISPLAY_IDS: u32 = 0xff00_0000;
 
@@ -56,6 +83,10 @@ pub fn display() -> &'static Interface {
         ])),
         c_ptr: None,
     })
+}
+
+pub fn registry() -> &'static Interface {
+    WlRegistry::interface()
 }
 
 /// What programs may use. Everything else is hidden, because we could not bring it back on another
@@ -185,11 +216,17 @@ pub fn build(id: u32, descs: &[MessageDesc], name: &str, args: &[u32]) -> Vec<u8
     [words(&[id, header]), words(args)].concat()
 }
 
+/// Text as an argument for `build`
+pub fn text(text: &str) -> Vec<u32> {
+    let mut bytes = [text.as_bytes(), b"\0"].concat();
+    let length = bytes.len() as u32;
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let words = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word));
+    std::iter::once(length).chain(words).collect()
+}
+
 /// `wl_registry.bind`
-pub fn bind(registry: u32, name: u32, interface: &str, version: u32, id: u32) -> Vec<u8> {
-    let mut text = [interface.as_bytes(), b"\0"].concat();
-    let length = text.len() as u32;
-    text.resize(text.len().next_multiple_of(4), 0);
-    let size = 24 + text.len() as u32;
-    [words(&[registry, size << 16, name, length]), text, words(&[version, id])].concat()
+pub fn bind(from: u32, name: u32, interface: &str, version: u32, id: u32) -> Vec<u8> {
+    let args = [&[name][..], &text(interface), &[version, id]].concat();
+    build(from, registry().requests, "bind", &args)
 }
