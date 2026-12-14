@@ -67,6 +67,8 @@ pub struct Session {
     pub(crate) next_temporary: u32,
     /// The current phase ends when this number is free again
     pub(crate) barrier: u32,
+    /// While restoring, the pool of each file
+    pub(crate) pools: HashMap<i32, u32>,
     /// Requests that clean up after restoring
     pub(crate) cleanup: Vec<Vec<u8>>,
     last_serial: u32,
@@ -109,6 +111,7 @@ impl Session {
             globals: Vec::new(),
             next_temporary: 0,
             barrier: 0,
+            pools: HashMap::new(),
             cleanup: Vec::new(),
             last_serial: 0,
         }
@@ -168,7 +171,7 @@ impl Session {
         let live = self.live();
         if kind == wire::OPEN_FILE {
             let content = RefCell::new(vec![0; word(body, 1)? as usize]);
-            self.files.insert(id, Rc::new(File { id, content }));
+            self.files.insert(id, Rc::new(File { id, content, unsent: Cell::new(false) }));
         } else if let Some(file) = self.files.get(&id) {
             let mut content = file.content.borrow_mut();
             if kind == wire::EXTEND_FILE {
@@ -176,6 +179,9 @@ impl Session {
             } else {
                 let compression = self.greeting.compression;
                 let (start, end) = wire::change(&mut content, kind, &body[4..], compression)?;
+                if live && file.unsent.take() {
+                    return self.to_display.fill(id, &content, 0, content.len(), compression);
+                }
                 if live && kind == wire::MOVE && !self.moves {
                     return self.to_display.fill(id, &content, start, end, compression);
                 }
@@ -240,6 +246,13 @@ impl Session {
         let forward = self.live() && on_display;
         let acknowledged = !self.follow(id, interface.name, &message);
         if forward && !acknowledged {
+            if let Some(Object { kind: Kind::Buffer(buffer), .. }) = self.objects.get(&message.uint(0)) {
+                if message.desc.name == "attach" && buffer.file.unsent.take() {
+                    let content = buffer.file.content.borrow();
+                    let compression = self.greeting.compression;
+                    self.to_display.fill(buffer.file.id, &content, 0, content.len(), compression)?;
+                }
+            }
             self.forward_request(&message, &files);
         } else if !forward {
             self.drop_pipes(&files);
@@ -592,7 +605,7 @@ impl Session {
                 }
                 wire::VERSION => self.moves = word(&body, 0)? == wire::MOVE_VERSION,
                 wire::ACK | wire::RESTART => {}
-                wire::CLOSE => return Err(io::Error::other("closed by the display")),
+                wire::CLOSE => return Err(io::ErrorKind::ConnectionAborted.into()),
                 _ => {
                     let id = word(&body, 0)? as i32;
                     if kind == wire::PIPE_END {

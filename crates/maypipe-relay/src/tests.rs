@@ -1,6 +1,6 @@
 //! A program and displays that check every number they are given, as real ones do.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wayland_server::backend::protocol::Interface;
 
@@ -37,6 +37,7 @@ struct Display {
     /// All numbers below this one have been used
     next: u32,
     files: BTreeMap<i32, Vec<u8>>,
+    claimed: BTreeSet<i32>,
     queue: Vec<i32>,
     pools: BTreeMap<u32, i32>,
     buffers: BTreeMap<u32, i32>,
@@ -59,6 +60,7 @@ impl Display {
             objects: BTreeMap::from([(1, protocol::display())]),
             next: 2,
             files: BTreeMap::new(),
+            claimed: BTreeSet::new(),
             queue: Vec::new(),
             pools: BTreeMap::new(),
             buffers: BTreeMap::new(),
@@ -85,7 +87,10 @@ impl Display {
         while let Some((kind, body)) = self.input.next().unwrap() {
             let id = word(&body, 0).unwrap() as i32;
             match kind {
-                wire::INJECT => self.queue.push(id),
+                wire::INJECT => {
+                    assert!(self.claimed.insert(id), "waypipe lets each file be claimed only once");
+                    self.queue.push(id);
+                }
                 wire::OPEN_FILE => {
                     assert!(self.files.insert(id, vec![0; word(&body, 1).unwrap() as usize]).is_none());
                 }
@@ -351,6 +356,41 @@ fn changes_without_a_display_are_shown_later() {
         assert_eq!(display.shown, [None, Some(vec![2; SIZE as usize])]);
         session.detach();
     }
+}
+
+#[test]
+fn buffers_share_the_pool_of_their_file() {
+    let (mut session, mut display) = start();
+    let (pool, first, second) = (POOL, 12, 13);
+    let mut output = Output::default();
+    output.message(wire::OPEN_FILE, &[&words(&[2, SIZE * 2])]);
+    output.wayland(&build(SHM, requests_of("wl_shm"), "create_pool", &[pool, SIZE * 2]), &[2]);
+    session.program_sent(&output.bytes).unwrap();
+    send(
+        &mut session,
+        &[
+            (pool, "wl_shm_pool", "create_buffer", &[first, 0, WIDTH, HEIGHT, WIDTH * 4, 0]),
+            (pool, "wl_shm_pool", "create_buffer", &[second, SIZE, WIDTH, HEIGHT, WIDTH * 4, 0]),
+        ],
+    );
+    let mut output = Output::default();
+    let size = SIZE as usize * 2;
+    output.fill(2, &vec![5; size], 0, size, Compression::Lz4).unwrap();
+    session.program_sent(&output.bytes).unwrap();
+    settle(&mut session, &mut display);
+    session.detach();
+    let mut display = attach(&mut session, 40);
+    assert_eq!(display.buffers[&first], 2);
+    assert_eq!(display.buffers[&second], 2);
+    assert_eq!(display.pools[&pool], 2);
+
+    // What nobody sees is sent when it is needed, with all of its content.
+    assert!(display.files[&2].iter().all(|&byte| byte == 0));
+    let show =
+        [(SURFACE, "wl_surface", "attach", &[second, 0, 0][..]), (SURFACE, "wl_surface", "commit", &[])];
+    send(&mut session, &show);
+    settle(&mut session, &mut display);
+    assert_eq!(display.shown.last(), Some(&Some(vec![5; SIZE as usize * 2])));
 }
 
 #[test]

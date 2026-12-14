@@ -18,8 +18,9 @@ use std::{
     env,
     io::{
         self,
-        ErrorKind::{BrokenPipe, ConnectionReset},
+        ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset},
     },
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
@@ -40,8 +41,11 @@ const CHUNK: usize = 256 * 1024;
 /// With more than this waiting to be sent, nothing further is read from the other side.
 const MAX_WAITING: usize = 1024 * 1024;
 const RETRY: Duration = Duration::from_millis(500);
-/// When the display ended the connection by itself, trying again at once is unlikely to help.
+/// After an error, trying again at once is unlikely to help.
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(5);
+/// How often to look for a new display while connected. When a laptop changes networks, it connects
+/// again long before its old connection is known to be dead.
+const CHECK: Duration = Duration::from_secs(1);
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
 #[tokio::main(flavor = "current_thread")]
@@ -50,7 +54,9 @@ async fn main() -> ExitCode {
     let [socket, display] = &args[..] else {
         eprintln!("Usage: maypipe-relay SOCKET DISPLAY_SOCKET");
         eprintln!("  SOCKET          created here, for waypipe --socket SOCKET server PROGRAM");
-        eprintln!("  DISPLAY_SOCKET  leads to waypipe client; it may come and go");
+        eprintln!(
+            "  DISPLAY_SOCKET  leads to waypipe client; it may come and go, and a new one replaces the old"
+        );
         return ExitCode::from(2);
     };
     match LocalSet::new().run_until(serve(socket, display)).await {
@@ -87,7 +93,9 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
     let mut session = Session::new(Greeting::parse(greeting)?);
     let (mut from_program, mut to_program) = program.split();
     let mut display: Option<UnixStream> = None;
+    let mut identity = None;
     let mut retry = Instant::now();
+    let mut next_check = retry;
     let (mut input, mut events) = (vec![0; CHUNK], vec![0; CHUNK]);
     loop {
         let Some(connected) = &mut display else {
@@ -101,6 +109,8 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
                 }
                 () = sleep_until(retry) => match UnixStream::connect(path).await {
                     Ok(stream) => {
+                        identity = socket_identity(path);
+                        next_check = Instant::now() + CHECK;
                         display = Some(stream);
                         session.attach();
                     }
@@ -126,7 +136,10 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
             read = from_display.read(&mut events), if session.to_program.bytes.len() < MAX_WAITING => match read {
                 Ok(0) => Some((RETRY, "disconnected".into())),
                 Ok(length) => {
-                    session.display_sent(&events[..length]).err().map(|err| (RETRY_AFTER_ERROR, err.to_string()))
+                    session.display_sent(&events[..length]).err().map(|err| match err.kind() {
+                        ConnectionAborted => (RETRY, "closed".into()),
+                        _ => (RETRY_AFTER_ERROR, err.to_string()),
+                    })
                 }
                 Err(err) => Some((RETRY, err.to_string())),
             },
@@ -139,6 +152,11 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
                     Err(err) => Some((RETRY, err.to_string())),
                 }
             }
+            () = sleep_until(next_check) => {
+                next_check = Instant::now() + CHECK;
+                let current = socket_identity(path);
+                (current.is_some() && current != identity).then(|| (Duration::ZERO, "replaced by a new one".into()))
+            }
         };
         if let Some((delay, reason)) = lost {
             eprintln!("program {id}: the display is gone: {reason}");
@@ -147,4 +165,8 @@ async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> 
             session.detach();
         }
     }
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|socket| (socket.dev(), socket.ino()))
 }

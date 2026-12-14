@@ -7,6 +7,8 @@
 
 use std::{collections::HashMap, io, rc::Rc};
 
+use wayland_server::backend::protocol::MessageDesc;
+
 use crate::{
     protocol::{self, bind, build, set_word, Message, DISPLAY_IDS},
     session::{Phase, Session},
@@ -26,6 +28,7 @@ impl Session {
             return;
         };
         self.phase = Phase::Preparing;
+        self.pools.clear();
         let last = self.objects.range(..DISPLAY_IDS).next_back().map_or(1, |(&id, _)| id);
         for id in 2..=last + 1 {
             self.ask(1, if id == registry { "get_registry" } else { "sync" }, &[id]);
@@ -92,11 +95,15 @@ impl Session {
             .collect();
         order.sort_unstable();
 
+        // Only what can be seen is sent now, the rest when the program uses it. It may as well drop
+        // it, and waypipe does not expect that while it is still unpacking the content.
         let mut files: HashMap<i32, Rc<File>> = self.files.clone();
+        files.values().for_each(|file| file.unsent.set(true));
         for object in self.objects.values() {
             if let Kind::Surface(surface) = &object.kind {
                 let pending = surface.pending.buffer.iter().flatten();
                 for buffer in surface.buffer.iter().chain(pending) {
+                    buffer.file.unsent.set(false);
                     files.insert(buffer.file.id, buffer.file.clone());
                 }
             }
@@ -105,7 +112,9 @@ impl Session {
             let content = file.content.borrow();
             let size = content.len();
             self.to_display.message(wire::OPEN_FILE, &[&words(&[file.id as u32, size as u32])]);
-            self.to_display.fill(file.id, &content, 0, size, self.greeting.compression)?;
+            if !file.unsent.get() {
+                self.to_display.fill(file.id, &content, 0, size, self.greeting.compression)?;
+            }
         }
 
         let mut substitutes = HashMap::new();
@@ -145,6 +154,7 @@ impl Session {
                 // It may have grown since.
                 set_word(&mut request, message.args[2].at, file.content.borrow().len() as u32);
                 attached.push(file.id);
+                self.pools.insert(file.id, id);
             }
             _ if message.desc.name == "bind" => {
                 let offered = self.display_global(message.uint(0));
@@ -182,9 +192,23 @@ impl Session {
         Ok(id)
     }
 
-    /// The pool it was created from may be gone, so it gets one of its own. Without an `id` it gets a
-    /// temporary one, which is returned.
+    /// Without an `id` it gets a temporary one, which is returned.
     fn create_buffer(&mut self, buffer: &Buffer, id: Option<u32>) -> io::Result<u32> {
+        let pool = self.pool(&buffer.file)?;
+        // New numbers have to be used in order.
+        let id = id.unwrap_or_else(|| self.temporary());
+        let [offset, width, height, stride, format] = buffer.layout;
+        let args = [id, offset, width, height, stride, format];
+        self.to_display.wayland(&build(pool, pool_requests(), "create_buffer", &args), &[]);
+        Ok(id)
+    }
+
+    /// The pool of a file. Programs usually destroy theirs early, and then we need one of our own.
+    /// waypipe only lets us use a file for one pool.
+    fn pool(&mut self, file: &File) -> io::Result<u32> {
+        if let Some(&pool) = self.pools.get(&file.id) {
+            return Ok(pool);
+        }
         let shm = self
             .objects
             .iter()
@@ -195,17 +219,12 @@ impl Session {
             None => self.bind_again("wl_shm", 1)?,
         };
         let pool = self.temporary();
-        let size = buffer.file.content.borrow().len() as u32;
-        let create_pool = protocol::global("wl_shm").unwrap().requests;
-        let pool_requests = create_pool[0].child_interface.unwrap().requests;
-        self.to_display.wayland(&build(shm, create_pool, "create_pool", &[pool, size]), &[buffer.file.id]);
-        // New numbers have to be used in order.
-        let id = id.unwrap_or_else(|| self.temporary());
-        let [offset, width, height, stride, format] = buffer.layout;
-        let args = [id, offset, width, height, stride, format];
-        self.to_display.wayland(&build(pool, pool_requests, "create_buffer", &args), &[]);
-        self.to_display.wayland(&build(pool, pool_requests, "destroy", &[]), &[]);
-        Ok(id)
+        let size = file.content.borrow().len() as u32;
+        let requests = protocol::global("wl_shm").unwrap().requests;
+        self.to_display.wayland(&build(shm, requests, "create_pool", &[pool, size]), &[file.id]);
+        self.cleanup.push(build(pool, pool_requests(), "destroy", &[]));
+        self.pools.insert(file.id, pool);
+        Ok(pool)
     }
 
     /// Everything that does not belong to the content of a surface.
@@ -337,9 +356,7 @@ impl Session {
     fn attach_buffer(&mut self, surface: u32, buffer: &Buffer) -> io::Result<()> {
         let id = if buffer.destroyed.get() {
             let id = self.create_buffer(buffer, None)?;
-            let shm = protocol::global("wl_shm").unwrap().requests;
-            let pool = shm[0].child_interface.unwrap().requests;
-            let requests = pool[0].child_interface.unwrap().requests;
+            let requests = pool_requests()[0].child_interface.unwrap().requests;
             self.cleanup.push(build(id, requests, "destroy", &[]));
             id
         } else {
@@ -373,4 +390,8 @@ impl Session {
         self.to_display.wayland(&build(id, requests, "destroy", &[]), &[]);
         Ok(())
     }
+}
+
+fn pool_requests() -> &'static [MessageDesc] {
+    protocol::global("wl_shm").unwrap().requests[0].child_interface.unwrap().requests
 }

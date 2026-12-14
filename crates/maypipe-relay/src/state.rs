@@ -66,6 +66,8 @@ pub enum Kind {
 pub struct File {
     pub id: i32,
     pub content: RefCell<Vec<u8>>,
+    /// The display has not been sent the content yet, because nothing shows it
+    pub unsent: Cell<bool>,
 }
 
 pub struct Buffer {
