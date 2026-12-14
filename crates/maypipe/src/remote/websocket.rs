@@ -270,8 +270,12 @@ impl Connection {
                     end = transfer(&mut tunnel, &mut socket, &address, &local.appearance) => end,
                     _ = &mut stop => {
                         // Say goodbye, or the remote side would keep the program waiting for us to
-                        // reconnect.
-                        let _ = timeout(GOODBYE, socket.close(Some(GOING))).await;
+                        // reconnect. Leaving before it has answered could discard the message.
+                        let goodbye = async {
+                            let _ = socket.close(Some(GOING)).await;
+                            while let Some(Ok(_)) = socket.next().await {}
+                        };
+                        let _ = timeout(GOODBYE, goodbye).await;
                         return Ok(());
                     }
                 };
