@@ -30,6 +30,16 @@ const FRAME: u32 = 11;
 
 const FILE: i32 = 1;
 
+/// Named from `Display::first_name` on
+const OFFERED: [&str; 6] = [
+    "wl_compositor",
+    "wl_shm",
+    "xdg_wm_base",
+    "wl_seat",
+    "wl_data_device_manager",
+    "zwp_text_input_manager_v3",
+];
+
 struct Display {
     input: Input,
     greeted: bool,
@@ -133,8 +143,7 @@ impl Display {
                 self.delete(first, output);
             }
             ("wl_display", "get_registry") => {
-                for (index, name) in ["wl_compositor", "wl_shm", "xdg_wm_base", "unknown"].iter().enumerate()
-                {
+                for (index, name) in OFFERED.iter().chain(&["unknown"]).enumerate() {
                     let mut text = [name.as_bytes(), b"\0"].concat();
                     let length = text.len() as u32;
                     text.resize(text.len().next_multiple_of(4), 0);
@@ -144,8 +153,7 @@ impl Display {
                 }
             }
             ("wl_registry", "bind") => {
-                let names = ["wl_compositor", "wl_shm", "xdg_wm_base"];
-                assert_eq!(names[(first - self.first_name) as usize], message.text(1));
+                assert_eq!(OFFERED[(first - self.first_name) as usize], message.text(1));
             }
             ("wl_shm", "create_pool") => _ = self.pools.insert(first, self.queue.remove(0)),
             ("wl_shm_pool", "create_buffer") => _ = self.buffers.insert(first, self.pools[&id]),
@@ -170,7 +178,9 @@ impl Display {
 
     fn delete(&mut self, id: u32, output: &mut Output) {
         self.objects.remove(&id);
-        self.send(output, 1, "delete_id", &[id]);
+        if id < protocol::DISPLAY_IDS {
+            self.send(output, 1, "delete_id", &[id]);
+        }
     }
 
     fn configure(&mut self, output: &mut Output) {
@@ -214,6 +224,9 @@ fn requests_of(interface: &str) -> &'static [wayland_server::backend::protocol::
         "wl_display" => protocol::display().requests,
         "wl_surface" => child("wl_compositor", 0).unwrap().requests,
         "wl_shm_pool" => child("wl_shm", 0).unwrap().requests,
+        "zwp_text_input_v3" => child("zwp_text_input_manager_v3", 1).unwrap().requests,
+        "wl_data_source" => child("wl_data_device_manager", 0).unwrap().requests,
+        "wl_data_device" => child("wl_data_device_manager", 1).unwrap().requests,
         "wl_buffer" => child("wl_shm", 0).unwrap().requests[0].child_interface.unwrap().requests,
         "xdg_surface" => child("xdg_wm_base", 2).unwrap().requests,
         "xdg_toplevel" => child("xdg_wm_base", 2).unwrap().requests[1].child_interface.unwrap().requests,
@@ -255,7 +268,7 @@ fn start() -> (Session, Display) {
     session.attach();
     send(&mut session, &[(1, "wl_display", "get_registry", &[REGISTRY])]);
     settle(&mut session, &mut display);
-    assert_eq!(events(&mut session).len(), 3, "unknown globals are hidden");
+    assert_eq!(events(&mut session).len(), OFFERED.len(), "unknown globals are hidden");
 
     let mut output = Output::default();
     for (name, interface, id) in
@@ -445,4 +458,146 @@ fn errors_of_the_display_end_only_its_connection() {
     assert!(session.display_sent(&output.bytes).unwrap_err().to_string().contains("bad"));
     session.detach();
     attach(&mut session, 40);
+}
+
+// More objects of the program
+const SEAT: u32 = 12;
+const DATA_MANAGER: u32 = 13;
+const TEXT_MANAGER: u32 = 14;
+const DATA_DEVICE: u32 = 15;
+const TEXT_INPUT: u32 = 16;
+const COPIED: u32 = 17;
+const UNUSED: u32 = 18;
+
+/// The program can also enter text, and has copied something.
+fn start_with_input() -> (Session, Display) {
+    let (mut session, mut display) = start();
+    let mut output = Output::default();
+    let globals =
+        [(4, "wl_seat", SEAT), (5, "wl_data_device_manager", DATA_MANAGER), (6, OFFERED[5], TEXT_MANAGER)];
+    for (name, interface, id) in globals {
+        output.wayland(&bind(REGISTRY, name, interface, 1, id), &[]);
+    }
+    session.program_sent(&output.bytes).unwrap();
+    let text = [2, u32::from_le_bytes(*b"t\0\0\0")];
+    send(
+        &mut session,
+        &[
+            (DATA_MANAGER, "wl_data_device_manager", "get_data_device", &[DATA_DEVICE, SEAT]),
+            (TEXT_MANAGER, "zwp_text_input_manager_v3", "get_text_input", &[TEXT_INPUT, SEAT]),
+            (DATA_MANAGER, "wl_data_device_manager", "create_data_source", &[COPIED]),
+            (COPIED, "wl_data_source", "offer", &text),
+            (DATA_DEVICE, "wl_data_device", "set_selection", &[COPIED, 1]),
+            (DATA_MANAGER, "wl_data_device_manager", "create_data_source", &[UNUSED]),
+            (UNUSED, "wl_data_source", "offer", &text),
+        ],
+    );
+    settle(&mut session, &mut display);
+    events(&mut session);
+    (session, display)
+}
+
+fn display_sends(session: &mut Session, display: &Display, id: u32, event: &str, args: &[u32]) {
+    let mut output = Output::default();
+    display.send(&mut output, id, event, args);
+    session.display_sent(&output.bytes).unwrap();
+}
+
+#[test]
+fn text_is_accepted_after_reconnecting() {
+    const LEAVE: u32 = 1;
+    const DONE: u32 = 5;
+    let commit = |session: &mut Session| {
+        send(session, &[(TEXT_INPUT, "zwp_text_input_v3", "commit", &[])]);
+    };
+    let (mut session, mut display) = start_with_input();
+    display_sends(&mut session, &display, TEXT_INPUT, "enter", &[SURFACE]);
+    commit(&mut session);
+    commit(&mut session);
+    settle(&mut session, &mut display);
+    events(&mut session);
+    display_sends(&mut session, &display, TEXT_INPUT, "done", &[2]);
+    assert_eq!(events(&mut session), [(TEXT_INPUT, DONE, vec![2])]);
+
+    session.detach();
+    assert!(events(&mut session).contains(&(TEXT_INPUT, LEAVE, vec![SURFACE])));
+    commit(&mut session); // in answer to that
+    for (first_name, total) in [(40, 4), (50, 5)] {
+        let mut display = attach(&mut session, first_name);
+        commit(&mut session);
+        settle(&mut session, &mut display);
+        events(&mut session);
+        // This display has only seen one, but the program counts all of them.
+        display_sends(&mut session, &display, TEXT_INPUT, "done", &[1]);
+        assert_eq!(events(&mut session), [(TEXT_INPUT, DONE, vec![total])]);
+        session.detach();
+    }
+}
+
+#[test]
+fn copied_content_does_not_replace_newer_one() {
+    const SELECTION: u32 = 5;
+    const CANCELLED: u32 = 2;
+    let (mut session, _) = start_with_input();
+    session.detach();
+    let received = events(&mut session);
+    assert!(received.contains(&(COPIED, CANCELLED, vec![])));
+    assert!(received.contains(&(DATA_DEVICE, SELECTION, vec![0])));
+    let mut display = attach(&mut session, 40);
+    assert!(!display.objects.contains_key(&COPIED));
+    assert!(display.objects.contains_key(&UNUSED));
+    // The program gets rid of what was cancelled, and the number is free at once.
+    events(&mut session);
+    send(&mut session, &[(COPIED, "wl_data_source", "destroy", &[])]);
+    settle(&mut session, &mut display);
+    assert_eq!(events(&mut session), [(1, 1, vec![COPIED])]);
+}
+
+#[test]
+fn offers_of_each_display_have_their_own_numbers() {
+    use protocol::DISPLAY_IDS;
+    const DATA_OFFER: u32 = 0;
+    const SELECTION: u32 = 5;
+    let (mut session, mut display) = start_with_input();
+    let offer = |session: &mut Session, display: &mut Display| {
+        let interface =
+            protocol::global("wl_data_device_manager").unwrap().requests[1].child_interface.unwrap();
+        display.objects.insert(DISPLAY_IDS, interface.events[0].child_interface.unwrap());
+        display_sends(session, display, DATA_DEVICE, "data_offer", &[DISPLAY_IDS]);
+        display_sends(session, display, DATA_DEVICE, "selection", &[DISPLAY_IDS]);
+    };
+    offer(&mut session, &mut display);
+    let expected = |id| [(DATA_DEVICE, DATA_OFFER, vec![id]), (DATA_DEVICE, SELECTION, vec![id])];
+    assert_eq!(events(&mut session), expected(DISPLAY_IDS));
+    session.detach();
+    let mut display = attach(&mut session, 40);
+    events(&mut session);
+    // The program still has the earlier one.
+    offer(&mut session, &mut display);
+    assert_eq!(events(&mut session), expected(DISPLAY_IDS + 1));
+
+    // It pastes from the new one, under the display's own number, and destroys the old one.
+    let offers = display.objects[&DISPLAY_IDS].requests;
+    let mut output = Output::default();
+    output.wayland(&build(DISPLAY_IDS, offers, "destroy", &[]), &[]);
+    output.wayland(&build(DISPLAY_IDS + 1, offers, "destroy", &[]), &[]);
+    session.program_sent(&output.bytes).unwrap();
+    settle(&mut session, &mut display);
+    assert!(!display.objects.contains_key(&DISPLAY_IDS));
+}
+
+#[test]
+fn several_registries_are_restored() {
+    let (mut session, mut display) = start();
+    let second = POOL; // its number is free
+    send(&mut session, &[(1, "wl_display", "get_registry", &[second])]);
+    settle(&mut session, &mut display);
+    let announced = events(&mut session);
+    assert!(announced.len() == OFFERED.len() && announced.iter().all(|event| event.0 == second));
+    session.detach();
+    events(&mut session);
+    let display = attach(&mut session, 40);
+    assert_eq!(display.objects[&second].name, "wl_registry");
+    // The program already knows what there is.
+    assert!(events(&mut session).iter().all(|event| event.0 != second && event.0 != REGISTRY));
 }

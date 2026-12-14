@@ -2,9 +2,12 @@
 
 use std::{io, sync::OnceLock};
 
-use wayland_protocols::xdg::{
-    decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-    shell::server::xdg_wm_base::XdgWmBase,
+use wayland_protocols::{
+    wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    xdg::{
+        decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        shell::server::xdg_wm_base::XdgWmBase,
+    },
 };
 use wayland_server::{
     backend::protocol::{AllowNull, ArgumentType, Interface, MessageDesc},
@@ -62,6 +65,7 @@ pub fn global(name: &str) -> Option<&'static Interface> {
         WlDataDeviceManager::interface(),
         XdgWmBase::interface(),
         ZxdgDecorationManagerV1::interface(),
+        ZwpTextInputManagerV3::interface(),
     ];
     known.into_iter().find(|interface| interface.name == name)
 }

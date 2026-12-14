@@ -12,7 +12,7 @@ use wayland_server::backend::protocol::Interface;
 
 use crate::{
     protocol::{self, build, file_count, opcode, set_word, split, Arg, Message, DISPLAY_IDS},
-    state::{is_setting, Buffer, File, Kind, Object, Parent, Surface, XdgSurface},
+    state::{is_setting, Buffer, File, Kind, Object, Parent, Surface, TextInput, XdgSurface},
     wire::{self, invalid, word, words, Greeting, Input, Output},
 };
 
@@ -357,6 +357,8 @@ impl Session {
                 }
             }
             "wl_keyboard" | "wl_pointer" | "wl_data_device" => Kind::Focus(None),
+            "zwp_text_input_v3" => Kind::TextInput(TextInput::default()),
+            "wl_data_source" => Kind::Source { offers: Vec::new(), copied: false },
             _ => Kind::Other,
         })
     }
@@ -390,6 +392,14 @@ impl Session {
         }
         match (&mut object.kind, name) {
             (Kind::Region(requests), "add" | "subtract") => requests.push(request),
+            (Kind::Source { offers, .. }, "offer") => offers.push(request),
+            (Kind::TextInput(input), "commit") => input.commits = input.commits.wrapping_add(1),
+            (Kind::Focus(_), "set_selection") => {
+                let source = self.objects.get_mut(&message.uint(0));
+                if let Some(Object { kind: Kind::Source { copied, .. }, .. }) = source {
+                    *copied = true;
+                }
+            }
             (Kind::Surface(surface), _) => {
                 let pending = &mut surface.pending;
                 match name {
@@ -461,7 +471,7 @@ impl Session {
                 self.send(message.uint(0), "configure", &[SERVER_SIDE]);
             }
             ("zxdg_toplevel_decoration_v1", "set_mode") => self.send(id, "configure", &[message.uint(0)]),
-            ("wl_data_device", "start_drag") if message.uint(0) != 0 => {
+            ("wl_data_device", "start_drag" | "set_selection") if message.uint(0) != 0 => {
                 self.send(message.uint(0), "cancelled", &[]);
             }
             _ => {}
@@ -661,7 +671,8 @@ impl Session {
         let Some(object) = self.objects.get(&id) else { return Ok(()) };
         let (interface, version, order) = (object.interface, object.version, object.order);
         let registry = matches!(object.kind, Kind::Registry);
-        if self.phase == Phase::Preparing && !registry {
+        // Except for one registry, the numbers are only being used up.
+        if self.phase == Phase::Preparing && self.registries().next() != Some(id) {
             return Ok(());
         }
         let message = Message::parse(raw, interface.events)?;
@@ -786,6 +797,12 @@ impl Session {
                 *focus = Some(message.uint(1));
             }
             (Kind::Focus(focus), "leave") => *focus = None,
+            (Kind::TextInput(input), "enter") => input.focus = Some(message.uint(0)),
+            (Kind::TextInput(input), "leave") => input.focus = None,
+            (Kind::TextInput(input), "done") => {
+                let commits = message.uint(0).wrapping_add(input.earlier);
+                set_word(raw, message.args[0].at, commits);
+            }
             (Kind::Toplevel { xdg_surface, size, states }, "configure") => {
                 let xdg_surface = *xdg_surface;
                 let new_size = (message.uint(0), message.uint(1));
@@ -845,6 +862,18 @@ impl Session {
                 Kind::Focus(focus) => {
                     let focus = focus.take();
                     self.leave(id, interface, version, focus);
+                }
+                Kind::TextInput(input) => {
+                    let focus = input.focus.take();
+                    if let Some(surface) = focus.filter(|surface| self.objects.contains_key(surface)) {
+                        self.send(id, "leave", &[surface]);
+                    }
+                }
+                // What was copied is already on the other machine, and may be outdated by the time
+                // the next display is there.
+                Kind::Source { copied: true, .. } if object.on_display => {
+                    object.on_display = false;
+                    self.send(id, "cancelled", &[]);
                 }
                 Kind::Surface(surface) => {
                     let outputs = std::mem::take(&mut surface.outputs);

@@ -60,6 +60,23 @@ pub enum Kind {
     },
     /// A keyboard, pointer or drag, with the surface it is on
     Focus(Option<u32>),
+    TextInput(TextInput),
+    /// Something to copy or drag, with the requests that name its formats
+    Source {
+        offers: Vec<Vec<u8>>,
+        /// It is, or was, on the clipboard
+        copied: bool,
+    },
+}
+
+/// `zwp_text_input_v3`. Text from the input method carries the number of commits the display has
+/// seen, and programs ignore it if that is not how many they made.
+#[derive(Default)]
+pub struct TextInput {
+    pub focus: Option<u32>,
+    pub commits: u32,
+    /// How many of them were before the current display
+    pub earlier: u32,
 }
 
 /// Shared memory. Holds what the program last sent, so that windows can be shown again.

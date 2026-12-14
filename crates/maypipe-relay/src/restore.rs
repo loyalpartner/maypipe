@@ -117,6 +117,11 @@ impl Session {
             }
         }
 
+        for object in self.objects.values_mut() {
+            if let Kind::TextInput(input) = &mut object.kind {
+                input.earlier = input.commits;
+            }
+        }
         let mut substitutes = HashMap::new();
         for &(_, id) in &order {
             if Some(id) != first_registry {
@@ -233,6 +238,7 @@ impl Session {
         let mut requests: Vec<Vec<u8>> = object.settings.values().cloned().collect();
         match &object.kind {
             Kind::Region(shape) => requests.extend(shape.iter().cloned()),
+            Kind::Source { offers, .. } => requests.extend(offers.iter().cloned()),
             Kind::Surface(surface) if !surface.stack.is_empty() => {
                 let stack = surface.stack.clone();
                 let own = stack.iter().position(|&surface| surface == id).unwrap_or(0);
