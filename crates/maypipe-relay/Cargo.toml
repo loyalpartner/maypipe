@@ -1,0 +1,14 @@
+[package]
+name = "maypipe-relay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Keeps remote Wayland programs running while no display is connected"
+
+[dependencies]
+bytes = "1"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time"] }
+wayland-protocols = { version = "0.32", features = ["server", "unstable"] }
+wayland-server = "0.31"
+zstd = { version = "0.14.5", default-features = false }

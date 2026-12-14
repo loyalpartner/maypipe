@@ -1,0 +1,141 @@
+//! Keeps remote Wayland programs running while no display is connected.
+//!
+//! It sits between the two ends of waypipe: `waypipe server`, next to the programs, connects to our
+//! socket, and we connect to the socket that leads to `waypipe client` on the other machine. While
+//! that one is there, messages pass through and we remember the windows. When it goes away we take
+//! its place, so that programs notice nothing but a window nobody looks at. Once it is back, we show
+//! all windows on it again.
+
+mod protocol;
+mod restore;
+mod session;
+mod state;
+mod wire;
+
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    rc::Rc,
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    task::LocalSet,
+    time::{sleep_until, timeout, Instant},
+};
+
+use session::Session;
+use wire::{Greeting, GREETING};
+
+const CHUNK: usize = 256 * 1024;
+/// With more than this waiting to be sent, nothing further is read from the other side.
+const MAX_WAITING: usize = 1024 * 1024;
+const RETRY: Duration = Duration::from_millis(500);
+/// When the display ended the connection by itself, trying again at once is unlikely to help.
+const RETRY_AFTER_ERROR: Duration = Duration::from_secs(5);
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
+    let [socket, display] = &args[..] else {
+        eprintln!("Usage: maypipe-relay SOCKET DISPLAY_SOCKET");
+        eprintln!("  SOCKET          created here, for waypipe --socket SOCKET server PROGRAM");
+        eprintln!("  DISPLAY_SOCKET  leads to waypipe client; it may come and go");
+        return ExitCode::from(2);
+    };
+    match LocalSet::new().run_until(serve(socket, display)).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("maypipe-relay: {}: {err}", socket.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(socket: &Path, display: &Path) -> io::Result<()> {
+    let listener = UnixListener::bind(socket)?;
+    let display: Rc<Path> = display.into();
+    for id in 1.. {
+        let (program, _) = listener.accept().await?;
+        let display = display.clone();
+        tokio::task::spawn_local(async move {
+            if let Err(err) = relay(id, program, &display).await {
+                eprintln!("program {id}: {err}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Serves one program until it ends.
+async fn relay(id: u32, mut program: UnixStream, path: &Path) -> io::Result<()> {
+    let mut greeting = [0; GREETING];
+    program.read_exact(&mut greeting).await?;
+    let mut session = Session::new(Greeting::parse(greeting)?);
+    let (mut from_program, mut to_program) = program.split();
+    let mut display: Option<UnixStream> = None;
+    let mut retry = Instant::now();
+    let (mut input, mut events) = (vec![0; CHUNK], vec![0; CHUNK]);
+    loop {
+        let Some(connected) = &mut display else {
+            tokio::select! {
+                read = from_program.read(&mut input), if session.accepts_requests() => match read? {
+                    0 => return Ok(()),
+                    length => session.program_sent(&input[..length])?,
+                },
+                sent = to_program.write(&session.to_program.bytes), if !session.to_program.bytes.is_empty() => {
+                    session.to_program.sent(sent?);
+                }
+                () = sleep_until(retry) => match UnixStream::connect(path).await {
+                    Ok(stream) => {
+                        display = Some(stream);
+                        session.attach();
+                    }
+                    Err(_) => retry = Instant::now() + RETRY,
+                },
+            }
+            continue;
+        };
+        let (mut from_display, mut to_display) = connected.split();
+        let room = session.to_display.bytes.len() < MAX_WAITING;
+        let lost = tokio::select! {
+            read = from_program.read(&mut input), if room && session.accepts_requests() => match read? {
+                0 => {
+                    let _ = timeout(LAST_WORDS, to_display.write_all(&session.to_display.bytes)).await;
+                    return Ok(());
+                }
+                length => session.program_sent(&input[..length]).map(|()| None)?,
+            },
+            sent = to_program.write(&session.to_program.bytes), if !session.to_program.bytes.is_empty() => {
+                session.to_program.sent(sent?);
+                None
+            }
+            read = from_display.read(&mut events), if session.to_program.bytes.len() < MAX_WAITING => match read {
+                Ok(0) => Some((RETRY, "disconnected".into())),
+                Ok(length) => {
+                    session.display_sent(&events[..length]).err().map(|err| (RETRY_AFTER_ERROR, err.to_string()))
+                }
+                Err(err) => Some((RETRY, err.to_string())),
+            },
+            sent = to_display.write(&session.to_display.bytes), if !session.to_display.bytes.is_empty() => {
+                match sent {
+                    Ok(length) => {
+                        session.to_display.sent(length);
+                        None
+                    }
+                    Err(err) => Some((RETRY, err.to_string())),
+                }
+            }
+        };
+        if let Some((delay, reason)) = lost {
+            eprintln!("program {id}: the display is gone: {reason}");
+            display = None;
+            retry = Instant::now() + delay;
+            session.detach();
+        }
+    }
+}
