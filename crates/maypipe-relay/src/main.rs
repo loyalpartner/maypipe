@@ -10,10 +10,16 @@ mod protocol;
 mod restore;
 mod session;
 mod state;
+#[cfg(test)]
+mod tests;
 mod wire;
 
 use std::{
-    env, io,
+    env,
+    io::{
+        self,
+        ErrorKind::{BrokenPipe, ConnectionReset},
+    },
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
@@ -63,8 +69,11 @@ async fn serve(socket: &Path, display: &Path) -> io::Result<()> {
         let (program, _) = listener.accept().await?;
         let display = display.clone();
         tokio::task::spawn_local(async move {
-            if let Err(err) = relay(id, program, &display).await {
-                eprintln!("program {id}: {err}");
+            match relay(id, program, &display).await {
+                // The usual end: it left while something was still on its way to it.
+                Err(err) if matches!(err.kind(), ConnectionReset | BrokenPipe) => {}
+                Err(err) => eprintln!("program {id}: {err}"),
+                Ok(()) => {}
             }
         });
     }

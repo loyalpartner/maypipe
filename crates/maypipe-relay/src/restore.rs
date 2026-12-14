@@ -41,6 +41,7 @@ impl Session {
             Phase::Preparing => {
                 self.phase = Phase::Restoring;
                 self.restore()?;
+                eprintln!("showing windows again: {} KB", self.to_display.bytes.len() / 1024);
                 self.wait();
             }
             Phase::Restoring => self.settle(),
@@ -132,7 +133,7 @@ impl Session {
             Kind::Callback { .. } => return Ok(()), // belongs to a commit
             Kind::Buffer(buffer) => {
                 let buffer = buffer.clone();
-                return self.create_buffer(&buffer, id);
+                return self.create_buffer(&buffer, Some(id)).map(|_| ());
             }
             _ => {}
         }
@@ -181,8 +182,9 @@ impl Session {
         Ok(id)
     }
 
-    /// The pool it was created from may be gone, so it gets one of its own.
-    fn create_buffer(&mut self, buffer: &Buffer, id: u32) -> io::Result<()> {
+    /// The pool it was created from may be gone, so it gets one of its own. Without an `id` it gets a
+    /// temporary one, which is returned.
+    fn create_buffer(&mut self, buffer: &Buffer, id: Option<u32>) -> io::Result<u32> {
         let shm = self
             .objects
             .iter()
@@ -197,11 +199,13 @@ impl Session {
         let create_pool = protocol::global("wl_shm").unwrap().requests;
         let pool_requests = create_pool[0].child_interface.unwrap().requests;
         self.to_display.wayland(&build(shm, create_pool, "create_pool", &[pool, size]), &[buffer.file.id]);
+        // New numbers have to be used in order.
+        let id = id.unwrap_or_else(|| self.temporary());
         let [offset, width, height, stride, format] = buffer.layout;
         let args = [id, offset, width, height, stride, format];
         self.to_display.wayland(&build(pool, pool_requests, "create_buffer", &args), &[]);
         self.to_display.wayland(&build(pool, pool_requests, "destroy", &[]), &[]);
-        Ok(())
+        Ok(id)
     }
 
     /// Everything that does not belong to the content of a surface.
@@ -332,8 +336,7 @@ impl Session {
 
     fn attach_buffer(&mut self, surface: u32, buffer: &Buffer) -> io::Result<()> {
         let id = if buffer.destroyed.get() {
-            let id = self.temporary();
-            self.create_buffer(buffer, id)?;
+            let id = self.create_buffer(buffer, None)?;
             let shm = protocol::global("wl_shm").unwrap().requests;
             let pool = shm[0].child_interface.unwrap().requests;
             let requests = pool[0].child_interface.unwrap().requests;

@@ -1,0 +1,408 @@
+//! A program and displays that check every number they are given, as real ones do.
+
+use std::collections::BTreeMap;
+
+use wayland_server::backend::protocol::Interface;
+
+use crate::{
+    protocol::{self, bind, build, split, Message},
+    session::Session,
+    wire::{self, word, words, Compression, Greeting, Input, Output, GREETING},
+};
+
+const LZ4: u32 = 1 << 16 | 0xf << 3 | 2 << 8;
+
+const WIDTH: u32 = 4;
+const HEIGHT: u32 = 2;
+const SIZE: u32 = WIDTH * HEIGHT * 4;
+
+// The program's objects
+const REGISTRY: u32 = 2;
+const COMPOSITOR: u32 = 3;
+const SHM: u32 = 4;
+const WM_BASE: u32 = 5;
+const SURFACE: u32 = 6;
+const XDG_SURFACE: u32 = 7;
+const TOPLEVEL: u32 = 8;
+const POOL: u32 = 9;
+const BUFFER: u32 = 10;
+const FRAME: u32 = 11;
+
+const FILE: i32 = 1;
+
+struct Display {
+    input: Input,
+    greeted: bool,
+    objects: BTreeMap<u32, &'static Interface>,
+    /// All numbers below this one have been used
+    next: u32,
+    files: BTreeMap<i32, Vec<u8>>,
+    queue: Vec<i32>,
+    pools: BTreeMap<u32, i32>,
+    buffers: BTreeMap<u32, i32>,
+    attached: Option<u32>,
+    /// The content of the window after each commit
+    shown: Vec<Option<Vec<u8>>>,
+    title: String,
+    frames: Vec<u32>,
+    last_serial: u32,
+    acknowledged: Vec<u32>,
+    /// Names of globals start here, so that they differ between displays
+    first_name: u32,
+}
+
+impl Display {
+    fn new(first_name: u32) -> Self {
+        Self {
+            input: Input::default(),
+            greeted: false,
+            objects: BTreeMap::from([(1, protocol::display())]),
+            next: 2,
+            files: BTreeMap::new(),
+            queue: Vec::new(),
+            pools: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            attached: None,
+            shown: Vec::new(),
+            title: String::new(),
+            frames: Vec::new(),
+            last_serial: first_name * 100,
+            acknowledged: Vec::new(),
+            first_name,
+        }
+    }
+
+    fn send(&self, output: &mut Output, id: u32, event: &str, args: &[u32]) {
+        output.wayland(&build(id, self.objects[&id].events, event, args), &[]);
+    }
+
+    /// Handles everything the relay has sent, and returns the answer.
+    fn receive(&mut self, data: &[u8]) -> Vec<u8> {
+        let data = if self.greeted { data } else { &data[GREETING..] };
+        self.greeted = true;
+        self.input.extend(data);
+        let mut output = Output::default();
+        while let Some((kind, body)) = self.input.next().unwrap() {
+            let id = word(&body, 0).unwrap() as i32;
+            match kind {
+                wire::INJECT => self.queue.push(id),
+                wire::OPEN_FILE => {
+                    assert!(self.files.insert(id, vec![0; word(&body, 1).unwrap() as usize]).is_none());
+                }
+                wire::FILL => {
+                    let file = self.files.get_mut(&id).unwrap();
+                    wire::change(file, kind, &body[4..], Compression::Lz4).unwrap();
+                }
+                wire::PROTOCOL => {
+                    for message in split(&body) {
+                        self.request(message.unwrap(), &mut output);
+                    }
+                }
+                _ => panic!("unexpected message {kind}"),
+            }
+        }
+        output.bytes.to_vec()
+    }
+
+    fn request(&mut self, raw: &[u8], output: &mut Output) {
+        let id = word(raw, 0).unwrap();
+        let interface = *self.objects.get(&id).unwrap_or_else(|| panic!("unknown object {id}"));
+        let message = Message::parse(raw, interface.requests).unwrap();
+        for arg in message.objects() {
+            assert!(
+                self.objects.contains_key(&arg.value),
+                "{} refers to a missing object",
+                message.desc.name
+            );
+        }
+        if let Some(new) = message.new_object() {
+            let child = message.desc.child_interface.or_else(|| protocol::global(message.text(1)));
+            assert!(new.value <= self.next, "{} skips numbers", message.desc.name);
+            assert!(self.objects.insert(new.value, child.unwrap()).is_none(), "{} is in use", new.value);
+            self.next = self.next.max(new.value + 1);
+        }
+        let first = message.uint(0);
+        match (interface.name, message.desc.name) {
+            ("wl_display", "sync") => {
+                self.send(output, first, "done", &[0]);
+                self.delete(first, output);
+            }
+            ("wl_display", "get_registry") => {
+                for (index, name) in ["wl_compositor", "wl_shm", "xdg_wm_base", "unknown"].iter().enumerate()
+                {
+                    let mut text = [name.as_bytes(), b"\0"].concat();
+                    let length = text.len() as u32;
+                    text.resize(text.len().next_multiple_of(4), 0);
+                    let head =
+                        words(&[first, (20 + text.len() as u32) << 16, self.first_name + index as u32]);
+                    output.wayland(&[head, words(&[length]), text, words(&[4])].concat(), &[]);
+                }
+            }
+            ("wl_registry", "bind") => {
+                let names = ["wl_compositor", "wl_shm", "xdg_wm_base"];
+                assert_eq!(names[(first - self.first_name) as usize], message.text(1));
+            }
+            ("wl_shm", "create_pool") => _ = self.pools.insert(first, self.queue.remove(0)),
+            ("wl_shm_pool", "create_buffer") => _ = self.buffers.insert(first, self.pools[&id]),
+            ("xdg_toplevel", "set_title") => self.title = message.text(0).into(),
+            ("xdg_surface", "ack_configure") => self.acknowledged.push(first),
+            ("wl_surface", "attach") => self.attached = Some(first),
+            ("wl_surface", "frame") => self.frames.push(first),
+            ("wl_surface", "commit") => {
+                if let Some(buffer) = self.attached.take() {
+                    self.shown.push(Some(self.files[&self.buffers[&buffer]].clone()));
+                } else {
+                    self.shown.push(None);
+                    self.configure(output);
+                }
+            }
+            _ => {}
+        }
+        if message.desc.is_destructor {
+            self.delete(id, output);
+        }
+    }
+
+    fn delete(&mut self, id: u32, output: &mut Output) {
+        self.objects.remove(&id);
+        self.send(output, 1, "delete_id", &[id]);
+    }
+
+    fn configure(&mut self, output: &mut Output) {
+        self.last_serial += 1;
+        self.send(output, TOPLEVEL, "configure", &[0, 0, 0]);
+        self.send(output, XDG_SURFACE, "configure", &[self.last_serial]);
+    }
+
+    fn finish_frame(&mut self) -> Vec<u8> {
+        let mut output = Output::default();
+        for frame in std::mem::take(&mut self.frames) {
+            self.send(&mut output, frame, "done", &[0]);
+            self.delete(frame, &mut output);
+        }
+        output.bytes.to_vec()
+    }
+}
+
+/// Passes messages back and forth until both are quiet.
+fn settle(session: &mut Session, display: &mut Display) {
+    while !session.to_display.bytes.is_empty() {
+        let data = session.to_display.bytes.to_vec();
+        session.to_display.sent(data.len());
+        session.display_sent(&display.receive(&data)).unwrap();
+    }
+}
+
+/// Sends requests of the program, given by object, interface, name and arguments.
+fn send(session: &mut Session, requests: &[(u32, &str, &str, &[u32])]) {
+    let mut output = Output::default();
+    for &(id, interface, name, args) in requests {
+        output.wayland(&build(id, requests_of(interface), name, args), &[]);
+    }
+    session.program_sent(&output.bytes).unwrap();
+}
+
+fn requests_of(interface: &str) -> &'static [wayland_server::backend::protocol::MessageDesc] {
+    let child =
+        |global: &str, request: usize| protocol::global(global).unwrap().requests[request].child_interface;
+    match interface {
+        "wl_display" => protocol::display().requests,
+        "wl_surface" => child("wl_compositor", 0).unwrap().requests,
+        "wl_shm_pool" => child("wl_shm", 0).unwrap().requests,
+        "wl_buffer" => child("wl_shm", 0).unwrap().requests[0].child_interface.unwrap().requests,
+        "xdg_surface" => child("xdg_wm_base", 2).unwrap().requests,
+        "xdg_toplevel" => child("xdg_wm_base", 2).unwrap().requests[1].child_interface.unwrap().requests,
+        global => protocol::global(global).unwrap().requests,
+    }
+}
+
+/// Everything the program has received: the object and the number of the event, and its arguments.
+fn events(session: &mut Session) -> Vec<(u32, u32, Vec<u32>)> {
+    let mut input = Input::default();
+    input.extend(&session.to_program.bytes);
+    session.to_program.clear();
+    let mut events = Vec::new();
+    while let Some((kind, body)) = input.next().unwrap() {
+        if kind == wire::PROTOCOL {
+            for message in split(&body) {
+                let message = message.unwrap();
+                let args = (2..message.len() / 4).map(|at| word(message, at).unwrap()).collect();
+                events.push((word(message, 0).unwrap(), protocol::opcode(message).unwrap(), args));
+            }
+        }
+    }
+    events
+}
+
+fn fill(session: &mut Session, value: u8) {
+    let mut output = Output::default();
+    output.fill(FILE, &[value; SIZE as usize], 0, SIZE as usize, Compression::Lz4).unwrap();
+    session.program_sent(&output.bytes).unwrap();
+}
+
+/// A program with one window full of 1s that waits for its next frame.
+fn start() -> (Session, Display) {
+    let mut greeting = [0; GREETING];
+    greeting[..4].copy_from_slice(&LZ4.to_le_bytes());
+    let mut session = Session::new(Greeting::parse(greeting).unwrap());
+    let mut display = Display::new(1);
+    assert!(!session.accepts_requests());
+    session.attach();
+    send(&mut session, &[(1, "wl_display", "get_registry", &[REGISTRY])]);
+    settle(&mut session, &mut display);
+    assert_eq!(events(&mut session).len(), 3, "unknown globals are hidden");
+
+    let mut output = Output::default();
+    for (name, interface, id) in
+        [(1, "wl_compositor", COMPOSITOR), (2, "wl_shm", SHM), (3, "xdg_wm_base", WM_BASE)]
+    {
+        output.wayland(&bind(REGISTRY, name, interface, 1, id), &[]);
+    }
+    session.program_sent(&output.bytes).unwrap();
+    send(
+        &mut session,
+        &[
+            (COMPOSITOR, "wl_compositor", "create_surface", &[SURFACE]),
+            (WM_BASE, "xdg_wm_base", "get_xdg_surface", &[XDG_SURFACE, SURFACE]),
+            (XDG_SURFACE, "xdg_surface", "get_toplevel", &[TOPLEVEL]),
+            (TOPLEVEL, "xdg_toplevel", "set_title", &[3, u32::from_le_bytes(*b"hi\0\0")]),
+            (SURFACE, "wl_surface", "commit", &[]),
+        ],
+    );
+    settle(&mut session, &mut display);
+    send(&mut session, &[(XDG_SURFACE, "xdg_surface", "ack_configure", &[display.last_serial])]);
+
+    let mut output = Output::default();
+    output.message(wire::OPEN_FILE, &[&words(&[FILE as u32, SIZE])]);
+    output.wayland(&build(SHM, requests_of("wl_shm"), "create_pool", &[POOL, SIZE]), &[FILE]);
+    session.program_sent(&output.bytes).unwrap();
+    fill(&mut session, 1);
+    send(
+        &mut session,
+        &[
+            (POOL, "wl_shm_pool", "create_buffer", &[BUFFER, 0, WIDTH, HEIGHT, WIDTH * 4, 0]),
+            (POOL, "wl_shm_pool", "destroy", &[]),
+            (SURFACE, "wl_surface", "attach", &[BUFFER, 0, 0]),
+            (SURFACE, "wl_surface", "frame", &[FRAME]),
+            (SURFACE, "wl_surface", "commit", &[]),
+        ],
+    );
+    settle(&mut session, &mut display);
+    assert_eq!(display.shown, [None, Some(vec![1; SIZE as usize])]);
+    events(&mut session);
+    (session, display)
+}
+
+fn attach(session: &mut Session, first_name: u32) -> Display {
+    let mut display = Display::new(first_name);
+    session.attach();
+    settle(session, &mut display);
+    assert!(session.accepts_requests());
+    display
+}
+
+#[test]
+fn window_returns_with_the_same_numbers() {
+    let (mut session, _) = start();
+    session.detach();
+    // The buffer is free for the program, but the next frame waits for a display.
+    assert_eq!(events(&mut session), [(BUFFER, 0, vec![])]);
+
+    let mut display = attach(&mut session, 40);
+    assert_eq!(display.title, "hi");
+    assert_eq!(display.shown, [None, Some(vec![1; SIZE as usize])]);
+    assert_eq!(display.acknowledged, [4001]);
+    // It keeps its size, though the display left that to the program.
+    let configured = events(&mut session);
+    assert_eq!(configured, [(TOPLEVEL, 0, vec![WIDTH, HEIGHT, 0]), (XDG_SURFACE, 0, vec![4001])]);
+    // The display must not see a serial twice.
+    send(&mut session, &[(XDG_SURFACE, "xdg_surface", "ack_configure", &[4001])]);
+    settle(&mut session, &mut display);
+    assert_eq!(display.acknowledged, [4001]);
+
+    assert_eq!(display.frames, [FRAME]);
+    session.display_sent(&display.finish_frame()).unwrap();
+    assert_eq!(events(&mut session), [(FRAME, 0, vec![0]), (1, 1, vec![FRAME])]);
+    assert_eq!(display.objects.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8, 10]);
+}
+
+#[test]
+fn changes_without_a_display_are_shown_later() {
+    let (mut session, _) = start();
+    session.detach();
+    events(&mut session);
+    fill(&mut session, 2);
+    let callback = POOL; // its number is free again
+    send(
+        &mut session,
+        &[
+            (SURFACE, "wl_surface", "attach", &[BUFFER, 0, 0]),
+            (SURFACE, "wl_surface", "commit", &[]),
+            (BUFFER, "wl_buffer", "destroy", &[]),
+            (1, "wl_display", "sync", &[callback]),
+        ],
+    );
+    let expected =
+        [(BUFFER, 0, vec![]), (1, 1, vec![BUFFER]), (callback, 0, vec![0]), (1, 1, vec![callback])];
+    assert_eq!(events(&mut session), expected);
+    // Also when the buffer is gone, and as often as needed.
+    for first_name in [40, 50, 60] {
+        let display = attach(&mut session, first_name);
+        assert_eq!(display.shown, [None, Some(vec![2; SIZE as usize])]);
+        session.detach();
+    }
+}
+
+#[test]
+fn losing_the_display_at_any_point_is_harmless() {
+    for rounds in 0..4 {
+        let (mut session, _) = start();
+        session.detach();
+        let mut display = Display::new(40);
+        session.attach();
+        for _ in 0..rounds {
+            let data = session.to_display.bytes.to_vec();
+            session.to_display.sent(data.len());
+            session.display_sent(&display.receive(&data)).unwrap();
+        }
+        session.detach();
+        let display = attach(&mut session, 50);
+        assert_eq!(display.shown, [None, Some(vec![1; SIZE as usize])], "lost after {rounds} rounds");
+    }
+}
+
+#[test]
+fn new_window_without_a_display_is_told_its_size() {
+    let (mut session, _) = start();
+    session.detach();
+    events(&mut session);
+    let (surface, xdg_surface, toplevel) = (12, 13, 14);
+    send(
+        &mut session,
+        &[
+            (COMPOSITOR, "wl_compositor", "create_surface", &[surface]),
+            (WM_BASE, "xdg_wm_base", "get_xdg_surface", &[xdg_surface, surface]),
+            (xdg_surface, "xdg_surface", "get_toplevel", &[toplevel]),
+            (surface, "wl_surface", "commit", &[]),
+        ],
+    );
+    let configured = events(&mut session);
+    assert_eq!(configured[0], (toplevel, 0, vec![0, 0, 0]));
+    assert_eq!((configured[1].0, configured[1].1), (xdg_surface, 0));
+    let serial = configured[1].2[0];
+    send(&mut session, &[(xdg_surface, "xdg_surface", "ack_configure", &[serial])]);
+}
+
+#[test]
+fn errors_of_the_display_end_only_its_connection() {
+    let (mut session, _) = start();
+    let mut output = Output::default();
+    let text = [words(&[1, 20 + 4, 1, 0, 4]), b"bad\0".to_vec()].concat();
+    let mut message = text;
+    let length = message.len() as u32;
+    message[4..8].copy_from_slice(&(length << 16).to_le_bytes());
+    output.wayland(&message, &[]);
+    assert!(session.display_sent(&output.bytes).unwrap_err().to_string().contains("bad"));
+    session.detach();
+    attach(&mut session, 40);
+}
