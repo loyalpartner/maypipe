@@ -93,6 +93,11 @@ compositor.onDraw = () => {
 
 /** Sent by the server when the program has ended, see src/main.rs */
 const EXITED = "exited";
+/** Likewise when another display shows the programs now */
+const REPLACED = "replaced";
+/** `maypipe-relay` keeps the programs, so they are still there after a disconnection. */
+const attached = options.has("attach");
+let replaced = false, exited = false;
 status.textContent = tr("Connecting…", "正在连接…");
 const socket = new WebSocket(webSocketURL("connect"));
 socket.binaryType = "arraybuffer";
@@ -120,7 +125,14 @@ function open(id: number) {
 }
 
 socket.onmessage = ({ data }) => {
-  if (data === EXITED) return (status.textContent = tr("The remote program has exited", "远端程序已结束"));
+  if (data === EXITED) {
+    exited = !compositor.desktop;
+    return (status.textContent = tr("The remote program has exited", "远端程序已结束"));
+  }
+  if (data === REPLACED) {
+    replaced = true;
+    return (status.textContent = tr("Opened elsewhere. Reload the page to continue here.", "已在别处打开，刷新页面可以接回来"));
+  }
   if (typeof data === "string") return (status.textContent = data);
   const started = performance.now();
   const id = new DataView(data).getUint32(0, true);
@@ -142,7 +154,8 @@ socket.onmessage = ({ data }) => {
 socket.onopen = () => (status.textContent = tr("Starting the remote program…", "正在启动远端程序…"));
 socket.onclose = () => {
   // if nothing was ever shown, keep the reason on screen
-  if (compositor.desktop && shown) return reconnect();
+  if (replaced) return;
+  if ((compositor.desktop || attached) && shown && !exited) return reconnect();
   status.textContent += "\n" + tr("Disconnected", "连接已断开");
 };
 

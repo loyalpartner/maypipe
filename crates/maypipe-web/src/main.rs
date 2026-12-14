@@ -1,14 +1,7 @@
 //! Shows remote Wayland programs in a browser.
 //!
 //! Opening the page starts waypipe and the program (locally, or remotely over ssh) and forwards its
-//! connections to the page. The changed parts of each picture are picked out and recompressed here.
-//! The Wayland server and the drawing live in the page, see `static/`.
-
-mod ime;
-mod links;
-mod picture;
-mod screen;
-mod video;
+//! connections to the page, see `lib.rs`.
 
 use std::{
     error::Error,
@@ -16,34 +9,30 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
 };
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{WebSocket, WebSocketUpgrade},
         RawQuery, State,
     },
-    http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, REFERRER_POLICY},
-    http::StatusCode,
+    http::{header::LOCATION, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     serve::ListenerExt,
     Router,
 };
-use bytes::Bytes;
-use futures_util::{stream, SinkExt, Stream, StreamExt};
+use maypipe_web::{files, ime, index, show, EXITED, REPLACED};
 use tokio::{
     net::{TcpListener, UnixListener},
     process::Command,
-    sync::mpsc,
-    time::{interval, timeout},
 };
 
 const USAGE: &str = "\
 Usage:
   maypipe-web [OPTIONS] PROGRAM [ARGS...]                              program on this machine (Linux)
   maypipe-web [OPTIONS] ssh [SSH OPTIONS] user@host PROGRAM [ARGS...]  program on a remote machine
+  maypipe-web [OPTIONS] attach DIR                                     what maypipe-relay keeps in DIR
 Options:
   --listen ADDR:PORT  defaults to this machine only, on a random port; /PATH listens on a Unix socket
   --token TOKEN       the token in the address, random by default; only fix it behind a login
@@ -56,6 +45,7 @@ const USAGE_ZH: &str = "\
 用法:
   maypipe-web [选项] 程序 [参数...]                           程序在本机（Linux）
   maypipe-web [选项] ssh [ssh 选项] user@host 程序 [参数...]  程序在远端
+  maypipe-web [选项] attach 目录                              接上 maypipe-relay 在这个目录里保管的程序
 选项:
   --listen 地址:端口  默认只能从本机访问，端口随机；写成 /路径 就监听 Unix socket
   --token 口令        网址里的口令，默认随机；只在前面有登录验证时才适合写成固定的
@@ -67,24 +57,10 @@ const USAGE_ZH: &str = "\
 const EXPOSED: &str = "Warning: listening on a non-local address. The token and content are not \
     encrypted; put this behind an HTTPS reverse proxy.";
 const EXPOSED_ZH: &str = "注意：正在监听非本机地址，口令和内容都不加密，请放在 HTTPS 反向代理后面。";
-/// Tells the page that the program ended; the page shows it in its own language.
-const EXITED: &str = "exited";
+/// What `maypipe-relay attach` exits with in that case, see its `keep.rs`.
+const REPLACED_STATUS: i32 = 10;
 /// Single-letter ssh options that take a value, see `man ssh`.
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
-
-/// Connections drop silently after sleep or a network change. Regular pings detect that; browsers
-/// answer them automatically.
-const PING: Duration = Duration::from_secs(20);
-const LOST: Duration = Duration::from_secs(60);
-const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Files used by the page. `main.js` is bundled by `build.rs`.
-const PAGES: &[(&str, &str, &str)] = &[
-    ("main.js", "text/javascript", include_str!(concat!(env!("OUT_DIR"), "/main.js"))),
-    ("us.xkb", "text/plain", include_str!("../static/us.xkb")),
-    ("dvorak.xkb", "text/plain", include_str!("../static/dvorak.xkb")),
-];
-const INDEX: &str = include_str!("../static/index.html");
 
 /// Follows the system's locale: Chinese if it is the preferred one, otherwise English.
 fn pick<T>(english: T, chinese: T) -> T {
@@ -116,8 +92,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             _ => return Err(pick(USAGE, USAGE_ZH).into()),
         }
     }
+    let source = Source::parse(&args).ok_or(pick(USAGE, USAGE_ZH))?;
+    if source.relay.is_some() {
+        page.push("attach".to_owned());
+    }
     let page = if page.is_empty() { String::new() } else { format!("?{}", page.join("&")) };
-    let source = Source { gpu, page, encoder, ..Source::parse(&args).ok_or(pick(USAGE, USAGE_ZH))? };
+    let source = Source { gpu, page, encoder, ..source };
 
     // Nobody can connect without knowing the token in the address.
     let token = match token {
@@ -129,8 +109,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let path = format!("/{token}/{}", source.page);
-    let mut site =
-        Router::new().route(&format!("/{token}/"), get(index)).route(&format!("/{token}/connect"), get(open));
+    let mut site = Router::new()
+        .route(&format!("/{token}/"), get(front))
+        .route(&format!("/{token}/connect"), get(open))
+        .merge(files(&format!("/{token}/")));
     if let Some(path) = ime {
         let relay = |upgrade: WebSocketUpgrade| async move {
             upgrade.on_upgrade(|page| async move {
@@ -140,9 +122,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             })
         };
         site = site.route(&format!("/{token}/ime"), get(relay));
-    }
-    for &(name, mime, content) in PAGES {
-        site = site.route(&format!("/{token}/{name}"), get(move || async move { file(mime, content) }));
     }
     let site = site.with_state(Arc::new(source));
     if address.starts_with('/') {
@@ -163,16 +142,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// The front page. When opened directly it redirects once to add the parameters the address needs.
-async fn index(State(source): State<Arc<Source>>, RawQuery(query): RawQuery) -> Response {
+async fn front(State(source): State<Arc<Source>>, RawQuery(query): RawQuery) -> Response {
     if query.is_none() && !source.page.is_empty() {
         return (StatusCode::FOUND, [(LOCATION, source.page.clone())]).into_response();
     }
-    file("text/html; charset=utf-8", INDEX)
-}
-
-fn file(mime: &'static str, content: &'static str) -> Response {
-    let headers = [(CONTENT_TYPE, mime), (CACHE_CONTROL, "no-store"), (REFERRER_POLICY, "no-referrer")];
-    (headers, content).into_response()
+    index()
 }
 
 async fn open(State(source): State<Arc<Source>>, upgrade: WebSocketUpgrade) -> Response {
@@ -183,63 +157,22 @@ async fn open(State(source): State<Arc<Source>>, upgrade: WebSocketUpgrade) -> R
     })
 }
 
-/// Each open page is one remote session, which ends when the page is closed.
-async fn connect(mut socket: WebSocket, source: &Source) -> std::io::Result<()> {
+/// Each open page is one remote session, which ends when the page is closed. Programs kept by
+/// `maypipe-relay` go on running.
+async fn connect(socket: WebSocket, source: &Source) -> std::io::Result<()> {
     let dir = tempfile::Builder::new().prefix("maypipe-web-").tempdir()?;
     let path = dir.path().join("waypipe");
     let listener = UnixListener::bind(&path)?;
     let mut child = source.command(&path).spawn()?;
-    let outcome = {
-        let (mut to_page, from_page) = (&mut socket).split();
-        let (queue, mut queued) = mpsc::channel(1);
-        let send = async {
-            let mut ping = interval(PING);
-            loop {
-                let message = tokio::select! {
-                    Some(data) = queued.recv() => Message::Binary(data),
-                    _ = ping.tick() => Message::Ping(Bytes::new()),
-                };
-                if let Err(err) = to_page.send(message).await {
-                    return err;
-                }
-            }
-        };
-        tokio::select! {
-            result = links::run(listener, Box::pin(contents(from_page)), queue, source.encoder.clone()) => {
-                result.err().map(|err| err.to_string())
-            }
-            err = send => Some(err.to_string()),
-            _ = child.wait() => Some(EXITED.to_owned()),
-        }
+    let ended = async {
+        let status = child.wait().await;
+        let replaced =
+            source.relay.is_some() && status.is_ok_and(|status| status.code() == Some(REPLACED_STATUS));
+        if replaced { REPLACED } else { EXITED }.to_owned()
     };
+    show(socket, listener, source.encoder.clone(), ended).await;
     let _ = child.kill().await;
-    let _ = timeout(GOODBYE_TIMEOUT, async {
-        if let Some(reason) = outcome {
-            let _ = socket.send(Message::text(reason)).await;
-        }
-        let _ = socket.send(Message::Close(None)).await;
-    })
-    .await;
     Ok(())
-}
-
-/// Data from the page. Too long without any message, including ping replies, counts as
-/// disconnected.
-fn contents(
-    messages: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
-) -> impl Stream<Item = Result<Bytes, axum::Error>> {
-    stream::unfold(messages, |mut messages| async {
-        loop {
-            let item = match timeout(LOST, messages.next()).await {
-                Ok(Some(Ok(Message::Binary(data)))) => Ok(data),
-                Ok(Some(Ok(_))) => continue,
-                Ok(Some(Err(err))) => Err(err),
-                Ok(None) => return None,
-                Err(_) => Err(axum::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))),
-            };
-            return Some((item, messages));
-        }
-    })
 }
 
 /// Where the program runs.
@@ -248,6 +181,8 @@ struct Source {
     /// ssh options and host; empty when running locally
     destination: Vec<String>,
     program: Vec<String>,
+    /// The directory of `maypipe-relay`, which runs the programs instead of us
+    relay: Option<PathBuf>,
     gpu: bool,
     /// Socket of the video encoding service
     encoder: Option<PathBuf>,
@@ -257,6 +192,10 @@ struct Source {
 
 impl Source {
     fn parse(args: &[String]) -> Option<Self> {
+        if args.first()? == "attach" {
+            let [_, dir] = args else { return None };
+            return Some(Self { relay: Some(dir.into()), ..Self::default() });
+        }
         let mut program = args;
         let mut destination = Vec::new();
         if args.first()? == "ssh" {
@@ -274,6 +213,19 @@ impl Source {
     }
 
     fn command(&self, local: &Path) -> Command {
+        let mut command = match &self.relay {
+            Some(dir) => {
+                let mut command = Command::new("maypipe-relay");
+                command.arg("attach").arg(dir).arg(local);
+                command
+            }
+            None => self.waypipe(local),
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::null()).kill_on_drop(true);
+        command
+    }
+
+    fn waypipe(&self, local: &Path) -> Command {
         let mut waypipe = vec!["waypipe", "--compress", "zstd=3"];
         if !self.gpu {
             waypipe.push("--no-gpu");
@@ -302,7 +254,6 @@ impl Source {
                 .args([&remote, "--unlink-socket", "server"]);
         }
         command.arg("--").args(&self.program);
-        command.stdin(Stdio::null()).stdout(Stdio::null()).kill_on_drop(true);
         command
     }
 }
@@ -310,15 +261,6 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn silent_connection_counts_as_lost() {
-        let pong = || Ok(Message::Pong(Bytes::new()));
-        let messages = stream::iter([pong(), Ok(Message::Binary(vec![1].into()))]).chain(stream::pending());
-        let mut contents = Box::pin(contents(Box::pin(messages)));
-        assert_eq!(contents.next().await.unwrap().unwrap(), vec![1]);
-        assert!(contents.next().await.unwrap().is_err());
-    }
 
     #[test]
     fn program_may_be_local_or_behind_ssh() {
@@ -331,5 +273,8 @@ mod tests {
         assert_eq!(parse("ssh -p22 u@h foot"), expected("-p22 u@h", "foot"));
         assert_eq!(parse("foot -x"), expected("", "foot -x"));
         assert_eq!(parse("ssh u@h"), None);
+        assert_eq!(parse("attach"), None);
+        let attached = Source::parse(&["attach".into(), "/dir".into()]).unwrap();
+        assert_eq!(attached.relay.as_deref(), Some(Path::new("/dir")));
     }
 }
