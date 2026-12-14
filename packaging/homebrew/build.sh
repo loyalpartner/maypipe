@@ -62,13 +62,28 @@ cargo build --release --locked -p maypipe
     cargo build --release --locked --no-default-features --features lz4,zstd)
 
 # The open source libraries used require their licenses to be distributed along.
+mit=$PWD/LICENSE
 licenses() {
     cargo metadata --format-version 1 --locked --filter-platform "$1" |
-        jq -r '.packages[] | select(.source) | "\(.name) \(.version) (\(.license // "see below"))\t\(.manifest_path)"' |
-        while IFS=$'\t' read -r package manifest; do
+        jq -r '.packages[] | select(.source) | "\(.name) \(.version) (\(.license // "see below"))\t\(.manifest_path)\t\(.repository // "https://crates.io/crates/\(.name)")\t\(.authors | join(", "))"' |
+        while IFS=$'\t' read -r package manifest repository authors; do
             printf '\n==== %s ====\n' "$package"
-            find "$(dirname "$manifest")" -maxdepth 1 -type f \
-                \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) -exec cat {} +
+            files=$(find "$(dirname "$manifest")" -maxdepth 1 -type f \
+                \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \))
+            if [[ $files ]]; then
+                tr '\n' '\0' <<< "$files" | xargs -0 cat
+                continue
+            fi
+            # Some libraries are published without the file.
+            printf '%s\nCopyright (c) %s\n' "$repository" "${authors:-the authors of ${package%% *}}"
+            case $package in
+            *MIT*) sed '1,/^Copyright/d' "$mit" ;;
+            *Apache-2.0*) curl -fsSL https://www.apache.org/licenses/LICENSE-2.0.txt ;;
+            *)
+                echo "There is no license text for $package" >&2
+                return 1
+                ;;
+            esac
         done
 }
 
@@ -91,8 +106,8 @@ cp "$work/remote-tools/"linux-*.tar.gz "$keg/libexec/"
 cat > "$keg/SOURCES" <<END
 waypipe: https://github.com/$WAYPIPE_REPO/tree/$WAYPIPE_COMMIT
 xwayland-satellite: https://github.com/$SATELLITE_REPO/tree/$SATELLITE_COMMIT
-waypipe is https://github.com/J-x-Z/waypipe-darwin with faster scrolling; xwayland-satellite is
-unmodified. Both are built by https://github.com/loyalpartner/maypipe/tree/main/packaging/homebrew
+waypipe is https://github.com/J-x-Z/waypipe-darwin, modified on 2026-12-13 to scroll faster;
+xwayland-satellite is unmodified. Both are built by https://github.com/loyalpartner/maypipe/tree/main/packaging/homebrew
 END
 # Uses the bundled waypipe without affecting one the user installed; the environment variable of the
 # same name still overrides it.
