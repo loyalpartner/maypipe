@@ -21,7 +21,7 @@ function editing({ purpose = 0 } = {}) {
   const compose = (value) => {
     if (!context.ime.composing) box.fire("compositionstart");
     Object.assign(box, { value, selectionStart: value.length, selectionEnd: value.length });
-    box.fire("input", { isComposing: true });
+    box.fire("input", { isComposing: true, inputType: "insertCompositionText" });
   };
   const text = () =>
     program.events
@@ -55,8 +55,10 @@ test("a candidate chosen on an iPhone is sent even without compositionend", () =
   const { compose, box, text } = editing();
   const before = text().length;
   compose("ni");
+  box.value = "nih"; // Safari does not mark it as composing
+  box.fire("input", { isComposing: false, inputType: "insertCompositionText" });
   box.value = "你";
-  box.fire("input", { isComposing: false });
+  box.fire("input", { isComposing: false, inputType: "insertText" });
   assert.deepEqual(text().slice(before).filter(([name]) => name === "commit_string"), [["commit_string", "你"]]);
   assert.equal(box.value, "");
 });

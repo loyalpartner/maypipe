@@ -28,8 +28,10 @@ export class Ime {
     this.targets = targets;
     box.addEventListener("compositionstart", () => (this.composing = true));
     box.addEventListener("input", (event) => {
-      // Safari on iPhones may finish without compositionend when a candidate is chosen.
-      if (!(event as InputEvent).isComposing) this.composing = false;
+      // Safari on iPhones may finish without compositionend when a candidate is chosen, and does
+      // not mark the pinyin before that as composing, but still calls it composition text.
+      const { isComposing, inputType } = event as InputEvent;
+      if (!isComposing && inputType !== "insertCompositionText") this.composing = false;
       this.input();
     });
     box.addEventListener("compositionend", ({ data }) => {
