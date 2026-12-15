@@ -47,8 +47,6 @@ const ADDRESS: &str = "address";
 const IBUS: &str = "ibus";
 /// What `attach` exits with when another display has taken over.
 const REPLACED: u8 = 10;
-/// How long a new program waits for a display.
-const DISPLAY: Duration = Duration::from_secs(3);
 const STARTING: Duration = Duration::from_secs(5);
 const STOPPING: Duration = Duration::from_secs(8);
 
@@ -219,18 +217,12 @@ struct Keeper {
     dir: PathBuf,
     programs: RefCell<BTreeMap<u32, Program>>,
     last_id: Cell<u32>,
-    display: watch::Sender<Display>,
+    /// Counts the displays there have been; a change tells the earlier ones that they are replaced.
+    display: watch::Sender<u32>,
     /// Windows can stay open after the program that was started has ended.
     connections: Rc<Cell<usize>>,
     changed: Notify,
     ibus: ibus::Server,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Display {
-    /// Counts the displays there have been; a change tells the earlier ones that they are replaced.
-    count: u32,
-    connected: bool,
 }
 
 struct Program {
@@ -252,7 +244,7 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
         dir: dir.into(),
         programs: RefCell::default(),
         last_id: Cell::new(0),
-        display: watch::Sender::default(),
+        display: watch::Sender::new(0),
         connections: Rc::default(),
         changed: Notify::new(),
         // Programs connect to the input method only once, so they get one that stays.
@@ -336,9 +328,6 @@ impl Keeper {
         self.programs.borrow_mut().insert(id, Program { name: name.into(), stop: stop.clone() });
         self.changed.notify_one();
         let result = async {
-            // Qt does without an input method for good if there is none when the program starts.
-            let mut display = self.display.subscribe();
-            let _ = timeout(DISPLAY, display.wait_for(|display| display.connected)).await;
             stream.write_all(b"\n").await?;
             let mut nothing = [0];
             tokio::select! {
@@ -357,9 +346,9 @@ impl Keeper {
 
     async fn attach(&self, mut stream: BufReader<UnixStream>, sockets: &str) -> io::Result<()> {
         let (display, ibus) = sockets.split_once('\t').unwrap_or((sockets, ""));
-        let count = self.display.borrow().count + 1;
-        self.display.send_replace(Display { count, connected: true });
+        self.display.send_modify(|count| *count += 1);
         let mut current = self.display.subscribe();
+        let count = *current.borrow_and_update();
         let link = self.dir.join("display");
         let _ = fs::remove_file(&link);
         symlink(display, &link)?;
@@ -379,9 +368,8 @@ impl Keeper {
             _ = stream.read(&mut nothing) => {}
             _ = current.changed() => return stream.write_all(b"replaced\n").await,
         }
-        if self.display.borrow().count == count {
+        if *self.display.borrow() == count {
             let _ = fs::remove_file(&link);
-            self.display.send_replace(Display { count, connected: false });
         }
         Ok(())
     }
