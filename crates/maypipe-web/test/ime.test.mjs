@@ -21,7 +21,7 @@ function editing({ purpose = 0 } = {}) {
   const compose = (value) => {
     if (!context.ime.composing) box.fire("compositionstart");
     Object.assign(box, { value, selectionStart: value.length, selectionEnd: value.length });
-    box.fire("input");
+    box.fire("input", { isComposing: true });
   };
   const text = () =>
     program.events
@@ -48,6 +48,16 @@ test("composing sends text but no keys", () => {
   box.fire("compositionend", { data: "你好" });
   assert.deepEqual(text().slice(before), [["preedit_string", "你n", 4, 4], ["done", 1], ["commit_string", "你好"], ["done", 1]]);
   assert.deepEqual(keys(), []);
+  assert.equal(box.value, "");
+});
+
+test("a candidate chosen on an iPhone is sent even without compositionend", () => {
+  const { compose, box, text } = editing();
+  const before = text().length;
+  compose("ni");
+  box.value = "你";
+  box.fire("input", { isComposing: false });
+  assert.deepEqual(text().slice(before).filter(([name]) => name === "commit_string"), [["commit_string", "你"]]);
   assert.equal(box.value, "");
 });
 

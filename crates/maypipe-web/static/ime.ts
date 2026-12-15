@@ -27,11 +27,16 @@ export class Ime {
     this.box = box;
     this.targets = targets;
     box.addEventListener("compositionstart", () => (this.composing = true));
-    box.addEventListener("input", () => this.input());
+    box.addEventListener("input", (event) => {
+      // Safari on iPhones may finish without compositionend when a candidate is chosen.
+      if (!(event as InputEvent).isComposing) this.composing = false;
+      this.input();
+    });
     box.addEventListener("compositionend", ({ data }) => {
       this.composing = false;
+      const commit = data || box.value;
       box.value = "";
-      this.send({ commit: data });
+      this.send({ commit });
     });
   }
 
@@ -82,7 +87,7 @@ export class Ime {
    */
   touched() {
     this.box.focus({ preventScroll: true });
-    setTimeout(() => this.update(), 500);
+    setTimeout(() => this.update(), 1500);
   }
 
   /**

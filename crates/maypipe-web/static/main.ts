@@ -56,6 +56,16 @@ const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
 const input = new Input(compositor, canvas, selection, textInputs, ime);
 clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
 new ResizeObserver(() => compositor.resize()).observe(canvas);
+// On iPhones the keyboard covers the page instead of making it smaller, and would hide the program's
+// text field at the bottom. So shrink the page to what is still visible, unless it is zoomed in.
+const viewport = globalThis.visualViewport;
+if (compositor.fillPage && viewport) {
+  viewport.addEventListener("resize", () => {
+    const covered = viewport.scale < 1.01 && viewport.height < document.documentElement.clientHeight;
+    document.body.style.height = covered ? `${viewport.height}px` : "";
+    scrollTo(0, 0);
+  });
+}
 // Moving to a display with a different scale does not change the page's size, so listen for it
 // separately.
 (function watchScale() {
