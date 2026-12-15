@@ -66,8 +66,33 @@ if (compositor.fillPage && viewport) {
     document.body.style.height = covered ? `${viewport.height}px` : "";
     document.body.style.transform = covered ? `translateY(${viewport.offsetTop}px)` : "";
   };
-  viewport.addEventListener("resize", fit);
-  viewport.addEventListener("scroll", fit);
+  // It changes several times while the keyboard moves; resize the program only once.
+  let settling = 0;
+  const settle = () => {
+    clearTimeout(settling);
+    settling = setTimeout(fit, 200);
+  };
+  viewport.addEventListener("resize", settle);
+  viewport.addEventListener("scroll", settle);
+}
+
+// TEMPORARY: what the input method does on phones, without the text, sent to the server's log.
+if (compositor.fillPage) {
+  const box = document.querySelector("textarea")!;
+  const trace: string[] = [];
+  const types = ["keydown", "keyup", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend", "focus", "blur"];
+  for (const type of types) {
+    document.addEventListener(type, (event) => {
+      if (event.target !== box) return;
+      const e = event as InputEvent & KeyboardEvent & CompositionEvent;
+      const fields = [type, e.inputType ?? "", e.isComposing ?? "", e.keyCode ?? "", e.data?.length ?? "", box.value.length];
+      trace.push(fields.join(":") + ` ime=${ime.composing ? 1 : 0}${ime.target ? "t" : "-"}`);
+    }, true);
+  }
+  globalThis.visualViewport?.addEventListener("resize", () => trace.push(`viewport:${Math.round(visualViewport!.height)}:${Math.round(visualViewport!.offsetTop)}`));
+  setInterval(() => {
+    if (trace.length) void fetch("log", { method: "POST", body: trace.splice(0).join("\n") }).catch(() => {});
+  }, 1000);
 }
 // Moving to a display with a different scale does not change the page's size, so listen for it
 // separately.
