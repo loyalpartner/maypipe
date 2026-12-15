@@ -63,6 +63,16 @@ test("a candidate chosen on an iPhone is sent even without compositionend", () =
   assert.equal(box.value, "");
 });
 
+test("text from a phone keyboard, which names no key, is sent as text", () => {
+  const { key, ime, box, text, keys } = editing();
+  const before = text().length;
+  key("", "a", ime);
+  box.value = "a";
+  box.fire("input", { isComposing: false, inputType: "insertText" });
+  assert.deepEqual(text().slice(before), [["commit_string", "a"], ["done", 1]]);
+  assert.deepEqual(keys(), []);
+});
+
 test("unchanged characters are sent as keys, changed ones as text", () => {
   const { key, ime, box, text, keys } = editing();
   const before = text().length;

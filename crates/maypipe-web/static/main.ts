@@ -89,6 +89,11 @@ if (compositor.fillPage) {
       trace.push(fields.join(":") + ` ime=${ime.composing ? 1 : 0}${ime.target ? "t" : "-"}`);
     }, true);
   }
+  const send = ime.send.bind(ime);
+  ime.send = (composition) => {
+    trace.push(`send:${composition.commit?.length ?? 0}:${composition.preedit?.length ?? 0}:${ime.target ? "t" : "-"}`);
+    send(composition);
+  };
   globalThis.visualViewport?.addEventListener("resize", () => trace.push(`viewport:${Math.round(visualViewport!.height)}:${Math.round(visualViewport!.offsetTop)}`));
   setInterval(() => {
     if (trace.length) void fetch("log", { method: "POST", body: trace.splice(0).join("\n") }).catch(() => {});

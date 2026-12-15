@@ -21,6 +21,7 @@ export class Ime {
   handled: KeyboardEvent | null = null;
   /** A plain character the input method let through unchanged */
   onPlainKey: (event: KeyboardEvent) => void = () => {};
+  leaving = 0;
 
   constructor(compositor: Compositor, box: HTMLTextAreaElement, targets: TextTarget[]) {
     this.compositor = compositor;
@@ -60,7 +61,8 @@ export class Ime {
     const key = this.handled;
     this.handled = null;
     // Send a key rather than text, so that the program's shortcuts and key repeat work.
-    if (key && value === key.key) this.onPlainKey(key);
+    // Phones do not say which key it was.
+    if (key?.code && value === key.key) this.onPlainKey(key);
     else if (value) this.send({ commit: value });
   }
 
@@ -97,6 +99,12 @@ export class Ime {
    */
   update() {
     const cursor: Rect | null | undefined = this.suspended ? null : this.target?.cursor;
+    clearTimeout(this.leaving);
+    if (!cursor && this.compositor.fillPage) {
+      // The keyboard would go and come back while the program lays itself out for the new size.
+      this.leaving = setTimeout(() => this.target?.cursor || this.box.blur(), 800);
+      return;
+    }
     if (!cursor) return this.box.blur();
     const [x, y, , height] = cursor.map((value) => value / this.compositor.density);
     const { canvas } = this.compositor.renderer;
