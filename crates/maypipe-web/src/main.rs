@@ -93,7 +93,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let source = Source::parse(&args).ok_or(pick(USAGE, USAGE_ZH))?;
-    if source.relay.is_some() {
+    if let Some(dir) = &source.relay {
+        // written by maypipe's start.sh; the page only reads zstd
+        let used = std::fs::read_to_string(dir.join("compression")).unwrap_or_default();
+        if !used.trim().is_empty() && !used.starts_with("zstd") {
+            let used = used.trim();
+            return Err(pick(
+                format!("the programs there were started with -c {used}; start them with -c zstd to show them here"),
+                format!("那里的程序是以 -c {used} 启动的，要以 -c zstd 启动才能在这里显示"),
+            )
+            .into());
+        }
         page.push("attach".to_owned());
     }
     let page = if page.is_empty() { String::new() } else { format!("?{}", page.join("&")) };
