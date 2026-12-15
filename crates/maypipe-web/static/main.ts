@@ -57,14 +57,17 @@ const input = new Input(compositor, canvas, selection, textInputs, ime);
 clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
 new ResizeObserver(() => compositor.resize()).observe(canvas);
 // On iPhones the keyboard covers the page instead of making it smaller, and would hide the program's
-// text field at the bottom. So shrink the page to what is still visible, unless it is zoomed in.
+// text field at the bottom; the page is also pushed up. So fit the page to what is still visible,
+// unless it is zoomed in. The transform also moves the input method's text field along.
 const viewport = globalThis.visualViewport;
 if (compositor.fillPage && viewport) {
-  viewport.addEventListener("resize", () => {
+  const fit = () => {
     const covered = viewport.scale < 1.01 && viewport.height < document.documentElement.clientHeight;
     document.body.style.height = covered ? `${viewport.height}px` : "";
-    scrollTo(0, 0);
-  });
+    document.body.style.transform = covered ? `translateY(${viewport.offsetTop}px)` : "";
+  };
+  viewport.addEventListener("resize", fit);
+  viewport.addEventListener("scroll", fit);
 }
 // Moving to a display with a different scale does not change the page's size, so listen for it
 // separately.
