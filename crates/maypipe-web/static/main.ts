@@ -42,6 +42,7 @@ const webSocketURL = (path: string) => new URL(path, location.href.replace(/^htt
 const compositor = new Compositor(new Renderer(canvas), keymap, {
   desktop: options.has("desktop"),
   unscaled: options.has("unscaled"),
+  fillPage: matchMedia("(pointer: coarse)").matches,
 });
 const selection = new Selection(compositor);
 const clipboard = new Clipboard(selection);

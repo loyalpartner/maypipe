@@ -77,6 +77,15 @@ export class Ime {
   }
 
   /**
+   * Phones only show their keyboard for a text field focused right as it is touched, but the
+   * program says whether a text field was touched only later. So focus first, and let go if not.
+   */
+  touched() {
+    this.box.focus({ preventScroll: true });
+    setTimeout(() => this.update(), 500);
+  }
+
+  /**
    * The text field follows the program's cursor, and the candidate window follows the text field.
    */
   update() {

@@ -77,7 +77,10 @@ export class Input {
       canvas.setPointerCapture(event.pointerId);
       this.move(event);
     });
-    canvas.addEventListener("pointerup", (event) => this.move(event));
+    canvas.addEventListener("pointerup", (event) => {
+      this.move(event);
+      if (event.pointerType === "touch") ime.touched();
+    });
     canvas.addEventListener("pointercancel", (event) => this.move(event));
     canvas.addEventListener("pointerleave", () => {
       this.at = null;

@@ -46,6 +46,20 @@ test("in desktop mode the window fills the canvas", () => {
   assert.deepEqual(size(program, window), [1000, 800]);
 });
 
+test("on touch screens main windows fill the canvas, and their dialogs do not", () => {
+  const { program } = start({ fillPage: true });
+  const main = program.window();
+  program.request(main.surface, "commit");
+  assert.deepEqual(size(program, main), [1000, 800]);
+  assert.ok(program.received(main.toplevel, "configure").at(-1)[2].length > 0); // maximized
+  program.draw(main.surface, 1000, 800);
+
+  const dialog = program.window();
+  program.request(dialog.toplevel, "set_parent", main.toplevel);
+  program.request(dialog.surface, "commit");
+  assert.deepEqual(size(program, dialog), [0, 0]);
+});
+
 test("windows cannot leave the canvas and move back when it shrinks", () => {
   const { program, compositor, canvas } = start();
   const window = program.window(400, 200);

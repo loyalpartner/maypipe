@@ -1,7 +1,14 @@
 <!doctype html>
 <meta charset="utf-8">
-<!-- Leave room for a desktop on phones too, shown scaled down -->
-<meta name="viewport" content="width=980">
+<meta name="viewport" content="width=device-width">
+<script>
+  // Phones are narrower than desktop programs can be, so show the page scaled down to make room.
+  // A desktop needs a little more.
+  {
+    const room = new URLSearchParams(location.search).has("desktop") ? 980 : 800;
+    if (Math.min(screen.width, screen.height) < room) document.querySelector("meta[name=viewport]").content = `width=${room}`;
+  }
+</script>
 <title>maypipe</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #21242b; }

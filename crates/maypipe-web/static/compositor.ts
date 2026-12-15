@@ -113,11 +113,14 @@ export interface Options {
   desktop?: boolean;
   /** The remote side does not scale, so window coordinates are real screen pixels */
   unscaled?: boolean;
+  /** Main windows fill the page, as on phones and tablets */
+  fillPage?: boolean;
 }
 
 export class Compositor {
   renderer: Renderer;
   desktop: boolean;
+  fillPage: boolean;
   unscaled: boolean;
   keymap: Uint8Array;
   clients = new Set<Client>();
@@ -143,9 +146,10 @@ export class Compositor {
   onGrab: (window: AppWindow, edge: number) => void = () => {};
   onDevice: (device: Resource<"wl_pointer"> | Resource<"wl_keyboard">) => void = () => {};
 
-  constructor(renderer: Renderer, keymap: string, { desktop = false, unscaled = false }: Options = {}) {
+  constructor(renderer: Renderer, keymap: string, { desktop = false, unscaled = false, fillPage = false }: Options = {}) {
     this.renderer = renderer;
     this.desktop = desktop;
+    this.fillPage = fillPage;
     this.unscaled = unscaled;
     this.keymap = new TextEncoder().encode(keymap + "\0");
     renderer.onRestore = () => this.restore();
@@ -277,6 +281,7 @@ export class Compositor {
       if (surface.painting.texture) this.map(window);
       else if (!window.configured) {
         if (this.desktop && window.toplevel) window.fills = FULLSCREEN;
+        else if (this.fillPage && window.toplevel && !window.owner && !window.fills) window.fills = MAXIMIZED;
         this.configure(window, ...(window.fills ? this.size : window.size));
       }
     } else if (window && !surface.painting.texture) {
