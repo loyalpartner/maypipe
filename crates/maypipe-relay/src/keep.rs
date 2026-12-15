@@ -6,7 +6,8 @@
 //!     programs      for `waypipe server`, see `serve` in main.rs
 //!     display       a link to the display's socket, only there while a display is connected
 //!     keeper        a link to the program that does this, which other versions of maypipe can use
-//!     address       where programs find the Mac's input method
+//!     address       where programs find the input method
+//!     ibus          the input method, which passes text fields on to the display's
 //!
 //! A command sends one line and gets lines back. The connections of `run` and `attach` stay open for
 //! as long as the program or the display is there.
@@ -16,8 +17,11 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{symlink, DirBuilderExt, MetadataExt},
+    io,
+    os::unix::{
+        fs::{symlink, DirBuilderExt, MetadataExt},
+        net::UnixStream as StdUnixStream,
+    },
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
     rc::Rc,
@@ -40,8 +44,7 @@ use tokio::{
 const CONTROL: &str = "control";
 const KEEPER: &str = "keeper";
 const ADDRESS: &str = "address";
-/// Links to the sockets of the Mac's input method
-const IBUS: &str = "ibus-";
+const IBUS: &str = "ibus";
 /// What `attach` exits with when another display has taken over.
 const REPLACED: u8 = 10;
 /// How long a new program waits for a display.
@@ -220,6 +223,7 @@ struct Keeper {
     /// Windows can stay open after the program that was started has ended.
     connections: Rc<Cell<usize>>,
     changed: Notify,
+    ibus: ibus::Server,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -244,12 +248,6 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
         let _ = fs::remove_file(&path);
         path
     };
-    // left over if the last one was killed
-    for entry in fs::read_dir(dir)?.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(IBUS) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
     let keeper = Rc::new(Keeper {
         dir: dir.into(),
         programs: RefCell::default(),
@@ -257,10 +255,17 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
         display: watch::Sender::default(),
         connections: Rc::default(),
         changed: Notify::new(),
+        // Programs connect to the input method only once, so they get one that stays.
+        ibus: ibus::Server::start(&fresh(IBUS))?,
     });
     let programs = UnixListener::bind(fresh("programs"))?;
     let display = fresh("display");
-    File::create(dir.join(ADDRESS))?;
+    let address = format!(
+        "IBUS_ADDRESS=unix:path={}\nIBUS_DAEMON_PID={}\n",
+        dir.join(IBUS).display(),
+        std::process::id()
+    );
+    fs::write(dir.join(ADDRESS), address)?;
     symlink(std::env::current_exe()?, fresh(KEEPER))?;
     let control = UnixListener::bind(fresh(CONTROL))?;
 
@@ -289,7 +294,7 @@ async fn serve(dir: &Path) -> io::Result<ExitCode> {
                     }
                 }
             }
-            for name in [CONTROL, "programs", "display", KEEPER] {
+            for name in [CONTROL, "programs", "display", KEEPER, IBUS] {
                 fresh(name);
             }
             Ok(ExitCode::SUCCESS)
@@ -359,7 +364,15 @@ impl Keeper {
         let _ = fs::remove_file(&link);
         symlink(display, &link)?;
         if !ibus.is_empty() {
-            self.offer_ibus(count, ibus)?;
+            let (server, ibus) = (self.ibus.clone(), ibus.to_owned());
+            // ends when this display leaves and its input method goes away
+            std::thread::spawn(move || {
+                if let Err(err) =
+                    StdUnixStream::connect(&ibus).map_err(Into::into).and_then(|s| server.forward(s))
+                {
+                    eprintln!("the display's input method: {err}");
+                }
+            });
         }
         let mut nothing = [0];
         tokio::select! {
@@ -371,20 +384,6 @@ impl Keeper {
             self.display.send_replace(Display { count, connected: false });
         }
         Ok(())
-    }
-
-    /// GTK and Qt watch this file and connect again when it changes. GTK only does so if the address
-    /// is a different one, and Qt only if it is still the same file.
-    fn offer_ibus(&self, count: u32, ibus: &str) -> io::Result<()> {
-        let link = |count| self.dir.join(format!("{IBUS}{count}"));
-        let _ = fs::remove_file(link(count - 1));
-        let _ = fs::remove_file(link(count));
-        symlink(ibus, link(count))?;
-        let mut file = OpenOptions::new().write(true).truncate(true).open(self.dir.join(ADDRESS))?;
-        let (path, pid) = (link(count), std::process::id());
-        // in one piece, for those that read it at the first change
-        let address = format!("IBUS_ADDRESS=unix:path={}\nIBUS_DAEMON_PID={pid}\n", path.display());
-        file.write_all(address.as_bytes())
     }
 }
 

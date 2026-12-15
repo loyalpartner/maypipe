@@ -667,6 +667,7 @@ name = "maypipe-relay"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "ibus",
  "lz4_flex",
  "rustix",
  "tokio",

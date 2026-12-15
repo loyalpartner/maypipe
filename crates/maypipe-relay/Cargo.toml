@@ -7,6 +7,7 @@ description = "Keeps remote Wayland programs running while no display is connect
 
 [dependencies]
 bytes = "1"
+ibus = { path = "../ibus" }
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
 rustix = { version = "1", features = ["event", "process"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "process", "sync", "time"] }

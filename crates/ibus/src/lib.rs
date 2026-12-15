@@ -23,7 +23,9 @@ use std::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use zvariant::{ObjectPath, OwnedValue, Value};
 
-use dbus::{authenticate, read_message, AnyError, Client, Message, METHOD_CALL};
+use dbus::{
+    authenticate, read_message, AnyError, Client, Message, Target, METHOD_CALL, METHOD_RETURN, SIGNAL,
+};
 
 /// The result of one input method action.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +49,7 @@ pub struct Input {
 const SERVICE: &str = "org.freedesktop.IBus";
 const INPUT_CONTEXT: &str = "org.freedesktop.IBus.InputContext";
 const CONTEXT_PATH: &str = "/org/freedesktop/IBus/InputContext_";
+const IBUS: Target = Target { service: SERVICE, path: "/org/freedesktop/IBus", interface: SERVICE };
 
 /// The IBus service.
 #[derive(Clone, Default)]
@@ -132,6 +135,59 @@ impl Server {
         let this = self.clone();
         read_lines(reader, move |composition| this.compose(&composition));
         Ok(theirs)
+    }
+
+    /// Hands the text fields to another IBus service as if they all belonged to one program, and
+    /// passes back what is typed there. Programs only connect when they start, so they can stay
+    /// here while the displays change. Returns when the other service closes the connection.
+    pub fn forward(&self, stream: UnixStream) -> Result<(), AnyError> {
+        dbus::request_login(&stream)?;
+        let other = Arc::new(Client::new(stream.try_clone()?));
+        let mut reader = BufReader::new(stream);
+        dbus::connect(&mut reader, &other)?;
+        let created = other.call(&IBUS, "CreateInputContext", &"maypipe")?;
+        let path = loop {
+            let message = read_message(&mut reader)?.ok_or("the input method closed the connection")?;
+            if message.reply_to == created && message.kind == METHOD_RETURN {
+                break message.body::<zvariant::OwnedObjectPath>()?.to_string();
+            }
+        };
+
+        let mut display = self.connect_display()?;
+        let to_other = other.clone();
+        read_lines(display.try_clone()?, move |input: Option<Input>| {
+            let context = Target { service: SERVICE, path: &path, interface: INPUT_CONTEXT };
+            let result = match input {
+                Some(Input { cursor }) => {
+                    to_other.call(&context, "FocusIn", &()).and_then(|_| match cursor {
+                        Some(cursor) => to_other.call(&context, "SetCursorLocationRelative", &cursor),
+                        None => Ok(0),
+                    })
+                }
+                None => to_other.call(&context, "FocusOut", &()),
+            };
+            if let Err(err) = result {
+                tracing::debug!("failed to pass on a text field: {err}");
+            }
+        });
+        while let Some(message) = read_message(&mut reader)? {
+            let composition = match (message.kind, message.member.as_str()) {
+                (SIGNAL, "CommitText") => {
+                    let (text,) = message.body::<(OwnedValue,)>()?;
+                    Composition { commit: text_of(&text), ..Default::default() }
+                }
+                (SIGNAL, "UpdatePreeditText" | "UpdatePreeditTextWithMode") => {
+                    let (text, cursor, visible) = message.body::<(OwnedValue, u32, bool)>()?;
+                    let text = if visible { text_of(&text) } else { String::new() };
+                    // IBus counts characters, we count bytes.
+                    let end = text.char_indices().nth(cursor as usize).map_or(text.len(), |(at, _)| at);
+                    Composition { preedit: text, cursor: (end, end), ..Default::default() }
+                }
+                _ => continue,
+            };
+            send_line(&mut display, &composition)?;
+        }
+        Ok(())
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -279,6 +335,18 @@ fn ibus_text(text: &str, underline: bool) -> Value<'static> {
     Value::new(("IBusText".to_owned(), no_attachments(), text.to_owned(), styles))
 }
 
+/// The text in an `IBusText`, see [`ibus_text`].
+fn text_of(value: &Value) -> String {
+    match value {
+        Value::Structure(text) => match text.fields().get(2) {
+            Some(Value::Str(text)) => text.to_string(),
+            _ => String::new(),
+        },
+        Value::Value(inner) => text_of(inner),
+        _ => String::new(),
+    }
+}
+
 // ---- To the displays, one JSON object per line ----
 
 pub fn send_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
@@ -384,6 +452,37 @@ mod tests {
         assert_eq!(text.fields()[2], Value::from("你好"));
 
         drop(program); // receives no more text after the program exits
+        assert_eq!(input(&mut display), None);
+    }
+
+    #[test]
+    fn programs_can_be_handed_to_another_input_method() {
+        let (ours, mac) = (Server::default(), Server::default());
+        let mut display = display(&mac);
+        assert_eq!(input(&mut display), None);
+        let (stream, theirs) = UnixStream::pair().unwrap();
+        let serving = mac.clone();
+        std::thread::spawn(move || serving.serve(theirs).unwrap());
+        let forwarding = ours.clone();
+        std::thread::spawn(move || forwarding.forward(stream).unwrap());
+
+        let mut program = Program::connect(&ours);
+        let reply = program.call("/org/freedesktop/IBus", "CreateInputContext", &"test");
+        let path = reply.body::<zvariant::OwnedObjectPath>().unwrap().to_string();
+        program.call(&path, "FocusIn", &());
+        assert_eq!(input(&mut display), Some(Input { cursor: None }));
+        program.call(&path, "SetCursorLocationRelative", &(18, 256, 20, 36));
+        assert_eq!(input(&mut display), at(18, 256, 20, 36));
+
+        let preedit = Composition { preedit: "你hao".into(), cursor: (3, 4), ..Default::default() };
+        send_line(display.get_mut(), &preedit).unwrap();
+        let (text, cursor, _) = program.read().body::<(OwnedValue, u32, bool)>().unwrap();
+        assert_eq!((text_of(&text), cursor), ("你hao".to_owned(), 2));
+        send_line(display.get_mut(), &Composition { commit: "你好".into(), ..Default::default() }).unwrap();
+        let commit = std::iter::repeat_with(|| program.read()).find(|m| m.member == "CommitText").unwrap();
+        assert_eq!(text_of(&commit.body::<(OwnedValue,)>().unwrap().0), "你好");
+
+        program.call(&path, "FocusOut", &());
         assert_eq!(input(&mut display), None);
     }
 
