@@ -33,7 +33,7 @@ SATELLITE_COMMIT=b83eab900644e4c7c77982ce3d44cb490f0c5e1d # v0.8.3
 
 # Remote machines get the archive again when this changes. Also change it if they are built
 # differently from the same source.
-relay=$(git rev-parse HEAD:crates/maypipe-relay)
+relay=$(git rev-parse HEAD:crates/maypipe-relay HEAD:crates/ibus HEAD:Cargo.lock | shasum | cut -c1-7)
 export MAYPIPE_TOOLS=tools-${WAYPIPE_COMMIT:0:7}-${SATELLITE_COMMIT:0:7}-${relay:0:7}
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/maypipe/Cargo.toml)
