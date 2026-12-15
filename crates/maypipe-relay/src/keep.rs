@@ -309,6 +309,10 @@ impl Keeper {
                 for (id, program) in &*self.programs.borrow() {
                     list += &format!("{id}\t{}\n", program.name);
                 }
+                // A program may hand its windows to another process and end, which keeps them here.
+                if list.is_empty() && self.connections.get() > 0 {
+                    list += "-\twindows whose program has ended / 程序已结束，窗口还在\n";
+                }
                 stream.write_all(list.as_bytes()).await
             }
             "stop" => {
@@ -352,26 +356,40 @@ impl Keeper {
         let link = self.dir.join("display");
         let _ = fs::remove_file(&link);
         symlink(display, &link)?;
-        if !ibus.is_empty() {
-            let (server, ibus) = (self.ibus.clone(), ibus.to_owned());
-            // ends when this display leaves and its input method goes away
-            std::thread::spawn(move || {
-                if let Err(err) =
-                    StdUnixStream::connect(&ibus).map_err(Into::into).and_then(|s| server.forward(s))
-                {
-                    eprintln!("the display's input method: {err}");
-                }
-            });
-        }
+        // ended along with this display, or the other side would keep hearing about text fields
+        let ime = (!ibus.is_empty()).then(|| self.forward_ibus(ibus)).transpose();
+        let ime = ime.unwrap_or_else(|err| {
+            eprintln!("the display's input method: {err}");
+            None
+        });
         let mut nothing = [0];
-        tokio::select! {
-            _ = stream.read(&mut nothing) => {}
-            _ = current.changed() => return stream.write_all(b"replaced\n").await,
+        let replaced = tokio::select! {
+            _ = stream.read(&mut nothing) => false,
+            _ = current.changed() => true,
+        };
+        if let Some(ime) = ime {
+            let _ = ime.shutdown(std::net::Shutdown::Both);
+        }
+        if replaced {
+            return stream.write_all(b"replaced\n").await;
         }
         if *self.display.borrow() == count {
             let _ = fs::remove_file(&link);
         }
         Ok(())
+    }
+
+    /// Passes the programs' text fields on to the display's input method, until the connection
+    /// that this returns is shut down.
+    fn forward_ibus(&self, ibus: &str) -> io::Result<StdUnixStream> {
+        let stream = StdUnixStream::connect(ibus)?;
+        let (server, theirs) = (self.ibus.clone(), stream.try_clone()?);
+        std::thread::spawn(move || {
+            if let Err(err) = server.forward(theirs) {
+                eprintln!("the display's input method: {err}");
+            }
+        });
+        Ok(stream)
     }
 }
 

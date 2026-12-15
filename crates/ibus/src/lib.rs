@@ -15,6 +15,7 @@ pub mod dbus;
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, Write},
+    net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -139,7 +140,7 @@ impl Server {
 
     /// Hands the text fields to another IBus service as if they all belonged to one program, and
     /// passes back what is typed there. Programs only connect when they start, so they can stay
-    /// here while the displays change. Returns when the other service closes the connection.
+    /// here while the displays change. Returns when the connection to the other service closes.
     pub fn forward(&self, stream: UnixStream) -> Result<(), AnyError> {
         dbus::request_login(&stream)?;
         let other = Arc::new(Client::new(stream.try_clone()?));
@@ -153,7 +154,19 @@ impl Server {
             }
         };
 
-        let mut display = self.connect_display()?;
+        let display = self.connect_display()?;
+        let result = Self::pass_back(display.try_clone()?, other, &mut reader, path);
+        // or this server would keep telling it about text fields
+        let _ = display.shutdown(Shutdown::Both);
+        result
+    }
+
+    fn pass_back(
+        mut display: UnixStream,
+        other: Arc<Client>,
+        reader: &mut impl io::Read,
+        path: String,
+    ) -> Result<(), AnyError> {
         let to_other = other.clone();
         read_lines(display.try_clone()?, move |input: Option<Input>| {
             let context = Target { service: SERVICE, path: &path, interface: INPUT_CONTEXT };
@@ -170,7 +183,7 @@ impl Server {
                 tracing::debug!("failed to pass on a text field: {err}");
             }
         });
-        while let Some(message) = read_message(&mut reader)? {
+        while let Some(message) = read_message(reader)? {
             let composition = match (message.kind, message.member.as_str()) {
                 (SIGNAL, "CommitText") => {
                     let (text,) = message.body::<(OwnedValue,)>()?;
@@ -463,8 +476,8 @@ mod tests {
         let (stream, theirs) = UnixStream::pair().unwrap();
         let serving = mac.clone();
         std::thread::spawn(move || serving.serve(theirs).unwrap());
-        let forwarding = ours.clone();
-        std::thread::spawn(move || forwarding.forward(stream).unwrap());
+        let (forwarding, forwarded) = (ours.clone(), stream.try_clone().unwrap());
+        let forwarder = std::thread::spawn(move || forwarding.forward(forwarded).unwrap());
 
         let mut program = Program::connect(&ours);
         let reply = program.call("/org/freedesktop/IBus", "CreateInputContext", &"test");
@@ -482,8 +495,10 @@ mod tests {
         let commit = std::iter::repeat_with(|| program.read()).find(|m| m.member == "CommitText").unwrap();
         assert_eq!(text_of(&commit.body::<(OwnedValue,)>().unwrap().0), "你好");
 
-        program.call(&path, "FocusOut", &());
+        // when that display goes, the other one no longer hears of the program
+        stream.shutdown(Shutdown::Both).unwrap();
         assert_eq!(input(&mut display), None);
+        forwarder.join().unwrap();
     }
 
     #[test]
