@@ -19,9 +19,9 @@ export class Ime {
   suspended = false;
   /** Keys handled by the input method whose outcome is not known yet */
   handled: KeyboardEvent | null = null;
-  /** A plain character the input method let through unchanged */
   /** A plain character the input method let through unchanged; `false` if it is no known key */
   onPlainKey: (event: KeyboardEvent) => boolean = () => false;
+  /** On touch screens, hides the keyboard a little later */
   leaving = 0;
 
   constructor(compositor: Compositor, box: HTMLTextAreaElement, targets: TextTarget[]) {
@@ -30,8 +30,7 @@ export class Ime {
     this.targets = targets;
     box.addEventListener("compositionstart", () => (this.composing = true));
     box.addEventListener("input", (event) => {
-      // Safari on iPhones may finish without compositionend when a candidate is chosen, and does
-      // not mark the pinyin before that as composing, but still calls it composition text.
+      // In case a browser finishes composing without compositionend.
       const { isComposing, inputType } = event as InputEvent;
       if (!isComposing && inputType !== "insertCompositionText") this.composing = false;
       this.input();
@@ -102,7 +101,7 @@ export class Ime {
     const cursor: Rect | null | undefined = this.suspended ? null : this.target?.cursor;
     clearTimeout(this.leaving);
     if (!cursor && this.compositor.fillPage) {
-      // The keyboard would go and come back while the program lays itself out for the new size.
+      // Programs can let go of the text field for a moment, and the keyboard would flicker.
       this.leaving = setTimeout(() => this.target?.cursor || this.box.blur(), 800);
       return;
     }

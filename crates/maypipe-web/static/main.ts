@@ -56,16 +56,19 @@ const ime = new Ime(compositor, document.querySelector("textarea")!, targets);
 const input = new Input(compositor, canvas, selection, textInputs, ime);
 clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
 new ResizeObserver(() => compositor.resize()).observe(canvas);
-// On iPhones the keyboard covers the page instead of making it smaller, and would hide the program's
-// text field at the bottom. So move the page up until its bottom is just above the keyboard,
-// unless it is zoomed in. Resizing the program instead makes it drop its text field for a while,
-// which hides the keyboard. The transform also moves the input method's text field along.
+// On iPhones the keyboard covers the page instead of making it smaller. If it would hide the text
+// field, move the page up until its bottom is just above the keyboard, unless it is zoomed in.
+// Resizing the program instead makes it drop its text field for a while, which hides the keyboard.
+// The transform also moves the input method's text field along.
 const viewport = globalThis.visualViewport;
 if (compositor.fillPage && viewport) {
   const fit = () => {
-    const covered = viewport.scale < 1.01 && viewport.height < document.documentElement.clientHeight;
-    const shift = viewport.offsetTop + viewport.height - document.documentElement.clientHeight;
-    document.body.style.transform = covered ? `translateY(${shift}px)` : "";
+    const page = document.documentElement.clientHeight;
+    const visible = viewport.offsetTop + viewport.height;
+    const { top, height } = ime.box.style;
+    const hidden = parseFloat(top) + parseFloat(height) > visible;
+    const covered = viewport.scale < 1.01 && visible < page && hidden;
+    document.body.style.transform = covered ? `translateY(${visible - page}px)` : "";
   };
   // It changes several times while the keyboard moves.
   let settling = 0;
