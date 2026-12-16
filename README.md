@@ -80,6 +80,12 @@ auto_transfer_limit = "2MB"   # ask before transferring more than this
 keep_days = 7                 # how long transferred files are kept
 ```
 
+## FAQ
+
+**Chrome, Electron programs or Feishu/Lark quit at once, or input methods don't work in them.**
+
+Without `DISPLAY` they may quit without saying why, and on Wayland they only use input methods when asked to. Add `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`, or put these in the program's flags file, one per line, such as `~/.config/chrome-flags.conf` or `~/.config/feishu-flags.conf`.
+
 ## Limitations
 
 - Not suited to video or 3D.

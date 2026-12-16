@@ -80,6 +80,12 @@ auto_transfer_limit = "2MB"   # 超过这个大小，传之前先问
 keep_days = 7                 # 传过的文件保留几天
 ```
 
+## 常见问题
+
+**Chrome、Electron 程序或飞书一打开就退出，或者用不了输入法？**
+
+没有 `DISPLAY` 时，它们可能不报错就直接退出；在 Wayland 下，它们要主动开启才会用输入法。加上 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`，或者把这几个参数每行一个写进程序的参数文件，比如 `~/.config/chrome-flags.conf`、`~/.config/feishu-flags.conf`。
+
 ## 限制
 
 - 不适合视频和 3D。
