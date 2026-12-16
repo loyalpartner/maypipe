@@ -57,16 +57,17 @@ const input = new Input(compositor, canvas, selection, textInputs, ime);
 clipboard.onPaste = () => input.paste(keyboardLayout === "dvorak" ? "Period" : "KeyV");
 new ResizeObserver(() => compositor.resize()).observe(canvas);
 // On iPhones the keyboard covers the page instead of making it smaller, and would hide the program's
-// text field at the bottom; the page is also pushed up. So fit the page to what is still visible,
-// unless it is zoomed in. The transform also moves the input method's text field along.
+// text field at the bottom. So move the page up until its bottom is just above the keyboard,
+// unless it is zoomed in. Resizing the program instead makes it drop its text field for a while,
+// which hides the keyboard. The transform also moves the input method's text field along.
 const viewport = globalThis.visualViewport;
 if (compositor.fillPage && viewport) {
   const fit = () => {
     const covered = viewport.scale < 1.01 && viewport.height < document.documentElement.clientHeight;
-    document.body.style.height = covered ? `${viewport.height}px` : "";
-    document.body.style.transform = covered ? `translateY(${viewport.offsetTop}px)` : "";
+    const shift = viewport.offsetTop + viewport.height - document.documentElement.clientHeight;
+    document.body.style.transform = covered ? `translateY(${shift}px)` : "";
   };
-  // It changes several times while the keyboard moves; resize the program only once.
+  // It changes several times while the keyboard moves.
   let settling = 0;
   const settle = () => {
     clearTimeout(settling);
@@ -85,7 +86,8 @@ if (compositor.fillPage) {
     document.addEventListener(type, (event) => {
       if (event.target !== box) return;
       const e = event as InputEvent & KeyboardEvent & CompositionEvent;
-      const fields = [type, e.inputType ?? "", e.isComposing ?? "", e.keyCode ?? "", e.data?.length ?? "", box.value.length];
+      const key = e.key === undefined ? "" : e.key.length > 1 && box.value && e.key === box.value ? "=text" : e.key.length;
+      const fields = [type, e.inputType ?? "", e.isComposing ?? "", e.keyCode ?? "", e.code ?? "", key, e.data?.length ?? "", box.value.length];
       trace.push(fields.join(":") + ` ime=${ime.composing ? 1 : 0}${ime.target ? "t" : "-"}`);
     }, true);
   }

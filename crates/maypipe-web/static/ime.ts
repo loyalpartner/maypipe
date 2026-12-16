@@ -20,7 +20,8 @@ export class Ime {
   /** Keys handled by the input method whose outcome is not known yet */
   handled: KeyboardEvent | null = null;
   /** A plain character the input method let through unchanged */
-  onPlainKey: (event: KeyboardEvent) => void = () => {};
+  /** A plain character the input method let through unchanged; `false` if it is no known key */
+  onPlainKey: (event: KeyboardEvent) => boolean = () => false;
   leaving = 0;
 
   constructor(compositor: Compositor, box: HTMLTextAreaElement, targets: TextTarget[]) {
@@ -60,10 +61,10 @@ export class Ime {
     this.box.value = "";
     const key = this.handled;
     this.handled = null;
-    // Send a key rather than text, so that the program's shortcuts and key repeat work.
-    // Phones do not say which key it was.
-    if (key?.code && value === key.key) this.onPlainKey(key);
-    else if (value) this.send({ commit: value });
+    // Send a key rather than text, so that the program's shortcuts and key repeat work. Phones
+    // give no usable key.
+    if (key && value === key.key && this.onPlainKey(key)) return;
+    if (value) this.send({ commit: value });
   }
 
   /** Whether the input method has handled this key, so it need not go to the program. */

@@ -73,6 +73,16 @@ test("text from a phone keyboard, which names no key, is sent as text", () => {
   assert.deepEqual(keys(), []);
 });
 
+test("a word an iPhone keyboard reports as one key is sent as text", () => {
+  const { key, ime, box, text, keys } = editing();
+  const before = text().length;
+  key("Unidentified", "你好吗", ime);
+  box.value = "你好吗";
+  box.fire("input", { isComposing: false, inputType: "insertText" });
+  assert.deepEqual(text().slice(before), [["commit_string", "你好吗"], ["done", 1]]);
+  assert.deepEqual(keys(), []);
+});
+
 test("unchanged characters are sent as keys, changed ones as text", () => {
   const { key, ime, box, text, keys } = editing();
   const before = text().length;

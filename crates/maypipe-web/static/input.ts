@@ -56,7 +56,11 @@ export class Input {
     this.selection = selection;
     this.textInputs = textInputs;
     this.ime = ime;
-    ime.onPlainKey = (event) => this.key(event, true);
+    ime.onPlainKey = (event) => {
+      const known = (compositor.desktop ? DESKTOP_KEYCODES : KEYCODES)[event.code] !== undefined;
+      if (known) this.key(event, true);
+      return known;
+    };
     compositor.onLayout = () => {
       this.refocus();
       ime.update();
