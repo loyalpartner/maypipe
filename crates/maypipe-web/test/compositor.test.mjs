@@ -60,6 +60,16 @@ test("on touch screens main windows fill the canvas, and their dialogs do not", 
   assert.deepEqual(size(program, dialog), [0, 0]);
 });
 
+test("on touch screens a window that keeps its own size is centered", () => {
+  const { program } = start({ fillPage: true });
+  const login = program.window();
+  program.request(login.surface, "commit");
+  program.draw(login.surface, 400, 200);
+  assert.deepEqual([login.x, login.y], [300, 300]);
+  program.draw(login.surface, 1000, 800); // one that only drew late at the full size
+  assert.deepEqual([login.x, login.y], [0, 0]);
+});
+
 test("windows cannot leave the canvas and move back when it shrinks", () => {
   const { program, compositor, canvas } = start();
   const window = program.window(400, 200);

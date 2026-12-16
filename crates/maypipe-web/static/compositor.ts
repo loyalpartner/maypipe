@@ -288,6 +288,8 @@ export class Compositor {
       this.unmap(window);
     } else if (window) {
       this.keepEdge(window);
+      // it was centered while it was smaller
+      if (window.fills && extentOf(window).every((extent, i) => extent >= this.size[i])) [window.x, window.y] = [0, 0];
       if (window.centerAfter !== undefined && window.centerAfter <= window.acked) this.center(window);
     }
     this.schedule();
@@ -364,7 +366,10 @@ export class Compositor {
   map(window: AppWindow) {
     window.mapped = true;
     if (window.popup) return this.popups.push(window);
-    if (window.fills) [window.x, window.y] = [0, 0];
+    const [width, height] = extentOf(window);
+    // Some windows keep their own size, such as a login window, even when asked to fill the page.
+    const smaller = width < this.size[0] && height < this.size[1];
+    if (window.fills && !(this.fillPage && smaller)) [window.x, window.y] = [0, 0];
     else this.center(window);
     this.windows.push(window);
     this.activate(window);
