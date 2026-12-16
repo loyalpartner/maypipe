@@ -34,7 +34,7 @@ const FRAME: u32 = 11;
 const FILE: i32 = 1;
 
 /// Named from `Display::first_name` on
-const OFFERED: [&str; 7] = [
+const OFFERED: [&str; 8] = [
     "wl_compositor",
     "wl_shm",
     "xdg_wm_base",
@@ -42,6 +42,7 @@ const OFFERED: [&str; 7] = [
     "wl_data_device_manager",
     "zwp_text_input_manager_v3",
     "wp_viewporter",
+    "wl_output",
 ];
 
 struct Display {
@@ -750,6 +751,23 @@ fn screen_is_described_without_a_display() {
     bind_offered(&mut session, "zxdg_output_manager_v1", manager);
     send(&mut session, &[(manager, "zxdg_output_manager_v1", "get_xdg_output", &[logical, output])]);
     assert!(events(&mut session).contains(&(logical, 1, vec![1920, 1080])));
+}
+
+#[test]
+fn screen_size_follows_a_display_without_xdg_output() {
+    let (output, manager, logical) = (3, 4, 5);
+    let mut session = start_alone();
+    bind_offered(&mut session, "wl_output", output);
+    bind_offered(&mut session, "zxdg_output_manager_v1", manager);
+    send(&mut session, &[(manager, "zxdg_output_manager_v1", "get_xdg_output", &[logical, output])]);
+    events(&mut session);
+    let display = attach(&mut session, 40);
+    events(&mut session);
+    display_sends(&mut session, &display, output, "mode", &[1, 1600, 3462, 60_000]);
+    display_sends(&mut session, &display, output, "scale", &[2]);
+    display_sends(&mut session, &display, output, "done", &[]);
+    let described = events(&mut session);
+    assert!(described.contains(&(logical, 1, vec![800, 1731])), "{described:?}");
 }
 
 #[test]

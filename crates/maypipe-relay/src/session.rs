@@ -631,6 +631,17 @@ impl Session {
                 self.screen.set(Screen { size, ..self.screen.get() });
             }
             (_, "scale") => self.screen.set(Screen { scale: message.uint(0).max(1), ..self.screen.get() }),
+            (_, "done") if object.interface.name == "wl_output" => {
+                // A display without xdg-output leaves the earlier logical size, which programs such
+                // as Qt ones keep their windows within.
+                let stale = self.objects.iter().filter(|(_, logical)| {
+                    let of_this = word(&logical.created, 3).ok() == Some(id);
+                    logical.interface.name == "zxdg_output_v1" && !logical.on_display && of_this
+                });
+                for logical in stale.map(|(&logical, _)| logical).collect::<Vec<_>>() {
+                    self.describe_logical(logical, id);
+                }
+            }
             (Kind::TextInput(input), "enter") => input.focus = Some(message.uint(0)),
             (Kind::TextInput(input), "leave") => input.focus = None,
             (Kind::TextInput(input), "done") => {

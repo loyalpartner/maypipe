@@ -231,7 +231,7 @@ impl Session {
     }
 
     /// The screen in the units that windows are measured in.
-    fn describe_logical(&mut self, id: u32, output: u32) {
+    pub(crate) fn describe_logical(&mut self, id: u32, output: u32) {
         let version = self.objects.get(&id).map_or(0, |object| object.version);
         let Screen { size: (width, height), scale } = self.screen.get();
         self.send(id, "logical_position", &[0, 0]);
